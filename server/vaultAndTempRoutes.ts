@@ -87,7 +87,7 @@ export function registerVaultAndTempRoutes(app: express.Application) {
     try {
       const { tempId } = req.params;
       const offset = parseInt(req.query.offset as string) || 0;
-      const limit = Math.min(10000, parseInt(req.query.limit as string) || 2000);
+      const limit = Math.min(100000, parseInt(req.query.limit as string) || 10000);
 
       const chunk = await dbTempStorage.getChunk(tempId, offset, limit);
       res.json({
@@ -220,6 +220,32 @@ export function registerVaultAndTempRoutes(app: express.Application) {
     }
   });
 
+  // Auto-upload pasted text / folder-extracted list to persistent Cloud File Hub
+  app.post('/api/cloud-files/upload-text', async (req: AuthRequest, res) => {
+    try {
+      const { content, filename, sourceTab } = req.body || {};
+      if (typeof content !== 'string' || !content.trim()) {
+        return res.status(400).json({ error: 'Text content is required' });
+      }
+
+      const originalName = (typeof filename === 'string' && filename.trim())
+        ? filename.trim()
+        : `pasted_${sourceTab || 'leads'}_${new Date().toISOString().slice(0, 10)}.txt`;
+      const tab = (typeof sourceTab === 'string' && sourceTab.trim()) ? sourceTab.trim() : 'global';
+      const userId = req.user?.id || 'anonymous';
+
+      const record = await dbCloudFiles.registerTextContent(content, originalName, tab, userId);
+
+      res.json({
+        success: true,
+        file: record
+      });
+    } catch (err: any) {
+      console.error('[Cloud File Hub] Text Upload Error:', err?.message || err);
+      res.status(500).json({ error: err?.message || 'Failed to save pasted text to cloud' });
+    }
+  });
+
   // List all uploaded cloud files
   app.get('/api/cloud-files', (_req, res) => {
     try {
@@ -254,7 +280,7 @@ export function registerVaultAndTempRoutes(app: express.Application) {
     try {
       const { id } = req.params;
       const offset = parseInt(req.query.offset as string) || 0;
-      const limit = Math.min(10000, parseInt(req.query.limit as string) || 2000);
+      const limit = Math.min(100000, parseInt(req.query.limit as string) || 10000);
 
       const chunk = await dbCloudFiles.getChunk(id, offset, limit);
       res.json({

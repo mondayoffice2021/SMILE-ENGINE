@@ -42,6 +42,10 @@ export interface StreamParseResult {
 }
 
 const EMAIL_REGEX_GLOBAL = /[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}/g;
+const FILE_EXT_REGEX = /\.(?:png|jpe?g|gif|svg|webp|bmp|pdf|zip|rar|ico|css|js)$/i;
+const JUNK_PREFIX_REGEX = /^(?:image|part|attachment|frame|thumb|clip|img).*\d/i;
+const UUID_USER_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const FORBIDDEN_ROLE_USERS = new Set(['postmaster', 'privacy', 'webmaster', 'abuse', 'mailer-daemon', 'root']);
 
 /**
  * Checks if an email is clean and not a media asset or junk UUID
@@ -50,25 +54,20 @@ function isCleanEmail(email: string, preserveRoleAccounts: boolean = false): boo
   const lower = email.toLowerCase().trim().replace(/^[.<>]+|[.<>]+$/g, '');
   if (!lower || lower.length < 5 || lower.length > 100) return false;
 
-  const [user, domain] = lower.split('@');
+  const atIdx = lower.indexOf('@');
+  if (atIdx <= 0) return false;
+  const user = lower.slice(0, atIdx);
+  const domain = lower.slice(atIdx + 1);
   if (!user || !domain || !domain.includes('.')) return false;
 
-  // File extension filters
-  const fileExtensions = ['.png', '.jpg', '.jpeg', '.gif', '.svg', '.webp', '.bmp', '.pdf', '.zip', '.rar', '.ico', '.css', '.js'];
-  if (fileExtensions.some(ext => lower.endsWith(ext))) return false;
+  if (FILE_EXT_REGEX.test(lower)) return false;
+  if (JUNK_PREFIX_REGEX.test(user)) return false;
 
-  // Junk prefixes
-  const junkPrefixes = ['image', 'part', 'attachment', 'frame', 'thumb', 'clip', 'img'];
-  if (junkPrefixes.some(p => user.startsWith(p) && /\d+/.test(user))) return false;
-
-  // Role accounts filter
   if (!preserveRoleAccounts) {
-    const forbidden = new Set(['postmaster', 'privacy', 'webmaster', 'abuse', 'mailer-daemon', 'root']);
-    if (forbidden.has(user) || user.includes('noreply') || user.includes('no-reply')) return false;
+    if (FORBIDDEN_ROLE_USERS.has(user) || user.includes('noreply') || user.includes('no-reply')) return false;
   }
 
-  // UUID test
-  if (/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(user)) return false;
+  if (UUID_USER_REGEX.test(user)) return false;
 
   return true;
 }
@@ -80,7 +79,7 @@ export async function streamExtractEmailsFromTextFile(
   file: File,
   options: StreamParserOptions = {}
 ): Promise<StreamParseResult> {
-  const chunkSize = options.chunkSize || 1.5 * 1024 * 1024; // 1.5 MB chunks
+  const chunkSize = options.chunkSize || 4 * 1024 * 1024; // 4 MB high-throughput chunks
   const totalBytes = file.size;
   const totalChunks = Math.max(1, Math.ceil(totalBytes / chunkSize));
   const startTime = performance.now();

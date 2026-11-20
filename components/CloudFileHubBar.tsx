@@ -62,10 +62,13 @@ export const CloudFileHubBar: React.FC<CloudFileHubBarProps> = ({
     loadFiles();
   }, []);
 
-  // Update selected dropdown if activeFileId changes
+  // Update selected dropdown if activeFileId changes and refresh list if newly auto-uploaded
   useEffect(() => {
     if (activeFileId) {
       setSelectedFileId(activeFileId);
+      if (!cloudFiles.some(f => f.id === activeFileId)) {
+        loadFiles();
+      }
     }
   }, [activeFileId]);
 

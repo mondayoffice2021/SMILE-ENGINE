@@ -68,10 +68,14 @@ async function checkMxFast(domain: string): Promise<{ valid: boolean; provider?:
   const d = domain.toLowerCase().trim();
   if (dnsMxCache.has(d)) return dnsMxCache.get(d)!;
   try {
-    const mx = await resolveMx(d).catch(() => []);
+    const mx = await Promise.race([
+      resolveMx(d).catch(() => []),
+      new Promise<never>((_, rej) => setTimeout(() => rej(new Error('DNS timeout')), 1800))
+    ]);
     if (mx && mx.length > 0) {
       const top = mx[0]?.exchange || '';
       const res = { valid: true, provider: top };
+      if (dnsMxCache.size > 100000) dnsMxCache.clear();
       dnsMxCache.set(d, res);
       return res;
     }
@@ -83,6 +87,22 @@ async function checkMxFast(domain: string): Promise<{ valid: boolean; provider?:
     dnsMxCache.set(d, res);
     return res;
   }
+}
+
+async function preResolveMxBatch(domains: string[], concurrency = 100): Promise<void> {
+  const uncached = Array.from(new Set(domains.map(d => d.toLowerCase().trim()).filter(d => d && !dnsMxCache.has(d))));
+  if (uncached.length === 0) return;
+  let idx = 0;
+  const workers = Math.min(concurrency, uncached.length);
+  await Promise.all(
+    Array.from({ length: workers }, async () => {
+      while (true) {
+        const i = idx++;
+        if (i >= uncached.length) break;
+        await checkMxFast(uncached[i]);
+      }
+    })
+  );
 }
 
 // Background Worker: Process File Extraction Line-by-Line / Chunk-by-Chunk
@@ -193,12 +213,12 @@ async function runFileExtractionJob(job: BackgroundJobRecord): Promise<void> {
             extractedAt: new Date().toISOString()
           });
 
-          if (pendingLeads.length >= 50) {
+          if (pendingLeads.length >= 2500) {
             flushBatch();
           }
         }
 
-        if (rowIndex % 50 === 0 || rowIndex === totalRows) {
+        if (rowIndex % 500 === 0 || rowIndex === totalRows) {
           const elapsedSec = Math.max(0.1, (Date.now() - startTime) / 1000);
           const percent = Math.min(99, Math.round((rowIndex / totalRows) * 100));
           dbJobs.update(job.id, {
@@ -215,7 +235,7 @@ async function runFileExtractionJob(job: BackgroundJobRecord): Promise<void> {
       }
     } else {
       // Process Plain Text / CSV / TSV / Log files via streaming readLine
-      const fileStream = fs.createReadStream(filePath);
+      const fileStream = fs.createReadStream(filePath, { highWaterMark: 256 * 1024 });
       const rl = readline.createInterface({
         input: fileStream,
         crlfDelay: Infinity
@@ -223,6 +243,42 @@ async function runFileExtractionJob(job: BackgroundJobRecord): Promise<void> {
 
       let bytesRead = 0;
       let lineCount = 0;
+      const emailBuffer: { email: string; domain: string }[] = [];
+
+      const flushEmailBuffer = async () => {
+        if (emailBuffer.length === 0) return;
+        if (job.config.verifyMx) {
+          await preResolveMxBatch(emailBuffer.map(b => b.domain), 100);
+        }
+        for (const item of emailBuffer) {
+          let mxStatus: 'valid' | 'invalid' | 'unknown' = 'valid';
+          let mxProvider: string | undefined;
+          if (job.config.verifyMx && item.domain) {
+            const check = dnsMxCache.get(item.domain) || { valid: false };
+            mxStatus = check.valid ? 'valid' : 'invalid';
+            mxProvider = check.provider;
+            if (check.valid) validMxCount++;
+          }
+          pendingLeads.push({
+            id: `lead_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`,
+            userId: job.userId,
+            jobId: job.id,
+            email: item.email,
+            companyName: cleanCompanyName(item.domain?.split('.')[0] || 'Discovered Lead', item.domain),
+            sourceUrl: `https://${item.domain}`,
+            country: job.config.country || 'N/A',
+            isValid: mxStatus === 'valid',
+            mxStatus,
+            mxProvider,
+            contactType: 'email',
+            extractedAt: new Date().toISOString()
+          });
+        }
+        emailBuffer.length = 0;
+        if (pendingLeads.length >= 2500) {
+          flushBatch();
+        }
+      };
 
       for await (const line of rl) {
         if (isAborted) {
@@ -239,42 +295,16 @@ async function runFileExtractionJob(job: BackgroundJobRecord): Promise<void> {
           const em = cleanEmail(rawEmail);
           if (!em || seenEmails.has(em)) continue;
           seenEmails.add(em);
+          const domain = em.split('@')[1]?.toLowerCase() || '';
+          emailBuffer.push({ email: em, domain });
+        }
 
-          const domain = em.split('@')[1];
-          let mxStatus: 'valid' | 'invalid' | 'unknown' = 'unknown';
-          let mxProvider: string | undefined;
-
-          if (job.config.verifyMx && domain) {
-            const check = await checkMxFast(domain);
-            mxStatus = check.valid ? 'valid' : 'invalid';
-            mxProvider = check.provider;
-            if (check.valid) validMxCount++;
-          } else {
-            mxStatus = 'valid';
-          }
-
-          pendingLeads.push({
-            id: `lead_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`,
-            userId: job.userId,
-            jobId: job.id,
-            email: em,
-            companyName: cleanCompanyName(domain?.split('.')[0] || 'Discovered Lead', domain),
-            sourceUrl: `https://${domain}`,
-            country: job.config.country || 'N/A',
-            isValid: mxStatus === 'valid',
-            mxStatus,
-            mxProvider,
-            contactType: 'email',
-            extractedAt: new Date().toISOString()
-          });
-
-          if (pendingLeads.length >= 50) {
-            flushBatch();
-          }
+        if (emailBuffer.length >= 1000) {
+          await flushEmailBuffer();
         }
 
         // Periodic progress update
-        if (lineCount % 200 === 0) {
+        if (lineCount % 1000 === 0) {
           const elapsedSec = Math.max(0.1, (Date.now() - startTime) / 1000);
           const percent = Math.min(99, Math.round((bytesRead / totalBytes) * 100));
           dbJobs.update(job.id, {
@@ -284,13 +314,15 @@ async function runFileExtractionJob(job: BackgroundJobRecord): Promise<void> {
               total: totalBytes,
               bytesProcessed: bytesRead,
               totalBytes,
-              leadsFound: totalExtracted + pendingLeads.length,
-              speedPerSec: Math.round((totalExtracted + pendingLeads.length) / elapsedSec),
-              currentStage: `Extracted ${(totalExtracted + pendingLeads.length).toLocaleString()} leads from line ${lineCount.toLocaleString()} (${(bytesRead / (1024 * 1024)).toFixed(1)} MB processed)...`
+              leadsFound: totalExtracted + pendingLeads.length + emailBuffer.length,
+              speedPerSec: Math.round((totalExtracted + pendingLeads.length + emailBuffer.length) / elapsedSec),
+              currentStage: `Extracted ${(totalExtracted + pendingLeads.length + emailBuffer.length).toLocaleString()} leads from line ${lineCount.toLocaleString()} (${(bytesRead / (1024 * 1024)).toFixed(1)} MB processed)...`
             }
           });
         }
       }
+
+      await flushEmailBuffer();
     }
 
     // Final flush of remaining batch
@@ -569,7 +601,7 @@ async function runCountrySortJob(job: BackgroundJobRecord): Promise<void> {
     }
 
     // Step 2: Deep Resolution for unresolved domains in chunks
-    const BATCH_SIZE = 25;
+    const BATCH_SIZE = 60;
     for (let i = 0; i < unresolved.length; i += BATCH_SIZE) {
       if (isAborted) break;
       const chunk = unresolved.slice(i, i + BATCH_SIZE);
@@ -678,6 +710,27 @@ async function runValidationJob(job: BackgroundJobRecord): Promise<void> {
       }
     });
 
+    // Pre-resolve unique domains in chunks of 100 concurrency
+    const uniqueDomains = Array.from(
+      new Set(unique.map(em => em.split('@')[1]?.toLowerCase().trim()).filter(Boolean) as string[])
+    );
+    const DOMAIN_CHUNK = 300;
+    for (let i = 0; i < uniqueDomains.length; i += DOMAIN_CHUNK) {
+      if (isAborted) break;
+      await preResolveMxBatch(uniqueDomains.slice(i, i + DOMAIN_CHUNK), 100);
+      const pct = Math.min(60, Math.round((Math.min(i + DOMAIN_CHUNK, uniqueDomains.length) / Math.max(1, uniqueDomains.length)) * 60));
+      dbJobs.update(job.id, {
+        progress: {
+          percent: pct,
+          processed: Math.min(i + DOMAIN_CHUNK, uniqueDomains.length),
+          total: uniqueDomains.length,
+          leadsFound: 0,
+          speedPerSec: Math.round(Math.min(i + DOMAIN_CHUNK, uniqueDomains.length) / Math.max(0.1, (Date.now() - startTime) / 1000)),
+          currentStage: `Fast DNS MX check: ${Math.min(i + DOMAIN_CHUNK, uniqueDomains.length)}/${uniqueDomains.length} unique domains resolved...`
+        }
+      });
+    }
+
     let validCount = 0;
     let invalidCount = 0;
     const updates: Partial<StoredLead>[] = [];
@@ -687,16 +740,10 @@ async function runValidationJob(job: BackgroundJobRecord): Promise<void> {
 
       const em = unique[i];
       const domain = em.split('@')[1]?.toLowerCase().trim();
-      let isValid = false;
-      let mxStatus: 'valid' | 'invalid' | 'unknown' = 'unknown';
-      let mxProvider: string | undefined;
-
-      if (domain) {
-        const mxCheck = await checkMxFast(domain);
-        isValid = mxCheck.valid;
-        mxStatus = mxCheck.valid ? 'valid' : 'invalid';
-        mxProvider = mxCheck.provider;
-      }
+      const mxCheck = domain ? dnsMxCache.get(domain) : undefined;
+      const isValid = Boolean(mxCheck?.valid);
+      const mxStatus: 'valid' | 'invalid' | 'unknown' = mxCheck ? (mxCheck.valid ? 'valid' : 'invalid') : 'unknown';
+      const mxProvider = mxCheck?.provider;
 
       if (isValid) validCount++;
       else invalidCount++;
@@ -708,24 +755,9 @@ async function runValidationJob(job: BackgroundJobRecord): Promise<void> {
         mxProvider
       });
 
-      if (updates.length >= 50 || i === unique.length - 1) {
+      if (updates.length >= 2500 || i === unique.length - 1) {
         dbLeads.upsertLeadsForUser(job.userId, updates);
         updates.length = 0;
-      }
-
-      if ((i + 1) % 25 === 0 || i === unique.length - 1) {
-        const percent = Math.min(99, Math.round(((i + 1) / total) * 100));
-        const elapsedSec = Math.max(0.1, (Date.now() - startTime) / 1000);
-        dbJobs.update(job.id, {
-          progress: {
-            percent,
-            processed: i + 1,
-            total,
-            leadsFound: validCount,
-            speedPerSec: Math.round((i + 1) / elapsedSec),
-            currentStage: `Verified ${i + 1}/${total} (${validCount} valid MX, ${invalidCount} bounces)...`
-          }
-        });
       }
     }
 
@@ -792,6 +824,26 @@ async function runMxSortJob(job: BackgroundJobRecord): Promise<void> {
       }
     });
 
+    const uniqueDomains = Array.from(
+      new Set(unique.map(em => em.split('@')[1]?.toLowerCase().trim()).filter(Boolean) as string[])
+    );
+    const DOMAIN_CHUNK = 300;
+    for (let i = 0; i < uniqueDomains.length; i += DOMAIN_CHUNK) {
+      if (isAborted) break;
+      await preResolveMxBatch(uniqueDomains.slice(i, i + DOMAIN_CHUNK), 100);
+      const pct = Math.min(60, Math.round((Math.min(i + DOMAIN_CHUNK, uniqueDomains.length) / Math.max(1, uniqueDomains.length)) * 60));
+      dbJobs.update(job.id, {
+        progress: {
+          percent: pct,
+          processed: Math.min(i + DOMAIN_CHUNK, uniqueDomains.length),
+          total: uniqueDomains.length,
+          leadsFound: 0,
+          speedPerSec: Math.round(Math.min(i + DOMAIN_CHUNK, uniqueDomains.length) / Math.max(0.1, (Date.now() - startTime) / 1000)),
+          currentStage: `Resolving MX mailservers: ${Math.min(i + DOMAIN_CHUNK, uniqueDomains.length)}/${uniqueDomains.length} domains...`
+        }
+      });
+    }
+
     const updates: Partial<StoredLead>[] = [];
     let resolvedCount = 0;
 
@@ -800,15 +852,10 @@ async function runMxSortJob(job: BackgroundJobRecord): Promise<void> {
 
       const em = unique[i];
       const domain = em.split('@')[1]?.toLowerCase().trim();
-      let mxProvider = 'Unknown MX';
-      let isValid = true;
-
-      if (domain) {
-        const mxCheck = await checkMxFast(domain);
-        isValid = mxCheck.valid;
-        mxProvider = mxCheck.provider || (mxCheck.valid ? 'Active MX' : 'No MX');
-        if (mxCheck.valid) resolvedCount++;
-      }
+      const mxCheck = domain ? dnsMxCache.get(domain) : undefined;
+      const isValid = mxCheck ? mxCheck.valid : true;
+      const mxProvider = mxCheck?.provider || (isValid ? 'Active MX' : 'No MX');
+      if (mxCheck?.valid) resolvedCount++;
 
       updates.push({
         email: em,
@@ -817,24 +864,9 @@ async function runMxSortJob(job: BackgroundJobRecord): Promise<void> {
         mxProvider
       });
 
-      if (updates.length >= 50 || i === unique.length - 1) {
+      if (updates.length >= 2500 || i === unique.length - 1) {
         dbLeads.upsertLeadsForUser(job.userId, updates);
         updates.length = 0;
-      }
-
-      if ((i + 1) % 25 === 0 || i === unique.length - 1) {
-        const percent = Math.min(99, Math.round(((i + 1) / total) * 100));
-        const elapsedSec = Math.max(0.1, (Date.now() - startTime) / 1000);
-        dbJobs.update(job.id, {
-          progress: {
-            percent,
-            processed: i + 1,
-            total,
-            leadsFound: resolvedCount,
-            speedPerSec: Math.round((i + 1) / elapsedSec),
-            currentStage: `MX resolved: ${i + 1}/${total} emails clustered...`
-          }
-        });
       }
     }
 

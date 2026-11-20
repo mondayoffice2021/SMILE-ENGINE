@@ -34,36 +34,42 @@ const BROWSER_HEADERS = {
 };
 
 /**
- * Probe website homepage and key contact/about/impressum pages
+ * Probe first reachable URL in parallel
+ */
+async function fetchFirstOk(urls: string[], timeoutMs = 2000): Promise<{ html: string; url: string } | null> {
+  try {
+    return await Promise.any(
+      urls.map(async (url) => {
+        const res = await fetch(url, {
+          headers: BROWSER_HEADERS,
+          redirect: 'follow',
+          signal: AbortSignal.timeout(timeoutMs)
+        });
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        const html = await res.text();
+        return { html, url };
+      })
+    );
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Probe website homepage and key contact/about/impressum pages in parallel
  */
 async function crawlWebsiteForCountry(domain: string): Promise<DomainCountryResolution | null> {
   const cleanDomain = cleanDomainName(domain);
   if (!cleanDomain) return null;
 
-  const targetUrls = [
-    `https://${cleanDomain}`,
-    `https://www.${cleanDomain}`,
-    `http://${cleanDomain}`
-  ];
-
-  let homepageHtml = '';
-  let successfulBase = '';
-
-  // 1. Fetch Homepage
-  for (const url of targetUrls) {
-    try {
-      const res = await fetch(url, {
-        headers: BROWSER_HEADERS,
-        redirect: 'follow',
-        signal: AbortSignal.timeout(3500)
-      });
-      if (res.ok) {
-        homepageHtml = await res.text();
-        successfulBase = url;
-        break;
-      }
-    } catch {}
+  // 1. Fetch HTTPS variants concurrently, fallback to HTTP only if HTTPS fails
+  let homeFetch = await fetchFirstOk([`https://${cleanDomain}`, `https://www.${cleanDomain}`], 2000);
+  if (!homeFetch) {
+    homeFetch = await fetchFirstOk([`http://${cleanDomain}`], 1800);
   }
+
+  const homepageHtml = homeFetch?.html || '';
+  const successfulBase = homeFetch?.url || '';
 
   // 2. Analyze Homepage Content
   if (homepageHtml) {
@@ -79,8 +85,7 @@ async function crawlWebsiteForCountry(domain: string): Promise<DomainCountryReso
       };
     }
 
-    // 3. Proactively Probe Contact & Impressum Pages
-    // Discover contact links in homepage HTML or try standard paths
+    // 3. Proactively Probe Contact & Impressum Pages in parallel
     const contactLinksFound = Array.from(
       homepageHtml.matchAll(/<a[^>]+href=["']([^"']*(?:contact|impressum|kontakt|about|locations|offices|legal)[^"']*)["']/gi)
     )
@@ -93,46 +98,48 @@ async function crawlWebsiteForCountry(domain: string): Promise<DomainCountryReso
         if (link.startsWith('http://') || link.startsWith('https://')) {
           pagesToProbe.add(link);
         } else if (successfulBase) {
-          const resolved = new URL(link, successfulBase).href;
-          pagesToProbe.add(resolved);
+          pagesToProbe.add(new URL(link, successfulBase).href);
         }
       } catch {}
     }
 
-    // Add standard fallback paths
-    const standardPaths = ['/contact', '/contact-us', '/about', '/about-us', '/impressum', '/locations'];
+    const standardPaths = ['/contact', '/contact-us', '/about', '/impressum', '/locations'];
     for (const p of standardPaths) {
       if (successfulBase) pagesToProbe.add(`${successfulBase.replace(/\/$/, '')}${p}`);
     }
 
-    // Probe up to 3 candidate pages
     const probeList = Array.from(pagesToProbe).slice(0, 3);
-    for (const pageUrl of probeList) {
-      try {
-        const contactRes = await fetch(pageUrl, {
-          headers: BROWSER_HEADERS,
-          redirect: 'follow',
-          signal: AbortSignal.timeout(3000)
-        });
-        if (contactRes.ok) {
+    if (probeList.length > 0) {
+      const probeResults = await Promise.allSettled(
+        probeList.map(async (pageUrl) => {
+          const contactRes = await fetch(pageUrl, {
+            headers: BROWSER_HEADERS,
+            redirect: 'follow',
+            signal: AbortSignal.timeout(2000)
+          });
+          if (!contactRes.ok) return null;
           const contactHtml = await contactRes.text();
           const contactAnalysis = analyzeWebsiteHtmlForCountry(contactHtml, cleanDomain, pageUrl);
-          if (contactAnalysis) {
-            const shortPath = pageUrl.replace(/^https?:\/\/[^\/]+/, '') || '/';
-            return {
-              domain: cleanDomain,
-              country: contactAnalysis.country,
-              confidence: contactAnalysis.confidence,
-              method: contactAnalysis.method,
-              evidence: `${contactAnalysis.evidence} (verified on ${shortPath})`,
-              flag: getCountryFlag(contactAnalysis.country)
-            };
-          }
+          if (!contactAnalysis) return null;
+          const shortPath = pageUrl.replace(/^https?:\/\/[^\/]+/, '') || '/';
+          return {
+            domain: cleanDomain,
+            country: contactAnalysis.country,
+            confidence: contactAnalysis.confidence,
+            method: contactAnalysis.method,
+            evidence: `${contactAnalysis.evidence} (verified on ${shortPath})`,
+            flag: getCountryFlag(contactAnalysis.country)
+          } as DomainCountryResolution;
+        })
+      );
+
+      for (const settled of probeResults) {
+        if (settled.status === 'fulfilled' && settled.value) {
+          return settled.value;
         }
-      } catch {}
+      }
     }
 
-    // If home had an acceptable match, return it
     if (homeAnalysis) {
       return {
         domain: cleanDomain,
@@ -149,8 +156,7 @@ async function crawlWebsiteForCountry(domain: string): Promise<DomainCountryReso
 }
 
 /**
- * Multi-Engine Search Grounding for Domain Headquarters
- * Combines DuckDuckGo Instant Answer, Bing Organic Search, and Wikipedia API
+ * Multi-Engine Search Grounding for Domain Headquarters (Parallel Execution)
  */
 async function searchEngineCountryGrounding(domain: string): Promise<DomainCountryResolution | null> {
   const cleanDomain = cleanDomainName(domain);
@@ -159,116 +165,98 @@ async function searchEngineCountryGrounding(domain: string): Promise<DomainCount
     .replace(/[-_]/g, ' ')
     .trim();
 
-  // Tier 1: DuckDuckGo Instant Answer API (Direct company name)
-  try {
-    const ddgApiUrl = `https://api.duckduckgo.com/?q=${encodeURIComponent(companyName)}&format=json&no_html=1&skip_disambig=1`;
-    const ddgRes = await fetch(ddgApiUrl, {
-      headers: { "User-Agent": "Mozilla/5.0" },
-      signal: AbortSignal.timeout(2800)
-    });
-    if (ddgRes.ok) {
-      const data = await ddgRes.json();
-      const text = `${data.Heading || ''} ${data.AbstractText || ''}`.trim();
-      if (text.length >= 25) {
-        const analysis = analyzeSearchSnippetForCountry(text, data.Heading);
-        if (analysis) {
-          return {
-            domain: cleanDomain,
-            country: analysis.country,
-            confidence: analysis.confidence,
-            method: 'search_engine',
-            evidence: `Search Engine (DuckDuckGo Knowledge): ${analysis.evidence}`,
-            flag: getCountryFlag(analysis.country)
-          };
-        }
-      }
-    }
-  } catch {}
-
-  // Tier 2: DuckDuckGo Instant Answer API (With "company" suffix)
-  try {
-    const ddgCompanyUrl = `https://api.duckduckgo.com/?q=${encodeURIComponent(companyName + ' company')}&format=json&no_html=1&skip_disambig=1`;
-    const ddgCompRes = await fetch(ddgCompanyUrl, {
-      headers: { "User-Agent": "Mozilla/5.0" },
-      signal: AbortSignal.timeout(2800)
-    });
-    if (ddgCompRes.ok) {
-      const data = await ddgCompRes.json();
-      const text = `${data.Heading || ''} ${data.AbstractText || ''}`.trim();
-      if (text.length >= 25) {
-        const analysis = analyzeSearchSnippetForCountry(text, data.Heading);
-        if (analysis) {
-          return {
-            domain: cleanDomain,
-            country: analysis.country,
-            confidence: analysis.confidence,
-            method: 'search_engine',
-            evidence: `Search Engine (DuckDuckGo Corporate Graph): ${analysis.evidence}`,
-            flag: getCountryFlag(analysis.country)
-          };
-        }
-      }
-    }
-  } catch {}
-
-  // Tier 3: Bing Organic Search Engine (Captions extraction)
-  try {
-    const bingUrl = `https://www.bing.com/search?q=${encodeURIComponent('"' + cleanDomain + '" company headquarters country')}&setlang=en`;
-    const bingRes = await fetch(bingUrl, {
-      headers: {
-        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
-        "Accept-Language": "en-US,en;q=0.9"
-      },
-      signal: AbortSignal.timeout(3500)
-    });
-
-    if (bingRes.ok) {
-      const html = await bingRes.text();
-      const captions = Array.from(html.matchAll(/<div[^>]+class="[^"]*b_caption[^"]*"[^>]*>([\s\S]*?)<\/div>/gi))
-        .map(m => m[1].replace(/<[^>]*>/g, ' ').replace(/\s+/g, ' ').trim());
-
-      for (const cap of captions) {
-        if (cap.length >= 25) {
-          const analysis = analyzeSearchSnippetForCountry(cap);
+  const ddgTask = async (): Promise<DomainCountryResolution | null> => {
+    try {
+      const ddgApiUrl = `https://api.duckduckgo.com/?q=${encodeURIComponent(companyName)}&format=json&no_html=1&skip_disambig=1`;
+      const ddgRes = await fetch(ddgApiUrl, {
+        headers: { "User-Agent": "Mozilla/5.0" },
+        signal: AbortSignal.timeout(2200)
+      });
+      if (ddgRes.ok) {
+        const data = await ddgRes.json();
+        const text = `${data.Heading || ''} ${data.AbstractText || ''}`.trim();
+        if (text.length >= 25) {
+          const analysis = analyzeSearchSnippetForCountry(text, data.Heading);
           if (analysis) {
             return {
               domain: cleanDomain,
               country: analysis.country,
               confidence: analysis.confidence,
               method: 'search_engine',
-              evidence: `Search Engine (Bing Grounding): ${analysis.evidence}`,
+              evidence: `Search Engine (DuckDuckGo Knowledge): ${analysis.evidence}`,
               flag: getCountryFlag(analysis.country)
             };
           }
         }
       }
-    }
-  } catch {}
+    } catch {}
+    return null;
+  };
 
-  // Tier 4: Wikipedia Search & Knowledge Graph API
-  try {
-    const wikiUrl = `https://en.wikipedia.org/w/api.php?action=query&list=search&srsearch=${encodeURIComponent(companyName + ' company headquarters')}&format=json&origin=*`;
-    const wikiRes = await fetch(wikiUrl, { signal: AbortSignal.timeout(3000) });
-    if (wikiRes.ok) {
-      const wikiData = await wikiRes.json();
-      const firstHit = wikiData.query?.search?.[0];
-      if (firstHit && firstHit.snippet) {
-        const cleanSnippet = firstHit.snippet.replace(/<[^>]*>/g, ' ').trim();
-        const analysis = analyzeSearchSnippetForCountry(cleanSnippet, firstHit.title);
-        if (analysis) {
-          return {
-            domain: cleanDomain,
-            country: analysis.country,
-            confidence: analysis.confidence,
-            method: 'search_engine',
-            evidence: `Wikipedia Knowledge Base: ${analysis.evidence}`,
-            flag: getCountryFlag(analysis.country)
-          };
+  const bingTask = async (): Promise<DomainCountryResolution | null> => {
+    try {
+      const bingUrl = `https://www.bing.com/search?q=${encodeURIComponent('"' + cleanDomain + '" company headquarters country')}&setlang=en`;
+      const bingRes = await fetch(bingUrl, {
+        headers: {
+          "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
+          "Accept-Language": "en-US,en;q=0.9"
+        },
+        signal: AbortSignal.timeout(2200)
+      });
+      if (bingRes.ok) {
+        const html = await bingRes.text();
+        const captions = Array.from(html.matchAll(/<div[^>]+class="[^"]*b_caption[^"]*"[^>]*>([\s\S]*?)<\/div>/gi))
+          .map(m => m[1].replace(/<[^>]*>/g, ' ').replace(/\s+/g, ' ').trim());
+        for (const cap of captions) {
+          if (cap.length >= 25) {
+            const analysis = analyzeSearchSnippetForCountry(cap);
+            if (analysis) {
+              return {
+                domain: cleanDomain,
+                country: analysis.country,
+                confidence: analysis.confidence,
+                method: 'search_engine',
+                evidence: `Search Engine (Bing Grounding): ${analysis.evidence}`,
+                flag: getCountryFlag(analysis.country)
+              };
+            }
+          }
         }
       }
-    }
-  } catch {}
+    } catch {}
+    return null;
+  };
 
+  const wikiTask = async (): Promise<DomainCountryResolution | null> => {
+    try {
+      const wikiUrl = `https://en.wikipedia.org/w/api.php?action=query&list=search&srsearch=${encodeURIComponent(companyName + ' company headquarters')}&format=json&origin=*`;
+      const wikiRes = await fetch(wikiUrl, { signal: AbortSignal.timeout(2200) });
+      if (wikiRes.ok) {
+        const wikiData = await wikiRes.json();
+        const firstHit = wikiData.query?.search?.[0];
+        if (firstHit && firstHit.snippet) {
+          const cleanSnippet = firstHit.snippet.replace(/<[^>]*>/g, ' ').trim();
+          const analysis = analyzeSearchSnippetForCountry(cleanSnippet, firstHit.title);
+          if (analysis) {
+            return {
+              domain: cleanDomain,
+              country: analysis.country,
+              confidence: analysis.confidence,
+              method: 'search_engine',
+              evidence: `Wikipedia Knowledge Base: ${analysis.evidence}`,
+              flag: getCountryFlag(analysis.country)
+            };
+          }
+        }
+      }
+    } catch {}
+    return null;
+  };
+
+  const settled = await Promise.allSettled([ddgTask(), bingTask(), wikiTask()]);
+  for (const s of settled) {
+    if (s.status === 'fulfilled' && s.value) return s.value;
+  }
   return null;
 }
 
@@ -508,18 +496,22 @@ export async function resolveDomainDeeply(domain: string, apiKey?: string): Prom
 export async function resolveBatchDomainsDeeply(
   domains: string[],
   apiKey?: string,
-  concurrency = 5
+  concurrency = 30
 ): Promise<DomainCountryResolution[]> {
   const cleanDomains = Array.from(new Set(domains.map(cleanDomainName).filter(Boolean)));
-  const results: DomainCountryResolution[] = [];
+  const results: DomainCountryResolution[] = new Array(cleanDomains.length);
 
-  // Split into chunks of `concurrency`
-  for (let i = 0; i < cleanDomains.length; i += concurrency) {
-    const chunk = cleanDomains.slice(i, i + concurrency);
-    const chunkPromises = chunk.map(dom => resolveDomainDeeply(dom, apiKey));
-    const chunkResults = await Promise.all(chunkPromises);
-    results.push(...chunkResults);
-  }
+  let idx = 0;
+  const workerCount = Math.min(concurrency, cleanDomains.length);
+  await Promise.all(
+    Array.from({ length: workerCount }, async () => {
+      while (true) {
+        const current = idx++;
+        if (current >= cleanDomains.length) break;
+        results[current] = await resolveDomainDeeply(cleanDomains[current], apiKey);
+      }
+    })
+  );
 
   // For domains still 'Unknown', if Gemini API key exists and quota is not in cooldown, do a quick batch AI lookup
   const stillUnknown = results.filter(r => r.country === 'Unknown').map(r => r.domain);

@@ -12,6 +12,17 @@ export type NonBusinessCategory =
   | 'invalid'
   | 'dead_mx';
 
+export type JunkSubType =
+  | 'url_encoded'
+  | 'ticketing_migration_token'
+  | 'mail_trace_log'
+  | 'uuid_guid'
+  | 'numeric_web_handle'
+  | 'automated_bot'
+  | 'alphanumeric_hash'
+  | 'scraping_artifact'
+  | 'dummy_account';
+
 export interface BusinessFilterOptions {
   filterBank?: boolean;
   filterGovernment?: boolean;
@@ -39,6 +50,7 @@ export const DEFAULT_BUSINESS_FILTER_OPTIONS: BusinessFilterOptions = {
 export interface BusinessFilterResult {
   isBusiness: boolean;
   category: 'business' | NonBusinessCategory;
+  junkSubType?: JunkSubType;
   reason?: string;
   matchedRule?: string;
 }
@@ -200,6 +212,198 @@ const WEBMAIL_TYPOS = new Set([
   'icoud.com', 'iclud.com', 'prtonmail.com', 'prton.me'
 ]);
 
+// Precompiled single-pass RegExes for O(1) keyword/pattern matching
+const escapeRe = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+
+const GOV_TLD_REGEX = new RegExp(
+  `(?:^|\\.)(?:gov|gouv|gob|mil|gv|bund|etat)(?:$|\\.)|(?:^|\\.)(?:admin\\.ch|europa\\.eu)$|(?:${GOV_TLD_SUBSTRINGS.map(escapeRe).join('|')})`,
+  'i'
+);
+const GOV_KEYWORD_REGEX = new RegExp(`(?:${GOV_KEYWORDS.map(escapeRe).join('|')})`, 'i');
+const BANK_KEYWORD_REGEX = new RegExp(`(?:${BANK_KEYWORDS.map(escapeRe).join('|')})`, 'i');
+const EDU_TLD_REGEX = new RegExp(
+  `(?:^|\\.)(?:edu|ac)(?:$|\\.)|\\.school\\.nz$|(?:${EDU_TLD_SUBSTRINGS.map(escapeRe).join('|')})`,
+  'i'
+);
+const EDU_KEYWORD_REGEX = new RegExp(`(?:${EDU_KEYWORDS.map(escapeRe).join('|')})`, 'i');
+const NEWS_KEYWORD_REGEX = new RegExp(`(?:${NEWS_DOMAIN_KEYWORDS.map(escapeRe).join('|')})`, 'i');
+
+const EMAIL_SYNTAX_REGEX = /^[a-zA-Z0-9.!#$%&'*+/=?^_`{|}~-]+@[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?(?:\.[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?)+$/;
+
+const BOT_USER_MARKER_REGEX = /(?:noreply|no-reply|no_reply|donotreply|do-not-reply|do_not_reply|newsletter|bounce|bounces|mailerdaemon|mailer-daemon|automated|auto-confirm|autoconfirm|auto-reply|autoreply|notification|notifications|unsubscribe|optout|system|sysadmin|postmaster|webmaster|hostmaster|^daemon)/i;
+const CLEAN_TARGET_BOT_REGEX = /(?:noreply|no-reply|donotreply|do-not-reply|newsletter|bounce|^daemon)/i;
+const JUNK_USER_COMBINED_REGEX = /^(?:image|part|attachment|frame|thumb|clip|img|file|document|scan|button|icon|logo|asset)\d+/i;
+
+const FILE_EXT_USER_REGEX = /\.(?:gif|jpe?g|png|bmp|svg|pdf|docx?|zip|rar|exe|dll|bin|ico|webp|css|js)$/i;
+const URL_ENCODED_REGEX = /%[0-9a-f]{2}/i;
+const UUID_USER_REGEX = /\{?[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\}?|^[0-9a-f]{24}$|^[0-9a-f]{32}$|[0-9a-f]{6,}-[0-9a-f]{4,}-[0-9a-f]{4,}/i;
+const MAIL_TRACE_SOFTWARE_REGEX = /(?:^|[._-])(?:hmail|hmailserver|postfix|sendmail|exim|qmail|dovecot|amavis|spamassassin|rspamd|procmail|phpmailer|swiftmailer|nodemailer|message-?id|msg-?id|thread-?id|bounce-?id|verp|prvs|srs[01]|smarthost|spooler)(?:$|[._-]|\d)/i;
+const UNIX_EPOCH_SEGMENT_REGEX = /(?:^|[._-])1[3-9]\d{8}(?:\d{3})?(?:$|[._-])/;
+const MULTI_NUMERIC_TRACE_REGEX = /^\d+(?:[._-]\d+){1,}(?:[._-][a-z0-9_-]+)*$/i;
+const MIGRATION_SCRIPT_USER_REGEX = /(?:^|[._-])(?:mig|migration|migrate|o365|0365|m365|autoprovision|provisioning|webhooks?|cron|nagios|zabbix|jenkins|deploy-?bot|faxmachine)(?:$|[._-]|\d)|^(?:tasks?|tickets?|sync)[._-]?\d+$/i;
+
+const TICKETING_TASK_DOMAINS = new Set([
+  'teamwork.com', 'zendesk.com', 'freshdesk.com', 'freshservice.com',
+  'helpscout.net', 'intercom-mail.com', 'intercom.io', 'asana.com',
+  'trello.com', 'atlassian.net', 'jira.com', 'clickup.com', 'monday.com',
+  'linear.app', 'basecamp.com', 'wrike.com', 'servicenow.com',
+  'hubspotemail.net', 'pardot.com', 'marketo.com', 'mandrillapp.com',
+  'sendgrid.net', 'amazonses.com', 'mailgun.org', 'postmarkapp.com',
+  'sparkpostmail.com', 'rsgsv.net', 'mcsv.net', 'mcdlv.net'
+]);
+const AUTOMATED_SUBDOMAIN_REGEX = /^(?:tasks?|tickets?|notify|notifications?|alerts?|mailer|bounce|bounces|noreply|no-reply|donotreply|automated|daemon|webhooks?|verp|tracking|trk|events|msgs?|mg\d*|em\d+)\./i;
+
+const CHINESE_NUMERIC_HANDLE_DOMAINS = new Set([
+  'qq.com', 'vip.qq.com', 'foxmail.com', 'sohu.com', 'vip.sohu.com',
+  '163.com', '126.com', 'yeah.net', 'sina.com', 'sina.cn', 'vip.sina.com',
+  'aliyun.com', '21cn.com', 'tom.com', '139.com', '189.cn', 'wo.cn'
+]);
+const CHINESE_NUMERIC_USER_REGEX = /^(?:\d{4,}|[a-z]{0,2}\d{5,}|\d+[-_.]\d+(?:[-_.]\d+)*)$/i;
+
+function isTicketingOrAutomatedDomain(domain: string): boolean {
+  if (TICKETING_TASK_DOMAINS.has(domain)) return true;
+  for (const d of TICKETING_TASK_DOMAINS) {
+    if (domain.endsWith('.' + d)) return true;
+  }
+  const dotCount = domain.split('.').length - 1;
+  if (dotCount >= 2 && AUTOMATED_SUBDOMAIN_REGEX.test(domain)) {
+    // Avoid false positive on 3-label ccTLD roots like tasks.co.uk
+    if (!(dotCount === 2 && /\.(?:co|com|org|net|gov|edu|ac)\.[a-z]{2}$/i.test(domain))) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function isChineseNumericWebmail(user: string, domain: string): boolean {
+  const isCnDomain =
+    CHINESE_NUMERIC_HANDLE_DOMAINS.has(domain) ||
+    domain.endsWith('.qq.com') ||
+    domain.endsWith('.sohu.com') ||
+    domain.endsWith('.163.com') ||
+    domain.endsWith('.126.com') ||
+    domain.endsWith('.sina.com');
+  return isCnDomain && CHINESE_NUMERIC_USER_REGEX.test(user);
+}
+
+const SYMBOL_USER_REGEX = /[+=%*~!?{}^$#&|/\\]/;
+const HYPHEN_NUM_1 = /^\d+[-_.]\d+([-_.]\d+)*$/;
+const HYPHEN_NUM_2 = /(^|[-_.])\d{4,}([-_.]|$)/;
+const HEX_HASH_1 = /^[0-9a-f]{10,}$/i;
+const HEX_HASH_2 = /[0-9a-f]{12,}/i;
+const PURE_NUMERIC_REGEX = /^\d{3,}$/;
+const YEAR_SUFFIX_REGEX = /^[a-z._-]{2,}(?:19\d{2}|20[0-3]\d)$/i;
+const DUMMY_ACCOUNT_REGEX = /^(?:test|demo|sample|asdf|qwerty|123456|testing|fake|foo|bar|null|none|devnull|user|users|username|user1|user2|dummy|placeholder)$/i;
+
+// Domain classification memoization cache (turns repeated domain checks into O(1) lookup)
+const domainEvalCache = new Map<string, BusinessFilterResult>();
+
+function getOptionsMask(options: BusinessFilterOptions): number {
+  let mask = 0;
+  if (options.filterDisposable !== false) mask |= 1;
+  if (options.filterBadSyntax !== false) mask |= 2;
+  if (options.filterGovernment !== false) mask |= 4;
+  if (options.filterBank !== false) mask |= 8;
+  if (options.filterEducation !== false) mask |= 16;
+  if (options.filterNews !== false) mask |= 32;
+  if (options.filterPublicWebmail === true) mask |= 64;
+  return mask;
+}
+
+const DOMAIN_OK_RESULT: BusinessFilterResult = { isBusiness: true, category: 'business' };
+
+function classifyDomainCached(domain: string, options: BusinessFilterOptions): BusinessFilterResult {
+  const mask = getOptionsMask(options);
+  const cacheKey = `${mask}:${domain}`;
+  const cached = domainEvalCache.get(cacheKey);
+  if (cached) return cached;
+
+  let res: BusinessFilterResult = DOMAIN_OK_RESULT;
+
+  if ((mask & 1) && DISPOSABLE_DOMAINS.has(domain)) {
+    res = {
+      isBusiness: false,
+      category: 'invalid',
+      reason: 'Temporary / disposable throwaway email service',
+      matchedRule: `Disposable domain ${domain}`
+    };
+  } else if ((mask & 2) && WEBMAIL_TYPOS.has(domain)) {
+    res = {
+      isBusiness: false,
+      category: 'invalid',
+      reason: `Misspelled webmail domain (@${domain})`,
+      matchedRule: `Typo domain`
+    };
+  } else if ((mask & 4) && GOV_TLD_REGEX.test(domain)) {
+    res = {
+      isBusiness: false,
+      category: 'government',
+      reason: 'Government or military agency domain (.gov/.mil/.gouv/.gob)',
+      matchedRule: 'Gov domain'
+    };
+  } else if ((mask & 4) && GOV_KEYWORD_REGEX.test(domain)) {
+    res = {
+      isBusiness: false,
+      category: 'government',
+      reason: 'Government organization keyword in domain',
+      matchedRule: 'Gov domain keyword'
+    };
+  } else if ((mask & 8) && (domain.endsWith('.bank') || domain.endsWith('.creditunion') || EXACT_BANK_DOMAINS.has(domain))) {
+    res = {
+      isBusiness: false,
+      category: 'bank',
+      reason: 'Banking or financial service institution',
+      matchedRule: `Financial domain ${domain}`
+    };
+  } else if ((mask & 8) && BANK_KEYWORD_REGEX.test(domain)) {
+    res = {
+      isBusiness: false,
+      category: 'bank',
+      reason: 'Bank or financial institution keyword',
+      matchedRule: `Bank keyword in ${domain}`
+    };
+  } else if ((mask & 16) && EDU_TLD_REGEX.test(domain)) {
+    res = {
+      isBusiness: false,
+      category: 'education',
+      reason: 'Educational or academic institution domain (.edu/.ac)',
+      matchedRule: 'Edu domain'
+    };
+  } else if ((mask & 16) && EDU_KEYWORD_REGEX.test(domain)) {
+    res = {
+      isBusiness: false,
+      category: 'education',
+      reason: 'Academic institution or university keyword',
+      matchedRule: 'Edu keyword'
+    };
+  } else if ((mask & 32) && NEWS_DOMAINS.has(domain)) {
+    res = {
+      isBusiness: false,
+      category: 'news',
+      reason: 'News or media outlet domain',
+      matchedRule: `News publication ${domain}`
+    };
+  } else if ((mask & 32) && NEWS_KEYWORD_REGEX.test(domain)) {
+    res = {
+      isBusiness: false,
+      category: 'news',
+      reason: 'News, media, or press agency',
+      matchedRule: `Media keyword in ${domain}`
+    };
+  } else if ((mask & 64) && isPublicDomain(domain)) {
+    res = {
+      isBusiness: false,
+      category: 'public_webmail',
+      reason: 'Free consumer public webmail provider (Gmail/Yahoo/Outlook/etc.)',
+      matchedRule: `Public domain ${domain}`
+    };
+  }
+
+  if (domainEvalCache.size > 50000) domainEvalCache.clear();
+  domainEvalCache.set(cacheKey, res);
+  return res;
+}
+
 /**
  * Validates whether an email is a legitimate commercial/business email
  * or falls into excluded non-business categories (Bank, Gov, Edu, News, Webmaster/Bot, Computer Generated, Public Webmail, Invalid).
@@ -210,18 +414,17 @@ export function classifyBusinessEmail(
 ): BusinessFilterResult {
   const trimmed = (email || '').trim().replace(/^[<"']+|[>"']+$/g, '');
   
-  // Syntax check
-  if (!trimmed || !trimmed.includes('@')) {
+  const atIdx = trimmed.indexOf('@');
+  if (!trimmed || atIdx <= 0) {
     return { isBusiness: false, category: 'invalid', reason: 'Missing @ symbol' };
   }
 
-  const parts = trimmed.split('@');
-  if (parts.length !== 2) {
+  if (trimmed.indexOf('@', atIdx + 1) !== -1) {
     return { isBusiness: false, category: 'invalid', reason: 'Multiple @ symbols' };
   }
 
-  const user = parts[0].trim().toLowerCase();
-  const domain = parts[1].trim().toLowerCase();
+  const user = trimmed.slice(0, atIdx).trim().toLowerCase();
+  const domain = trimmed.slice(atIdx + 1).trim().toLowerCase();
 
   if (!user || !domain) {
     return { isBusiness: false, category: 'invalid', reason: 'Empty username or domain' };
@@ -231,209 +434,127 @@ export function classifyBusinessEmail(
     return { isBusiness: false, category: 'invalid', reason: 'Invalid or missing domain TLD' };
   }
 
-  // Check email syntax regex
-  const emailRegex = /^[a-zA-Z0-9.!#$%&'*+/=?^_`{|}~-]+@[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?(?:\.[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?)+$/;
-  if (!emailRegex.test(trimmed)) {
+  if (!EMAIL_SYNTAX_REGEX.test(trimmed)) {
     return { isBusiness: false, category: 'invalid', reason: 'Malformed email syntax characters' };
   }
 
-  // 1. Webmail Typos & Disposable Email Filter
-  if (options.filterDisposable !== false) {
-    if (DISPOSABLE_DOMAINS.has(domain)) {
-      return { 
-        isBusiness: false, 
-        category: 'invalid', 
-        reason: 'Temporary / disposable throwaway email service', 
-        matchedRule: `Disposable domain ${domain}` 
-      };
-    }
+  // Explicit junk-prefix & trace detection (runs before public webmail/domain buckets so junk sub-types are surfaced accurately)
+  // A. URL-Encoded Prefixes (%20..., %6B%68och...)
+  if (URL_ENCODED_REGEX.test(user) || URL_ENCODED_REGEX.test(domain)) {
+    return {
+      isBusiness: false,
+      category: 'computer_generated',
+      junkSubType: 'url_encoded',
+      reason: `URL-encoded percent-hex prefix/string ("${user}@") artifact`,
+      matchedRule: 'URL-encoded prefix (%XX)'
+    };
   }
 
-  if (options.filterBadSyntax !== false) {
-    if (WEBMAIL_TYPOS.has(domain)) {
-      return { 
-        isBusiness: false, 
-        category: 'invalid', 
-        reason: `Misspelled webmail domain (@${domain})`, 
-        matchedRule: `Typo domain` 
-      };
-    }
+  // B. Automated Ticketing & Task Manager Domains (e.g. tasks.teamwork.com, zendesk, asana, notify.*)
+  if (options.filterWebmasterBot !== false && isTicketingOrAutomatedDomain(domain)) {
+    return {
+      isBusiness: false,
+      category: 'webmaster_bot',
+      junkSubType: 'ticketing_migration_token',
+      reason: `Automated notification / ticketing system domain (@${domain})`,
+      matchedRule: `Ticketing/notification domain ${domain}`
+    };
   }
 
-  // 1. Government & Military Filter (ALWAYS filter out government entities, even if username is info/contact)
-  // User explicitly requested: "orther like gov. etc remove too if not removed"
-  if (options.filterGovernment !== false) {
-    const isGovTLD = 
-      /(^|\.)gov($|\.)/i.test(domain) ||
-      /(^|\.)gouv($|\.)/i.test(domain) ||
-      /(^|\.)gob($|\.)/i.test(domain) ||
-      /(^|\.)mil($|\.)/i.test(domain) ||
-      /(^|\.)gv($|\.)/i.test(domain) ||
-      /(^|\.)bund($|\.)/i.test(domain) ||
-      /(^|\.)etat($|\.)/i.test(domain) ||
-      /(^|\.)admin\.ch$/i.test(domain) ||
-      /(^|\.)europa\.eu$/i.test(domain) ||
-      GOV_TLD_SUBSTRINGS.some(tld => domain.endsWith(tld) || domain.includes(tld));
-
-    if (isGovTLD) {
-      return { 
-        isBusiness: false, 
-        category: 'government', 
-        reason: 'Government or military agency domain (.gov/.mil/.gouv/.gob)', 
-        matchedRule: 'Gov domain' 
-      };
-    }
-
-    const isGovKeyword = GOV_KEYWORDS.some(kw => domain.includes(kw));
-    if (isGovKeyword) {
-      return { 
-        isBusiness: false, 
-        category: 'government', 
-        reason: 'Government organization keyword in domain', 
-        matchedRule: 'Gov domain keyword' 
-      };
-    }
+  // C. Migration / Script / Provisioning User Tokens (e.g. 0365.mig@, provision@, webhook@)
+  if (options.filterWebmasterBot !== false && MIGRATION_SCRIPT_USER_REGEX.test(user)) {
+    return {
+      isBusiness: false,
+      category: 'webmaster_bot',
+      junkSubType: 'ticketing_migration_token',
+      reason: `System migration / script / ticketing token ("${user}@")`,
+      matchedRule: `Migration/ticketing token "${user}"`
+    };
   }
 
-  // 2. Bank & Financial Institutions Filter
-  if (options.filterBank !== false) {
-    if (domain.endsWith('.bank') || domain.endsWith('.creditunion') || EXACT_BANK_DOMAINS.has(domain)) {
-      return { 
-        isBusiness: false, 
-        category: 'bank', 
-        reason: 'Banking or financial service institution', 
-        matchedRule: `Financial domain ${domain}` 
-      };
-    }
-
-    const isBankKeyword = BANK_KEYWORDS.some(kw => domain.includes(kw));
-    if (isBankKeyword) {
-      return { 
-        isBusiness: false, 
-        category: 'bank', 
-        reason: 'Bank or financial institution keyword', 
-        matchedRule: `Bank keyword in ${domain}` 
-      };
-    }
+  // D. UUID / GUID Strings (e.g. 00e0e83d-d793-36d3-2ce3-4da60678bbe2@...)
+  if (options.filterComputerGenerated !== false && UUID_USER_REGEX.test(user)) {
+    return {
+      isBusiness: false,
+      category: 'computer_generated',
+      junkSubType: 'uuid_guid',
+      reason: 'Database UUID / GUID identifier in username',
+      matchedRule: 'UUID / GUID string'
+    };
   }
 
-  // 3. Education & Academic Filter
-  if (options.filterEducation !== false) {
-    const isEduTLD = 
-      /(^|\.)edu($|\.)/i.test(domain) ||
-      /(^|\.)ac($|\.)/i.test(domain) ||
-      domain.endsWith('.school.nz') ||
-      EDU_TLD_SUBSTRINGS.some(tld => domain.endsWith(tld) || domain.includes(tld));
-
-    if (isEduTLD) {
-      return { 
-        isBusiness: false, 
-        category: 'education', 
-        reason: 'Educational or academic institution domain (.edu/.ac)', 
-        matchedRule: 'Edu domain' 
-      };
-    }
-
-    const isEduKeyword = EDU_KEYWORDS.some(kw => domain.includes(kw) || user.includes(kw));
-    if (isEduKeyword) {
-      return { 
-        isBusiness: false, 
-        category: 'education', 
-        reason: 'Academic institution or university keyword', 
-        matchedRule: 'Edu keyword' 
-      };
-    }
+  // E. Log & Mail Server Trace Strings (e.g. 05.32354.1661280799510.hmail..., 1478.1733146500926.hmail...)
+  if (
+    options.filterComputerGenerated !== false &&
+    (MAIL_TRACE_SOFTWARE_REGEX.test(user) || UNIX_EPOCH_SEGMENT_REGEX.test(user) || MULTI_NUMERIC_TRACE_REGEX.test(user))
+  ) {
+    return {
+      isBusiness: false,
+      category: 'computer_generated',
+      junkSubType: 'mail_trace_log',
+      reason: `Mail server log trace / Unix timestamp / sequence ID ("${user}@")`,
+      matchedRule: 'Mail trace log string'
+    };
   }
 
-  // 4. News & Media Outlets Filter
-  if (options.filterNews !== false) {
-    if (NEWS_DOMAINS.has(domain)) {
-      return { 
-        isBusiness: false, 
-        category: 'news', 
-        reason: 'News or media outlet domain', 
-        matchedRule: `News publication ${domain}` 
-      };
-    }
-
-    if (NEWS_USERNAMES.has(user)) {
-      return { 
-        isBusiness: false, 
-        category: 'news', 
-        reason: 'Press/media desk mailbox', 
-        matchedRule: `Press mailbox "${user}@"` 
-      };
-    }
-
-    const isNewsDomainKeyword = NEWS_DOMAIN_KEYWORDS.some(kw => domain.includes(kw));
-    if (isNewsDomainKeyword) {
-      return { 
-        isBusiness: false, 
-        category: 'news', 
-        reason: 'News, media, or press agency', 
-        matchedRule: `Media keyword in ${domain}` 
-      };
-    }
+  // F. Random QQ / Sohu / Chinese Web Service Numeric Handles (e.g. 1042195826@qq.com, 1243097631283437568@sohu.com)
+  if (
+    (options.filterComputerGenerated !== false || options.filterPublicWebmail === true) &&
+    isChineseNumericWebmail(user, domain)
+  ) {
+    return {
+      isBusiness: false,
+      category: 'computer_generated',
+      junkSubType: 'numeric_web_handle',
+      reason: `Mass-imported numeric user handle from Chinese web service (@${domain})`,
+      matchedRule: `QQ/Sohu numeric handle @${domain}`
+    };
   }
 
-  // 5. Public Webmail Filter (Gmail, Yahoo, Outlook, Hotmail, etc.)
-  if (options.filterPublicWebmail === true) {
-    if (isPublicDomain(domain)) {
-      return { 
-        isBusiness: false, 
-        category: 'public_webmail', 
-        reason: 'Free consumer public webmail provider (Gmail/Yahoo/Outlook/etc.)', 
-        matchedRule: `Public domain ${domain}` 
-      };
-    }
+  // Fast O(1) memoized domain checks (disposable, typo, gov, bank, edu, news, public webmail)
+  const domainRes = classifyDomainCached(domain, options);
+  if (!domainRes.isBusiness) {
+    return domainRes;
+  }
+
+  if (options.filterEducation !== false && EDU_KEYWORD_REGEX.test(user)) {
+    return {
+      isBusiness: false,
+      category: 'education',
+      reason: 'Academic institution or university keyword',
+      matchedRule: 'Edu keyword'
+    };
+  }
+
+  if (options.filterNews !== false && NEWS_USERNAMES.has(user)) {
+    return {
+      isBusiness: false,
+      category: 'news',
+      reason: 'Press/media desk mailbox',
+      matchedRule: `Press mailbox "${user}@"`
+    };
   }
 
   // Check if username is an explicitly protected commercial/business mailbox (e.g. info, sales, order, office)
   const isProtected = isProtectedBusinessUser(user);
 
   // 6. Webmaster, Technical, No-Reply & Bot Filter
-  // User requested: "noreply, generic email with toomuch numbers or alphanumeric symbols"
   if (options.filterWebmasterBot !== false && !isProtected) {
     if (FORBIDDEN_USERNAMES.has(user)) {
       return { 
         isBusiness: false, 
-        category: 'webmaster_bot', 
+        category: 'webmaster_bot',
+        junkSubType: 'automated_bot',
         reason: 'Technical, generic, or automated system mailbox', 
         matchedRule: `Username "${user}"` 
       };
     }
 
-    if (
-      user.includes('noreply') || 
-      user.includes('no-reply') || 
-      user.includes('no_reply') ||
-      user.includes('donotreply') || 
-      user.includes('do-not-reply') || 
-      user.includes('do_not_reply') ||
-      user.includes('newsletter') ||
-      user.includes('bounce') ||
-      user.includes('bounces') ||
-      user.startsWith('daemon') ||
-      user.startsWith('mailer-daemon') ||
-      user.includes('mailerdaemon') ||
-      user.includes('automated') ||
-      user.includes('auto-confirm') ||
-      user.includes('autoconfirm') ||
-      user.includes('auto-reply') ||
-      user.includes('autoreply') ||
-      user.includes('notification') ||
-      user.includes('notifications') ||
-      user.includes('unsubscribe') ||
-      user.includes('optout') ||
-      user.includes('system') ||
-      user.includes('sysadmin') ||
-      user.includes('postmaster') ||
-      user.includes('webmaster') ||
-      user.includes('hostmaster')
-    ) {
+    if (BOT_USER_MARKER_REGEX.test(user)) {
       return { 
         isBusiness: false, 
-        category: 'webmaster_bot', 
+        category: 'webmaster_bot',
+        junkSubType: 'automated_bot',
         reason: 'Automated notification, no-reply or system bot mailbox', 
         matchedRule: `Contains automated marker in "${user}"` 
       };
@@ -441,94 +562,81 @@ export function classifyBusinessEmail(
   }
 
   // 7. Computer-Generated / Alphanumeric Hashes / Excessive Numbers / Symbols / Scraping Artifacts
-  // User examples:
-  // - 171076322565f82cd9c7b69466369597@ (hex hash / machine ID)
-  // - reply+169f9985-d69d-41b7-9226-63f848a9fe78 (plus addressing + UUID)
-  // - noreply (handled above)
-  // - 51249-1755018000-1755028800@ (hyphenated numeric timestamp IDs)
-  // - monday.49.14d (alphanumeric hash segments)
   if (options.filterComputerGenerated !== false && !isProtected) {
-    // 7a. Plus-addressing subaddresses (often used by automated bots & ticketing systems)
     if (user.includes('+')) {
       return {
         isBusiness: false,
         category: 'computer_generated',
+        junkSubType: 'ticketing_migration_token',
         reason: 'Automated plus-address / ticketing token',
         matchedRule: `Plus-addressing "${user}"`
       };
     }
 
-    // 7b. UUID in username
-    const isUUID = /[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/i.test(user) || /[0-9a-f]{6,}-[0-9a-f]{4,}/i.test(user);
-    if (isUUID) {
+    if (SYMBOL_USER_REGEX.test(user)) {
       return {
         isBusiness: false,
         category: 'computer_generated',
-        reason: 'UUID / system tracking token in username',
-        matchedRule: 'UUID pattern'
-      };
-    }
-
-    // 7c. Unwanted symbols in username
-    if (/[+=%*~!?{}^$#&|/\\]/.test(user)) {
-      return {
-        isBusiness: false,
-        category: 'computer_generated',
+        junkSubType: 'alphanumeric_hash',
         reason: 'Unwanted alphanumeric symbols in username',
         matchedRule: 'Symbol characters'
       };
     }
 
-    // 7d. Check junk / file attachments / scrap artifacts
-    const isJunkPattern = JUNK_USER_PATTERNS.some(re => re.test(user));
-    const hasFileExt = /\.(gif|jpg|jpeg|png|bmp|svg|pdf|doc|docx|zip|rar|exe|dll|bin|ico|webp|css|js)$/i.test(user);
+    const isJunkPattern = JUNK_USER_COMBINED_REGEX.test(user);
+    const hasFileExt = FILE_EXT_USER_REGEX.test(user);
     if (isJunkPattern || hasFileExt) {
       return {
         isBusiness: false,
         category: 'computer_generated',
+        junkSubType: 'scraping_artifact',
         reason: 'Attachment file or scraping artifact',
         matchedRule: isJunkPattern ? 'Attachment pattern' : 'File extension'
       };
     }
 
-    // 7e. Hyphenated or dotted numeric IDs (e.g. 51249-1755018000-1755028800)
-    if (/^\d+[-_.]\d+([-_.]\d+)*$/.test(user) || /(^|[-_.])\d{4,}([-_.]|$)/.test(user)) {
+    if (HYPHEN_NUM_1.test(user) || HYPHEN_NUM_2.test(user)) {
       return {
         isBusiness: false,
         category: 'computer_generated',
+        junkSubType: 'mail_trace_log',
         reason: 'Numeric timestamp or calendar tracking token ID',
         matchedRule: 'Hyphenated numeric ID'
       };
     }
 
-    // 7f. Hex hashes and machine IDs (e.g. 171076322565f82cd9c7b69466369597)
-    if (/^[0-9a-f]{10,}$/i.test(user) || /[0-9a-f]{12,}/i.test(user)) {
+    if (HEX_HASH_1.test(user) || HEX_HASH_2.test(user)) {
       return {
         isBusiness: false,
         category: 'computer_generated',
+        junkSubType: 'alphanumeric_hash',
         reason: 'Hexadecimal hash / machine-generated mailbox ID',
         matchedRule: 'Hex hash'
       };
     }
 
-    // 7g. Pure numeric usernames of 3+ digits (e.g. 123@, 987654@)
-    if (/^\d{3,}$/.test(user)) {
+    if (PURE_NUMERIC_REGEX.test(user)) {
       return {
         isBusiness: false,
         category: 'computer_generated',
+        junkSubType: 'numeric_web_handle',
         reason: `Pure numeric mailbox ID (${user.length} digits in username)`,
         matchedRule: 'Pure numeric ID'
       };
     }
 
-    // 7h. Excessive digits check (e.g. >= 4 digits unless standard year suffix like john1995, alex2024)
-    const numDigits = (user.match(/\d/g) || []).length;
-    const isYearSuffix = /^[a-z._-]{2,}(19\d{2}|20[0-3]\d)$/i.test(user);
-    if (!isYearSuffix) {
+    let numDigits = 0;
+    for (let i = 0; i < user.length; i++) {
+      const code = user.charCodeAt(i);
+      if (code >= 48 && code <= 57) numDigits++;
+    }
+
+    if (numDigits > 0 && !YEAR_SUFFIX_REGEX.test(user)) {
       if (numDigits >= 4) {
         return {
           isBusiness: false,
           category: 'computer_generated',
+          junkSubType: 'alphanumeric_hash',
           reason: `Excessive numeric characters (${numDigits} digits in username)`,
           matchedRule: 'Excessive numbers'
         };
@@ -537,63 +645,67 @@ export function classifyBusinessEmail(
         return {
           isBusiness: false,
           category: 'computer_generated',
+          junkSubType: 'alphanumeric_hash',
           reason: `High proportion of numbers (${numDigits} numbers in "${user}")`,
           matchedRule: 'High numeric ratio'
         };
       }
     }
 
-    // 7i. Alphanumeric hash segments (e.g. monday.49.14d, user.9a.3f)
     const segments = user.split(/[._-]/);
-    const suspiciousSegments = segments.filter(seg => {
-      // Pure numbers of 2+ digits (e.g. "49")
-      if (/^\d{2,}$/.test(seg)) return true;
-      // Mixed short alphanumeric hash (e.g. "14d", "9a", "3f2", "65f8", "49x", "a1")
-      if (seg.length >= 2 && /\d/.test(seg) && /[a-z]/i.test(seg) && seg.length <= 6) return true;
-      // Long hex string
-      if (seg.length >= 5 && /^[0-9a-f]+$/i.test(seg)) return true;
-      return false;
-    });
+    if (segments.length >= 2 || segments[0].length >= 3) {
+      const suspiciousSegments: string[] = [];
+      for (const seg of segments) {
+        if (/^\d{2,}$/.test(seg)) suspiciousSegments.push(seg);
+        else if (seg.length >= 2 && seg.length <= 6 && /\d/.test(seg) && /[a-z]/i.test(seg)) suspiciousSegments.push(seg);
+        else if (seg.length >= 5 && /^[0-9a-f]+$/i.test(seg)) suspiciousSegments.push(seg);
+      }
 
-    if (suspiciousSegments.length >= 1 && (segments.length >= 2 || suspiciousSegments[0].length >= 3)) {
-      return {
-        isBusiness: false,
-        category: 'computer_generated',
-        reason: `Alphanumeric hash / machine token segment: "${suspiciousSegments.join(', ')}" in "${user}"`,
-        matchedRule: 'Alphanumeric hash segments'
-      };
+      if (suspiciousSegments.length >= 1 && (segments.length >= 2 || suspiciousSegments[0].length >= 3)) {
+        return {
+          isBusiness: false,
+          category: 'computer_generated',
+          junkSubType: 'alphanumeric_hash',
+          reason: `Alphanumeric hash / machine token segment: "${suspiciousSegments.join(', ')}" in "${user}"`,
+          matchedRule: 'Alphanumeric hash segments'
+        };
+      }
     }
 
-    // 7j. Dummy test accounts
-    const isDummyAccount = /^(test|demo|sample|asdf|qwerty|123456|testing|fake|foo|bar|null|none|devnull|user|users|username|user1|user2|dummy|placeholder)$/i.test(user);
-    if (isDummyAccount) {
+    if (DUMMY_ACCOUNT_REGEX.test(user)) {
       return {
         isBusiness: false,
         category: 'computer_generated',
+        junkSubType: 'dummy_account',
         reason: 'Generic placeholder or dummy test account',
         matchedRule: 'Dummy account'
       };
     }
   }
 
-  // Passed all filters -> Genuine business email
-  return { 
-    isBusiness: true, 
-    category: 'business' 
-  };
+  return DOMAIN_OK_RESULT;
+}
+
+export interface BatchMxDomainResult {
+  isLive: boolean;
+  hasMx: boolean;
+  hasA?: boolean;
+  mxHost?: string;
+  mxRecords?: string[];
+  provider?: string;
+  error?: string;
 }
 
 /**
- * Checks DNS MX records for multiple domains via the server batch endpoint,
- * with automatic fallback to client-side DNS-over-HTTPS (DoH) if hosted on Cloudflare
- * or when the backend server is unreachable.
+ * Checks DNS MX records for multiple domains via the server batch endpoint (100-worker Node DNS pool + cache),
+ * with automatic fallback to client-side DNS-over-HTTPS (DoH) at 30 concurrency.
  */
 export async function checkDomainsMxBatch(
-  domains: string[]
-): Promise<Record<string, { isLive: boolean; hasMx: boolean; mxHost?: string; error?: string }>> {
+  domains: string[],
+  options?: { checkA?: boolean }
+): Promise<Record<string, BatchMxDomainResult>> {
   if (!domains || domains.length === 0) return {};
   
-  // Deduplicate and normalize
   const uniqueDomains = Array.from(
     new Set(
       domains
@@ -605,36 +717,50 @@ export async function checkDomainsMxBatch(
 
   if (uniqueDomains.length === 0) return {};
 
-  // 1. Try server-side batch endpoint using safeFetchJson (handles empty/HTML responses safely)
+  // 1. Try server-side batch endpoint in 400-domain slices for near-instant throughput
   try {
-    const res = await safeFetchJson<{ results?: Record<string, { isLive: boolean; hasMx: boolean; mxHost?: string; error?: string }> }>(
-      '/api/verify-mx-batch',
-      {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ domains: uniqueDomains })
-      }
-    );
+    const combinedResults: Record<string, BatchMxDomainResult> = {};
+    const SERVER_CHUNK = 400;
+    let serverOk = true;
 
-    if (res.ok && res.data && res.data.results && Object.keys(res.data.results).length > 0) {
-      return res.data.results;
+    for (let i = 0; i < uniqueDomains.length; i += SERVER_CHUNK) {
+      const slice = uniqueDomains.slice(i, i + SERVER_CHUNK);
+      const res = await safeFetchJson<{ results?: Record<string, BatchMxDomainResult> }>(
+        '/api/verify-mx-batch',
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ domains: slice, checkA: Boolean(options?.checkA) })
+        }
+      );
+
+      if (res.ok && res.data && res.data.results && Object.keys(res.data.results).length > 0) {
+        Object.assign(combinedResults, res.data.results);
+      } else {
+        serverOk = false;
+        break;
+      }
+    }
+
+    if (serverOk && Object.keys(combinedResults).length > 0) {
+      return combinedResults;
     }
   } catch (err) {
     console.warn('[MX Batch Check] Server endpoint notice, engaging browser DoH fallback:', err);
   }
 
-  // 2. Browser-side DNS-over-HTTPS fallback (Cloudflare Pages / Static host resilience)
-  console.info(`[MX Batch Check] Resolving ${uniqueDomains.length} domains via client-side DNS-over-HTTPS (Cloudflare / DoH mode)...`);
-  const clientResults: Record<string, { isLive: boolean; hasMx: boolean; mxHost?: string; error?: string }> = {};
-  
-  const CHUNK_SIZE = 5;
-  for (let i = 0; i < uniqueDomains.length; i += CHUNK_SIZE) {
-    const chunk = uniqueDomains.slice(i, i + CHUNK_SIZE);
-    await Promise.all(
-      chunk.map(async (domain) => {
+  // 2. Browser-side DNS-over-HTTPS fallback at high concurrency (30 workers)
+  const clientResults: Record<string, BatchMxDomainResult> = {};
+  let idx = 0;
+  const concurrency = Math.min(30, uniqueDomains.length);
+  await Promise.all(
+    Array.from({ length: concurrency }, async () => {
+      while (true) {
+        const current = idx++;
+        if (current >= uniqueDomains.length) break;
+        const domain = uniqueDomains[current];
         try {
-          const res = await resolveDomainMxClientSide(domain);
-          clientResults[domain] = res;
+          clientResults[domain] = await resolveDomainMxClientSide(domain);
         } catch (e: any) {
           clientResults[domain] = {
             isLive: false,
@@ -642,9 +768,9 @@ export async function checkDomainsMxBatch(
             error: e?.message || 'Resolution failed'
           };
         }
-      })
-    );
-  }
+      }
+    })
+  );
 
   return clientResults;
 }
@@ -746,19 +872,8 @@ export async function runFullQueueHygiene(
     }
 
     const uniqueDomains = Array.from(domainToEmails.keys());
-    
-    // Batch query server in chunks of 50 domains
-    const CHUNK_SIZE = 50;
-    const mxResultsMap: Record<string, { isLive: boolean; hasMx: boolean; mxHost?: string; error?: string }> = {};
-
-    for (let i = 0; i < uniqueDomains.length; i += CHUNK_SIZE) {
-      const slice = uniqueDomains.slice(i, i + CHUNK_SIZE);
-      const percent = Math.min(90, Math.round(45 + (i / uniqueDomains.length) * 45));
-      onProgress?.(percent, `DNS MX queries in flight: ${i}/${uniqueDomains.length} domains checked...`);
-      
-      const batchResult = await checkDomainsMxBatch(slice);
-      Object.assign(mxResultsMap, batchResult);
-    }
+    onProgress?.(50, `Fast-checking DNS MX records for ${uniqueDomains.length.toLocaleString()} domains (100 concurrent workers)...`);
+    const mxResultsMap = await checkDomainsMxBatch(uniqueDomains);
 
     // Now evaluate surviving candidates against MX results
     for (const email of survivingCandidates) {
@@ -801,6 +916,7 @@ export interface BusinessBatchFilterSummary {
   excludedEmails: {
     email: string;
     category: NonBusinessCategory;
+    junkSubType?: JunkSubType;
     reason?: string;
     matchedRule?: string;
   }[];
@@ -841,7 +957,8 @@ export function filterBusinessEmailsBulk(
     invalid: 0
   };
 
-  emails.forEach(email => {
+  for (let i = 0; i < emails.length; i++) {
+    const email = emails[i];
     const res = classifyBusinessEmail(email, options);
     if (res.isBusiness) {
       businessEmails.push(email);
@@ -850,6 +967,7 @@ export function filterBusinessEmailsBulk(
       excludedEmails.push({
         email,
         category: res.category as NonBusinessCategory,
+        junkSubType: res.junkSubType,
         reason: res.reason,
         matchedRule: res.matchedRule
       });
@@ -857,7 +975,69 @@ export function filterBusinessEmailsBulk(
         (counts as any)[res.category]++;
       }
     }
-  });
+  }
+
+  return {
+    businessEmails,
+    excludedEmails,
+    counts
+  };
+}
+
+/**
+ * Cooperative async version of filterBusinessEmailsBulk for 100k+ email lists so the browser stays responsive.
+ */
+export async function filterBusinessEmailsBulkAsync(
+  emails: string[],
+  options: BusinessFilterOptions = DEFAULT_BUSINESS_FILTER_OPTIONS,
+  onProgress?: (processed: number, total: number) => void
+): Promise<BusinessBatchFilterSummary> {
+  const CHUNK_SIZE = 25000;
+  if (emails.length <= CHUNK_SIZE) {
+    return filterBusinessEmailsBulk(emails, options);
+  }
+
+  const businessEmails: string[] = [];
+  const excludedEmails: BusinessBatchFilterSummary['excludedEmails'] = [];
+  const counts = {
+    total: emails.length,
+    business: 0,
+    bank: 0,
+    government: 0,
+    education: 0,
+    news: 0,
+    webmaster_bot: 0,
+    computer_generated: 0,
+    public_webmail: 0,
+    invalid: 0
+  };
+
+  for (let start = 0; start < emails.length; start += CHUNK_SIZE) {
+    const end = Math.min(start + CHUNK_SIZE, emails.length);
+    for (let i = start; i < end; i++) {
+      const email = emails[i];
+      const res = classifyBusinessEmail(email, options);
+      if (res.isBusiness) {
+        businessEmails.push(email);
+        counts.business++;
+      } else {
+        excludedEmails.push({
+          email,
+          category: res.category as NonBusinessCategory,
+          junkSubType: res.junkSubType,
+          reason: res.reason,
+          matchedRule: res.matchedRule
+        });
+        if (res.category in counts) {
+          (counts as any)[res.category]++;
+        }
+      }
+    }
+    onProgress?.(end, emails.length);
+    if (end < emails.length) {
+      await new Promise<void>(r => setTimeout(r, 0));
+    }
+  }
 
   return {
     businessEmails,
@@ -889,6 +1069,74 @@ export interface CleanEvaluationResult {
   matchedRule?: string;
 }
 
+const cleanTargetDomainCache = new Map<string, CleanEvaluationResult>();
+const CLEAN_OK_RESULT: CleanEvaluationResult = { isClean: true };
+
+function evaluateCleanDomainCached(
+  domain: string,
+  config: CleanFilterConfig,
+  isEmail: boolean
+): CleanEvaluationResult {
+  let mask = 0;
+  if (config.removePublicEmails) mask |= 1;
+  if (config.removeBanks) mask |= 2;
+  if (config.removeGovEdu) mask |= 4;
+
+  const key = `${mask}:${isEmail ? 1 : 0}:${domain}`;
+  const cached = cleanTargetDomainCache.get(key);
+  if (cached) return cached;
+
+  const atPrefix = isEmail ? '@' : '';
+  let res: CleanEvaluationResult = CLEAN_OK_RESULT;
+
+  if ((mask & 1) && isPublicDomain(domain)) {
+    res = {
+      isClean: false,
+      category: 'public_webmail',
+      reason: `Public webmail domain (${atPrefix}${domain}) removed`,
+      matchedRule: `Public domain ${domain}`
+    };
+  } else if (mask & 2) {
+    if (domain.endsWith('.bank') || domain.endsWith('.creditunion') || EXACT_BANK_DOMAINS.has(domain)) {
+      res = {
+        isClean: false,
+        category: 'bank',
+        reason: `Financial institution domain (${atPrefix}${domain}) removed`,
+        matchedRule: `Bank domain ${domain}`
+      };
+    } else if (BANK_KEYWORD_REGEX.test(domain)) {
+      res = {
+        isClean: false,
+        category: 'bank',
+        reason: `Bank keyword in domain (${atPrefix}${domain}) removed`,
+        matchedRule: `Bank keyword in ${domain}`
+      };
+    }
+  }
+
+  if (res.isClean && (mask & 4)) {
+    if (GOV_TLD_REGEX.test(domain) || GOV_KEYWORD_REGEX.test(domain)) {
+      res = {
+        isClean: false,
+        category: 'government',
+        reason: `Government/military domain (${atPrefix}${domain}) removed (.gov/.mil)`,
+        matchedRule: `Government domain ${domain}`
+      };
+    } else if (EDU_TLD_REGEX.test(domain) || EDU_KEYWORD_REGEX.test(domain)) {
+      res = {
+        isClean: false,
+        category: 'education',
+        reason: `Educational institution domain (${atPrefix}${domain}) removed (.edu/.ac)`,
+        matchedRule: `Education domain ${domain}`
+      };
+    }
+  }
+
+  if (cleanTargetDomainCache.size > 50000) cleanTargetDomainCache.clear();
+  cleanTargetDomainCache.set(key, res);
+  return res;
+}
+
 /**
  * Universal evaluator for emails, domains, and URLs following strict user rules:
  * - Removes public email domains (gmail, yahoo, etc.)
@@ -906,22 +1154,77 @@ export function evaluateCleanTarget(
   }
 
   // 1. Email format evaluation
-  if (trimmed.includes('@')) {
-    const parts = trimmed.split('@');
-    if (parts.length !== 2) {
+  const atIdx = trimmed.indexOf('@');
+  if (atIdx !== -1) {
+    if (trimmed.indexOf('@', atIdx + 1) !== -1) {
       return { isClean: false, category: 'invalid', reason: 'Malformed email address' };
     }
-    const user = parts[0].toLowerCase().trim();
-    const domain = parts[1].toLowerCase().trim();
+    const user = trimmed.slice(0, atIdx).toLowerCase().trim();
+    const domain = trimmed.slice(atIdx + 1).toLowerCase().trim();
 
     if (!user || !domain || !domain.includes('.')) {
       return { isClean: false, category: 'invalid', reason: 'Incomplete email address' };
     }
 
-    const isProtected = isProtectedBusinessUser(user);
+    // Junk, URL-encoded, ticketing/migration, mail-trace, UUID & numeric handle checks
+    // Note: URL-encoded, ticketing domains, UUIDs, mail-trace logs, and QQ/Sohu numeric handles run even before protected-user check
+    if (config.removeJunkUsers) {
+      if (URL_ENCODED_REGEX.test(user) || URL_ENCODED_REGEX.test(domain)) {
+        return {
+          isClean: false,
+          category: 'webmaster_bot',
+          reason: `URL-encoded prefix ("${user}@") removed (%XX artifact)`,
+          matchedRule: 'URL-encoded prefix'
+        };
+      }
 
-    // Junk username check: webmaster, user, admin, bot, test, demo, etc. (Strictly preserved: info, sales, order)
-    if (config.removeJunkUsers && !isProtected) {
+      if (isTicketingOrAutomatedDomain(domain)) {
+        return {
+          isClean: false,
+          category: 'webmaster_bot',
+          reason: `Automated notification / ticketing domain (@${domain}) removed`,
+          matchedRule: `Ticketing domain ${domain}`
+        };
+      }
+
+      if (MIGRATION_SCRIPT_USER_REGEX.test(user)) {
+        return {
+          isClean: false,
+          category: 'webmaster_bot',
+          reason: `Automated ticketing / migration token ("${user}@") removed`,
+          matchedRule: `Migration/ticketing token "${user}"`
+        };
+      }
+
+      if (UUID_USER_REGEX.test(user)) {
+        return {
+          isClean: false,
+          category: 'webmaster_bot',
+          reason: `Database UUID / GUID string ("${user}@") removed`,
+          matchedRule: 'UUID / GUID string'
+        };
+      }
+
+      if (MAIL_TRACE_SOFTWARE_REGEX.test(user) || UNIX_EPOCH_SEGMENT_REGEX.test(user) || MULTI_NUMERIC_TRACE_REGEX.test(user)) {
+        return {
+          isClean: false,
+          category: 'webmaster_bot',
+          reason: `Mail server log trace / Unix timestamp ("${user}@") removed`,
+          matchedRule: 'Mail trace log string'
+        };
+      }
+    }
+
+    if ((config.removeJunkUsers || config.removePublicEmails) && isChineseNumericWebmail(user, domain)) {
+      return {
+        isClean: false,
+        category: 'webmaster_bot',
+        reason: `Random numeric QQ / Sohu / Chinese webmail handle ("${user}@${domain}") removed`,
+        matchedRule: `QQ/Sohu numeric handle @${domain}`
+      };
+    }
+
+    if (config.removeJunkUsers && !isProtectedBusinessUser(user)) {
       if (FORBIDDEN_USERNAMES.has(user)) {
         return {
           isClean: false,
@@ -930,15 +1233,7 @@ export function evaluateCleanTarget(
           matchedRule: `Junk user "${user}"`
         };
       }
-      if (
-        user.includes('noreply') ||
-        user.includes('no-reply') ||
-        user.includes('donotreply') ||
-        user.includes('do-not-reply') ||
-        user.includes('newsletter') ||
-        user.includes('bounce') ||
-        user.startsWith('daemon')
-      ) {
+      if (CLEAN_TARGET_BOT_REGEX.test(user)) {
         return {
           isClean: false,
           category: 'webmaster_bot',
@@ -946,8 +1241,7 @@ export function evaluateCleanTarget(
           matchedRule: `Automated pattern "${user}"`
         };
       }
-      // Check attachment/computer generated prefixes
-      if (JUNK_USER_PATTERNS.some(re => re.test(user))) {
+      if (JUNK_USER_COMBINED_REGEX.test(user)) {
         return {
           isClean: false,
           category: 'webmaster_bot',
@@ -955,68 +1249,29 @@ export function evaluateCleanTarget(
           matchedRule: `Scrap pattern "${user}"`
         };
       }
-    }
-
-    // Public email check (e.g. @gmail.com, @yahoo.com)
-    if (config.removePublicEmails && isPublicDomain(domain)) {
-      return {
-        isClean: false,
-        category: 'public_webmail',
-        reason: `Public webmail domain (@${domain}) removed`,
-        matchedRule: `Public domain ${domain}`
-      };
-    }
-
-    // Bank & Financial institutions check
-    if (config.removeBanks) {
-      if (domain.endsWith('.bank') || domain.endsWith('.creditunion') || EXACT_BANK_DOMAINS.has(domain)) {
+      if (
+        SYMBOL_USER_REGEX.test(user) ||
+        FILE_EXT_USER_REGEX.test(user) ||
+        HYPHEN_NUM_1.test(user) ||
+        HYPHEN_NUM_2.test(user) ||
+        HEX_HASH_1.test(user) ||
+        HEX_HASH_2.test(user) ||
+        PURE_NUMERIC_REGEX.test(user)
+      ) {
         return {
           isClean: false,
-          category: 'bank',
-          reason: `Financial institution domain (@${domain}) removed`,
-          matchedRule: `Bank domain ${domain}`
-        };
-      }
-      if (BANK_KEYWORDS.some(kw => domain.includes(kw))) {
-        return {
-          isClean: false,
-          category: 'bank',
-          reason: `Bank/financial keyword in domain (@${domain}) removed`,
-          matchedRule: `Bank keyword in ${domain}`
+          category: 'webmaster_bot',
+          reason: `Computer-generated hash, tracking token, or numeric handle ("${user}@") removed`,
+          matchedRule: `Computer-generated handle "${user}"`
         };
       }
     }
 
-    // Government & Military check (.gov, .mil, .gov.*)
-    if (config.removeGovEdu) {
-      const isGov = domain.endsWith('.gov') || domain.includes('.gov.') || domain.endsWith('.mil') || GOV_TLD_SUBSTRINGS.some(tld => domain.endsWith(tld) || domain.includes(tld));
-      if (isGov || GOV_KEYWORDS.some(kw => domain.includes(kw))) {
-        return {
-          isClean: false,
-          category: 'government',
-          reason: `Government/military domain (@${domain}) removed (.gov/.mil)`,
-          matchedRule: `Government domain ${domain}`
-        };
-      }
-
-      // Education & Academic check (.edu, .ac.*, .edu.*)
-      const isEdu = domain.endsWith('.edu') || domain.includes('.edu.') || EDU_TLD_SUBSTRINGS.some(tld => domain.endsWith(tld) || domain.includes(tld));
-      if (isEdu || EDU_KEYWORDS.some(kw => domain.includes(kw))) {
-        return {
-          isClean: false,
-          category: 'education',
-          reason: `Educational institution domain (@${domain}) removed (.edu/.ac)`,
-          matchedRule: `Education domain ${domain}`
-        };
-      }
-    }
-
-    return { isClean: true };
+    return evaluateCleanDomainCached(domain, config, true);
   }
 
   // 2. Domain or URL evaluation
   let domain = trimmed.toLowerCase();
-  // Strip protocol
   domain = domain.replace(/^(?:https?:\/\/)?(?:www\.)?/i, '').split('/')[0].split('?')[0].split('#')[0].trim();
   domain = domain.replace(/^[^a-z0-9]+|[^a-z0-9]+$/gi, '');
 
@@ -1024,60 +1279,7 @@ export function evaluateCleanTarget(
     return { isClean: false, category: 'invalid', reason: 'Invalid domain syntax' };
   }
 
-  // Public webmail domain check
-  if (config.removePublicEmails && isPublicDomain(domain)) {
-    return {
-      isClean: false,
-      category: 'public_webmail',
-      reason: `Public webmail/portal domain (${domain}) removed`,
-      matchedRule: `Public domain ${domain}`
-    };
-  }
-
-  // Bank & Financial institutions check
-  if (config.removeBanks) {
-    if (domain.endsWith('.bank') || domain.endsWith('.creditunion') || EXACT_BANK_DOMAINS.has(domain)) {
-      return {
-        isClean: false,
-        category: 'bank',
-        reason: `Banking/financial domain (${domain}) removed`,
-        matchedRule: `Bank domain ${domain}`
-      };
-    }
-    if (BANK_KEYWORDS.some(kw => domain.includes(kw))) {
-      return {
-        isClean: false,
-        category: 'bank',
-        reason: `Bank keyword in domain (${domain}) removed`,
-        matchedRule: `Bank keyword in ${domain}`
-      };
-    }
-  }
-
-  // Government & Education check
-  if (config.removeGovEdu) {
-    const isGov = domain.endsWith('.gov') || domain.includes('.gov.') || domain.endsWith('.mil') || GOV_TLD_SUBSTRINGS.some(tld => domain.endsWith(tld) || domain.includes(tld));
-    if (isGov || GOV_KEYWORDS.some(kw => domain.includes(kw))) {
-      return {
-        isClean: false,
-        category: 'government',
-        reason: `Government/military domain (${domain}) removed (.gov/.mil)`,
-        matchedRule: `Government domain ${domain}`
-      };
-    }
-
-    const isEdu = domain.endsWith('.edu') || domain.includes('.edu.') || EDU_TLD_SUBSTRINGS.some(tld => domain.endsWith(tld) || domain.includes(tld));
-    if (isEdu || EDU_KEYWORDS.some(kw => domain.includes(kw))) {
-      return {
-        isClean: false,
-        category: 'education',
-        reason: `Educational institution domain (${domain}) removed (.edu/.ac)`,
-        matchedRule: `Education domain ${domain}`
-      };
-    }
-  }
-
-  return { isClean: true };
+  return evaluateCleanDomainCached(domain, config, false);
 }
 
 export interface CleanAndDeduplicateResult {
@@ -1118,14 +1320,15 @@ export function cleanAndDeduplicateTargets(
     invalid: 0
   };
 
-  for (const raw of targets) {
-    const item = (raw || '').trim();
+  for (let i = 0; i < targets.length; i++) {
+    const item = (targets[i] || '').trim();
     if (!item) continue;
 
-    const normalizedKey = item.toLowerCase().replace(/^(https?:\/\/)?(www\.)?/, '').replace(/\/+$/, '');
-
-    // Duplicate check
     if (config.removeDuplicates) {
+      let normalizedKey = item.toLowerCase();
+      if (!normalizedKey.includes('@')) {
+        normalizedKey = normalizedKey.replace(/^(?:https?:\/\/)?(?:www\.)?/, '').replace(/\/+$/, '');
+      }
       if (seen.has(normalizedKey)) {
         counts.duplicates++;
         excludedTargets.push({
@@ -1138,7 +1341,6 @@ export function cleanAndDeduplicateTargets(
       seen.add(normalizedKey);
     }
 
-    // Evaluation
     const evalResult = evaluateCleanTarget(item, config);
     if (evalResult.isClean) {
       cleanTargets.push(item);
@@ -1165,3 +1367,87 @@ export function cleanAndDeduplicateTargets(
     counts
   };
 }
+
+/**
+ * Cooperative async version of cleanAndDeduplicateTargets for massive 100k+ lists so the UI stays responsive.
+ */
+export async function cleanAndDeduplicateTargetsAsync(
+  targets: string[],
+  config: CleanFilterConfig = DEFAULT_CLEAN_FILTER_CONFIG,
+  onProgress?: (processed: number, total: number) => void
+): Promise<CleanAndDeduplicateResult> {
+  const CHUNK_SIZE = 25000;
+  if (targets.length <= CHUNK_SIZE) {
+    return cleanAndDeduplicateTargets(targets, config);
+  }
+
+  const cleanTargets: string[] = [];
+  const excludedTargets: { item: string; reason: string; category: string }[] = [];
+  const seen = new Set<string>();
+
+  const counts = {
+    total: targets.length,
+    clean: 0,
+    duplicates: 0,
+    publicWebmail: 0,
+    bank: 0,
+    junkUser: 0,
+    govEdu: 0,
+    invalid: 0
+  };
+
+  for (let start = 0; start < targets.length; start += CHUNK_SIZE) {
+    const end = Math.min(start + CHUNK_SIZE, targets.length);
+    for (let i = start; i < end; i++) {
+      const item = (targets[i] || '').trim();
+      if (!item) continue;
+
+      if (config.removeDuplicates) {
+        let normalizedKey = item.toLowerCase();
+        if (!normalizedKey.includes('@')) {
+          normalizedKey = normalizedKey.replace(/^(?:https?:\/\/)?(?:www\.)?/, '').replace(/\/+$/, '');
+        }
+        if (seen.has(normalizedKey)) {
+          counts.duplicates++;
+          excludedTargets.push({
+            item,
+            reason: 'Duplicate entry removed',
+            category: 'duplicate'
+          });
+          continue;
+        }
+        seen.add(normalizedKey);
+      }
+
+      const evalResult = evaluateCleanTarget(item, config);
+      if (evalResult.isClean) {
+        cleanTargets.push(item);
+        counts.clean++;
+      } else {
+        const cat = evalResult.category || 'invalid';
+        if (cat === 'public_webmail') counts.publicWebmail++;
+        else if (cat === 'bank') counts.bank++;
+        else if (cat === 'webmaster_bot') counts.junkUser++;
+        else if (cat === 'government' || cat === 'education') counts.govEdu++;
+        else counts.invalid++;
+
+        excludedTargets.push({
+          item,
+          reason: evalResult.reason || 'Filtered by clean criteria',
+          category: cat
+        });
+      }
+    }
+    onProgress?.(end, targets.length);
+    if (end < targets.length) {
+      await new Promise<void>(r => setTimeout(r, 0));
+    }
+  }
+
+  return {
+    cleanTargets,
+    excludedTargets,
+    counts
+  };
+}
+

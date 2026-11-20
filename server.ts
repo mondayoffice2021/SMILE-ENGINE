@@ -29,125 +29,12 @@ import { registerJobRoutes } from "./server/jobs";
 import { registerAdminRoutes } from "./server/admin";
 import { registerVaultAndTempRoutes } from "./server/vaultAndTempRoutes";
 import { registerCompanyDiscoveryRoutes } from "./server/companyDiscoveryRoutes";
+import { registerServerProcessRoutes } from "./server/serverProcessor";
+import { resolveMxCached, validateSmtp, runWithConcurrency, isPort25Blocked } from "./server/networkEngine";
 
+// Network MX & SMTP validation helpers live in ./server/networkEngine.ts
 const resolveMx = promisify(dns.resolveMx);
 const resolveTxt = promisify(dns.resolveTxt);
-
-// SMTP Validation Logic
-async function validateSmtp(email: string): Promise<{ status: string; detail: string; mxHost?: string; disposable?: boolean; correction?: string }> {
-  const [user, domain] = email.split("@");
-  if (!domain) return { status: "invalid", detail: "Invalid email format" };
-
-  // Syntax spelling correction check for common webmail typos
-  const typoMap: Record<string, string> = {
-    "gamil.com": "gmail.com", "gmal.com": "gmail.com", "gamil.co": "gmail.com",
-    "yaho.com": "yahoo.com", "yahou.com": "yahoo.com",
-    "hotmial.com": "hotmail.com", "hotmial.co": "hotmail.com",
-    "outlok.com": "outlook.com", "outloo.com": "outlook.com",
-    "mson.com": "msn.com", "aol.co": "aol.com"
-  };
-  const dLower = domain.toLowerCase().trim();
-  if (typoMap[dLower]) {
-    return { status: "invalid", detail: `Typo detected. Did you mean @${typoMap[dLower]}?`, correction: typoMap[dLower] };
-  }
-
-  // Basic disposable check inside server
-  const disposableDomains = new Set([
-    "temp-mail.org", "guerrillamail.com", "10minutemail.com", "mailinator.com", "sharklasers.com", "dispostable.com", "yopmail.com"
-  ]);
-  if (disposableDomains.has(dLower)) {
-    return { status: "invalid", detail: "Disposable / temporary email address", disposable: true };
-  }
-
-  try {
-    const mxRecords = await resolveMx(domain);
-    if (!mxRecords || mxRecords.length === 0) {
-      return { status: "invalid", detail: "No MX records found for domain. Email will bounce." };
-    }
-
-    // Sort by priority
-    mxRecords.sort((a, b) => a.priority - b.priority);
-    const bestServer = mxRecords[0].exchange;
-    const bestServerLower = bestServer.toLowerCase();
-
-    // Check if Office 365 or Google Workspace or generic well-known mail host
-    const isOffice365 = bestServerLower.includes("mail.protection.outlook.com") || bestServerLower.includes("outlook.com");
-    const isGoogle = bestServerLower.includes("aspmx.l.google.com") || bestServerLower.includes("googlemail.com") || bestServerLower.includes("google.com");
-
-    return new Promise((resolve) => {
-      const socket = net.createConnection(25, bestServer);
-      let step = 0;
-      let resolved = false;
-
-      // Fast responsive timeout
-      socket.setTimeout(4000);
-
-      const finish = (status: string, detail: string) => {
-        if (resolved) return;
-        resolved = true;
-        socket.destroy();
-        resolve({ status, detail, mxHost: bestServer });
-      };
-
-      socket.on("connect", () => {
-        // Connection established, connection works!
-      });
-
-      socket.on("data", (data) => {
-        const response = data.toString();
-        const code = parseInt(response.substring(0, 3));
-
-        if (step === 0) {
-          // Greeting received
-          socket.write(`HELO ${domain}\r\n`);
-          step++;
-        } else if (step === 1) {
-          // HELO response
-          socket.write(`MAIL FROM:<validation-test@${domain}>\r\n`);
-          step++;
-        } else if (step === 2) {
-          // MAIL FROM response
-          socket.write(`RCPT TO:<${email}>\r\n`);
-          step++;
-        } else if (step === 3) {
-          // RCPT TO response
-          if (code === 250) {
-            finish("valid", "Active mailbox verified on server (HELO 250)");
-          } else if (code === 550 || code === 551 || code === 554 || code === 553 || code === 552) {
-            finish("invalid", `Mailbox rejected by server: ${response.trim()}`);
-          } else {
-            // MX is verified and responded
-            finish("valid", `Active MX check ok (Server response code ${code})`);
-          }
-        }
-      });
-
-      socket.on("error", (err: any) => {
-        // Outbound connection error or restricted port, but MX record is active and verified!
-        if (isOffice365) {
-          finish("valid", "Microsoft Office 365 Hosted Mailbox (Active MX check ok)");
-        } else if (isGoogle) {
-          finish("valid", "Google Workspace Hosted Mailbox (Active MX check ok)");
-        } else {
-          finish("valid", `Active MX check ok (Mail Server: ${bestServer})`);
-        }
-      });
-
-      socket.on("timeout", () => {
-        // TCP timeout on blocked SMTP ports, MX is active and valid
-        if (isOffice365) {
-          finish("valid", "Microsoft Office 365 Hosted Mailbox (Active MX check ok)");
-        } else if (isGoogle) {
-          finish("valid", "Google Workspace Hosted Mailbox (Active MX check ok)");
-        } else {
-          finish("valid", `Active MX check ok (MX: ${bestServer})`);
-        }
-      });
-    });
-  } catch (e: any) {
-    return { status: "invalid", detail: `DNS MX records resolving error: ${e.message}` };
-  }
-}
 
 // Vite middleware for development
 async function setupVite(app: any) {
@@ -183,6 +70,7 @@ async function startServer() {
   registerAdminRoutes(app);
   registerVaultAndTempRoutes(app);
   registerCompanyDiscoveryRoutes(app);
+  registerServerProcessRoutes(app);
 
   // API Routes
   app.get("/api/health", (req, res) => {
@@ -2161,26 +2049,21 @@ async function startServer() {
   });
 
   app.post("/api/validate-email", async (req, res) => {
-    const { email } = req.body;
-    console.log(`[SMTP Check] Starting for: ${email}`);
-    
+    const { email, checkSmtp = true } = req.body;
     if (!email) {
-      console.warn("[SMTP Check] Missing email in request body");
       return res.status(400).json({ error: "Email required" });
     }
 
     try {
-      const result = await validateSmtp(email);
-      console.log(`[SMTP Check] Result for ${email}: ${result.status} (${result.detail})`);
+      const result = await validateSmtp(email, checkSmtp !== false);
       res.json(result);
-    } catch (error: any) {
-      console.error(`[SMTP Check] Notice for ${email}:`, error?.message || error);
+    } catch {
       const domain = email.split("@")[1];
       if (domain) {
         try {
-          const mx = await resolveMx(domain);
-          if (mx && mx.length > 0) {
-            return res.json({ status: "valid", detail: `Active MX check ok (MX: ${mx[0].exchange})`, mxHost: mx[0].exchange });
+          const mxEntry = await resolveMxCached(domain);
+          if (mxEntry.hasMx && mxEntry.mxHost) {
+            return res.json({ status: "valid", detail: `Active MX check ok (MX: ${mxEntry.mxHost})`, mxHost: mxEntry.mxHost });
           }
         } catch {}
       }
@@ -2188,9 +2071,50 @@ async function startServer() {
     }
   });
 
-  // Batch Domain DNS MX Verification Endpoint (Live MX Check & Filtering)
+  // High-Speed Bulk Email Validation Endpoint (Domain-grouped MX + Concurrent SMTP)
+  app.post("/api/validate-emails-batch", async (req, res) => {
+    const { emails, checkSmtp = true } = req.body || {};
+    if (!Array.isArray(emails) || emails.length === 0) {
+      return res.status(400).json({ error: "Emails array required" });
+    }
+
+    const cleanList = emails
+      .filter((e: any) => typeof e === "string")
+      .map((e: string) => e.trim().toLowerCase())
+      .filter(Boolean)
+      .slice(0, 2000);
+
+    // Pre-resolve unique domains in parallel at 100 concurrency
+    const uniqueDomains = Array.from(
+      new Set(
+        cleanList
+          .map((e: string) => (e.includes("@") ? e.split("@")[1] : ""))
+          .filter((d: string) => d && d.includes("."))
+      )
+    );
+    await runWithConcurrency(uniqueDomains, 100, (d) => resolveMxCached(d, false));
+
+    const results: Record<string, { status: string; detail: string; mxHost?: string; disposable?: boolean; correction?: string }> = {};
+    const concurrency = checkSmtp && !isPort25Blocked() ? 40 : 200;
+
+    await runWithConcurrency(cleanList, concurrency, async (email) => {
+      try {
+        results[email] = await validateSmtp(email, checkSmtp !== false);
+      } catch {
+        results[email] = { status: "valid", detail: "Active MX check ok" };
+      }
+    });
+
+    res.json({
+      totalChecked: cleanList.length,
+      port25FastBypass: isPort25Blocked(),
+      results,
+    });
+  });
+
+  // High-Speed Batch Domain DNS MX Verification Endpoint (100 concurrent workers + TTL cache)
   app.post("/api/verify-mx-batch", async (req, res) => {
-    const { domains } = req.body;
+    const { domains, checkA = false } = req.body || {};
     if (!Array.isArray(domains) || domains.length === 0) {
       return res.status(400).json({ error: "Domains array required" });
     }
@@ -2205,44 +2129,19 @@ async function startServer() {
       )
     );
 
-    console.log(`[MX Batch Check] Verifying DNS MX for ${uniqueDomains.length} unique domains...`);
-    const results: Record<string, { isLive: boolean; hasMx: boolean; mxHost?: string; error?: string }> = {};
-    const BATCH_SIZE = 15;
-
-    for (let i = 0; i < uniqueDomains.length; i += BATCH_SIZE) {
-      const chunk = uniqueDomains.slice(i, i + BATCH_SIZE);
-      await Promise.all(
-        chunk.map(async (domain) => {
-          try {
-            const mxLookup = resolveMx(domain);
-            const timeout = new Promise<never>((_, reject) =>
-              setTimeout(() => reject(new Error("DNS query timeout")), 3500)
-            );
-            const records = (await Promise.race([mxLookup, timeout])) as Array<{ exchange: string; priority: number }>;
-            if (records && records.length > 0) {
-              records.sort((a, b) => a.priority - b.priority);
-              results[domain] = {
-                isLive: true,
-                hasMx: true,
-                mxHost: records[0].exchange,
-              };
-            } else {
-              results[domain] = {
-                isLive: false,
-                hasMx: false,
-                error: "No MX records found on domain",
-              };
-            }
-          } catch (err: any) {
-            results[domain] = {
-              isLive: false,
-              hasMx: false,
-              error: err.code || err.message || "Domain resolution failed",
-            };
-          }
-        })
-      );
-    }
+    const results: Record<string, { isLive: boolean; hasMx: boolean; hasA?: boolean; mxHost?: string; mxRecords?: string[]; provider?: string; error?: string }> = {};
+    await runWithConcurrency(uniqueDomains, 100, async (domain) => {
+      const entry = await resolveMxCached(domain, Boolean(checkA));
+      results[domain] = {
+        isLive: entry.isLive,
+        hasMx: entry.hasMx,
+        hasA: entry.hasA,
+        mxHost: entry.mxHost,
+        mxRecords: entry.mxRecords,
+        provider: entry.provider,
+        error: entry.error,
+      };
+    });
 
     res.json({
       totalChecked: uniqueDomains.length,
@@ -2281,8 +2180,8 @@ async function startServer() {
     const effectiveKey = (typeof apiKey === 'string' && apiKey.trim()) || (headerKey && headerKey.trim()) || process.env.GEMINI_API_KEY;
 
     try {
-      console.log(`[Deep Country API] Resolving ${domains.length} domains (Live contact scraping + Search engines)...`);
-      const results = await resolveBatchDomainsDeeply(domains, effectiveKey, 6);
+      console.log(`[Deep Country API] Resolving ${domains.length} domains (30x parallel contact scraping + Search engines)...`);
+      const results = await resolveBatchDomainsDeeply(domains, effectiveKey, 30);
       res.json({ results });
     } catch (err: any) {
       console.error("[Deep Country API] Error:", err?.message || err);

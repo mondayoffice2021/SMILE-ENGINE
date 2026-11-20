@@ -25,7 +25,8 @@ import {
 } from '../services/fileService';
 import { safeFetchJson } from '../services/safeFetch';
 import {
-  cleanAndDeduplicateTargets,
+  cleanAndDeduplicateTargetsAsync,
+  checkDomainsMxBatch,
   DEFAULT_CLEAN_FILTER_CONFIG,
   type CleanFilterConfig,
   type CleanAndDeduplicateResult
@@ -40,7 +41,8 @@ import { uploadFileToCloudTemp, deleteCloudTempFile, fetchLinesFromCloudTemp } f
 import { CloudFileHubBar } from './CloudFileHubBar';
 import { SessionRecoveryBanner } from './SessionRecoveryBanner';
 import { saveSessionCheckpoint, clearSessionCheckpoint, type SessionCheckpoint } from '../services/checkpointClient';
-import { uploadToCloudFiles, type CloudFileRecord } from '../services/cloudFilesClient';
+import { uploadToCloudFiles, uploadTextToCloudFiles, type CloudFileRecord } from '../services/cloudFilesClient';
+import { runServerProcessUntilDone, pauseServerProcess, stopServerProcess } from '../services/serverProcessClient';
 
 interface MXSorterProps {
   showToast: (msg: string) => void;
@@ -150,6 +152,33 @@ const MXSorter: React.FC<MXSorterProps> = ({
   // Zero-RAM Cloud Temp Storage State
   const [tempFileId, setTempFileId] = useState<string | null>(null);
   const [tempFilename, setTempFilename] = useState<string | null>(null);
+  const activeTaskIdRef = useRef<string | null>(null);
+  const lastUploadedTextRef = useRef<string>('');
+
+  // Auto-upload pasted emails/domains to persistent server disk so MX sorting runs directly on server
+  useEffect(() => {
+    if (isLargeFileMode || isProcessing) return;
+    const trimmed = inputText.trim();
+    if (!trimmed || trimmed === lastUploadedTextRef.current) return;
+    if (!trimmed.includes('@') && !trimmed.includes('.')) return;
+
+    const timer = setTimeout(async () => {
+      try {
+        lastUploadedTextRef.current = trimmed;
+        const record = await uploadTextToCloudFiles(
+          trimmed,
+          'mx-sorter',
+          `mx_paste_${new Date().toISOString().slice(0, 10)}.txt`
+        );
+        setTempFileId(record.id);
+        setTempFilename(record.originalName);
+      } catch {
+        // Silent fallback on start
+      }
+    }, 700);
+
+    return () => clearTimeout(timer);
+  }, [inputText, isLargeFileMode, isProcessing]);
 
   // Results Filter & Multi-Category Email Server Compose State
   const [selectedCategory, setSelectedCategory] = useState<string>('all');
@@ -606,11 +635,26 @@ const MXSorter: React.FC<MXSorterProps> = ({
       setUploadedFolder(result);
       setUploadedFile(null);
 
+      const combinedText = result.items.join('\n');
       const isLarge = result.totalSize > 150 * 1024 || result.items.length > 500;
       setIsLargeFileMode(isLarge);
 
+      // Auto-upload folder targets to persistent server disk for instant server MX resolution
+      try {
+        setStatusText(`Auto-uploading ${result.items.length.toLocaleString()} targets to Cloud Server...`);
+        const cloudRecord = await uploadTextToCloudFiles(
+          combinedText,
+          'mx-sorter',
+          `${result.folderName.replace(/[^a-zA-Z0-9._-]/g, '_')}.txt`
+        );
+        setTempFileId(cloudRecord.id);
+        setTempFilename(cloudRecord.originalName);
+      } catch {
+        // Fallback to local memory if offline
+      }
+
       if (isLarge) {
-        rawFileContent.current = result.items.join('\n');
+        rawFileContent.current = combinedText;
         setInputText(
           `[LOADED FOLDER: ${result.folderName}]\n` +
           `Files Scanned: ${result.totalFiles.toLocaleString()} (${result.filesWithTargets.toLocaleString()} files with contacts)\n` +
@@ -618,14 +662,15 @@ const MXSorter: React.FC<MXSorterProps> = ({
           `Extracted Targets: ${result.totalUnique.toLocaleString()} (${result.emailsCount.toLocaleString()} emails, ${result.domainsCount.toLocaleString()} domains)\n\n` +
           `Preview (first 10 items):\n${result.items.slice(0, 10).join('\n')}\n` +
           `...plus ${(result.items.length - 10).toLocaleString()} more items from folder.\n\n` +
-          `Ready to analyze MX records!`
+          `Ready to analyze MX records on server!`
         );
       } else {
         rawFileContent.current = null;
-        setInputText(result.items.join('\n'));
+        lastUploadedTextRef.current = combinedText.trim();
+        setInputText(combinedText);
       }
 
-      showToast(`Extracted ${result.emailsCount.toLocaleString()} emails from folder "${result.folderName}"!`);
+      showToast(`Extracted & uploaded ${result.emailsCount.toLocaleString()} emails from folder "${result.folderName}" to server!`);
     } catch (err: any) {
       console.error("Error processing folder:", err);
       showToast(err?.message || `Failed to process folder "${folderName}".`);
@@ -712,6 +757,8 @@ const MXSorter: React.FC<MXSorterProps> = ({
     setUploadedFile(null);
     setUploadedFolder(null);
     setIsLargeFileMode(false);
+    setTempFileId(null);
+    setTempFilename(null);
     rawFileContent.current = null;
     setInputText('');
     showToast("Cleared uploaded file.");
@@ -721,6 +768,8 @@ const MXSorter: React.FC<MXSorterProps> = ({
     setUploadedFolder(null);
     setUploadedFile(null);
     setIsLargeFileMode(false);
+    setTempFileId(null);
+    setTempFilename(null);
     rawFileContent.current = null;
     setInputText('');
     showToast("Cleared loaded folder.");
@@ -770,15 +819,131 @@ const MXSorter: React.FC<MXSorterProps> = ({
     }
   };
 
-  // Core MX Analysis Runner
+  // Map MX hostnames to known provider label
+  const mapMxRecordsToProvider = (mxRecords?: string[], serverProvider?: string): string => {
+    if (serverProvider && serverProvider !== 'Private / Custom Server') {
+      return serverProvider;
+    }
+    if (!mxRecords || mxRecords.length === 0) return 'Private / Custom Server';
+    for (const [provider, patterns] of Object.entries(MX_PATTERNS)) {
+      if (mxRecords.some(rec => patterns.some(p => rec.includes(p)))) {
+        return provider;
+      }
+    }
+    return 'Private / Custom Server';
+  };
+
+  // Core MX Analysis Runner — Auto-uploads to server if needed & runs direct server-side disk MX processing
   const processEmails = async () => {
-    const contentToProcess = isLargeFileMode && rawFileContent.current 
-      ? rawFileContent.current 
+    const contentToProcess = isLargeFileMode && rawFileContent.current
+      ? rawFileContent.current
       : inputText;
 
-    if (!contentToProcess.trim()) {
+    if (!contentToProcess.trim() && !(tempFileId && !tempFileId.startsWith('tmp_'))) {
       showToast("Please enter emails or upload an Excel, CSV, or TXT file.");
       return;
+    }
+
+    // Primary ultra-fast Server Disk Processing Path
+    try {
+      setIsProcessing(true);
+      setIsPaused(false);
+      controlRef.current = { shouldStop: false, isPaused: false };
+      setResults([]);
+      setCleanConsolidatedList([]);
+      setSelectedCategory('all');
+      setSearchQuery('');
+      setViewMode('clean-consolidated');
+      setProgress({ current: 0, total: 100 });
+      setStatusText("Auto-uploading & running high-speed MX analysis on server...");
+
+      const rawFallback = rawFileContent.current || (!isLargeFileMode ? contentToProcess : undefined);
+      const persistentFileId = tempFileId && !tempFileId.startsWith('tmp_') ? tempFileId : undefined;
+
+      const finishedTask = await runServerProcessUntilDone<{
+        groups: MXGroup[];
+        cleanConsolidatedList: { target: string; domain: string; provider: string; type: 'email' | 'domain' }[];
+        cleanStats: CleanAndDeduplicateResult['counts'] | null;
+        excludedItems: { item: string; reason: string; category: string }[];
+      }>(
+        {
+          mode: 'mx-sort',
+          fileId: persistentFileId,
+          rawText: !persistentFileId ? rawFallback : undefined,
+          filename: tempFilename || uploadedFile?.name || `mx_targets_${new Date().toISOString().slice(0, 10)}.txt`,
+          sourceTab: 'mx-sorter',
+          options: {
+            enableAutoClean,
+            cleanFilterConfig
+          }
+        },
+        {
+          onTaskCreated: (task) => {
+            activeTaskIdRef.current = task.id;
+            if (task.fileId && task.fileId !== tempFileId) {
+              setTempFileId(task.fileId);
+              setTempFilename(task.filename);
+            }
+          },
+          onProgress: (task) => {
+            setStatusText(task.statusText || 'Server resolving MX records...');
+            setIsPaused(task.isPaused);
+            if (task.totalItems > 0) {
+              setProgress({ current: task.processedItems, total: task.totalItems });
+            }
+          }
+        }
+      );
+
+      activeTaskIdRef.current = null;
+      const serverData = finishedTask.result;
+      const groups = serverData?.groups || [];
+      const consolidated = serverData?.cleanConsolidatedList || [];
+      const srvCleanStats = serverData?.cleanStats || null;
+      const srvExcluded = serverData?.excludedItems || [];
+
+      setResults(groups);
+      setCleanConsolidatedList(consolidated);
+      setCleanStats(srvCleanStats);
+      setExcludedItems(srvExcluded);
+
+      if (enableAutoClean && consolidated.length === 0 && srvExcluded.length > 0) {
+        setViewMode('excluded');
+        showToast(`All ${srvExcluded.length.toLocaleString()} items were separated as unwanted (Public, Banks, Bots, or .Gov/.Edu).`);
+        setIsProcessing(false);
+        setProgress(null);
+        setStatusText('Idle');
+        return;
+      }
+
+      if (finishedTask.status === 'stopped') {
+        setIsProcessing(false);
+        setStatusText('Stopped');
+        showToast("MX analysis stopped by user. Partial results preserved.");
+        return;
+      }
+
+      setProgress({ current: Math.max(1, finishedTask.totalItems), total: Math.max(1, finishedTask.totalItems) });
+      setIsProcessing(false);
+      setStatusText('Analysis Complete (Server Engine)');
+      clearSessionCheckpoint('mx-sorter');
+      setCheckpointRefreshKey(prev => prev + 1);
+
+      showToast(`Categorized ${consolidated.length.toLocaleString()} clean B2B targets across ${groups.length} MX providers at server speed.`);
+
+      if (autoDownloadZip && groups.length > 0) {
+        handleExportZip();
+        setWasAutoDownloaded(true);
+      } else {
+        setWasAutoDownloaded(false);
+      }
+      if (groups.length > 0) {
+        setShowFinishModal(true);
+      }
+      return;
+    } catch (serverErr: any) {
+      activeTaskIdRef.current = null;
+      console.warn("Server MX processor unavailable, falling back to browser stream:", serverErr?.message);
     }
 
     let rawLines: string[] = [];
@@ -791,7 +956,7 @@ const MXSorter: React.FC<MXSorterProps> = ({
 
       try {
         while (hasMore) {
-          const chunk = await fetchLinesFromCloudTemp(tempFileId, offset, 5000);
+          const chunk = await fetchLinesFromCloudTemp(tempFileId, offset, 50000);
           for (const line of chunk.lines) {
             const trimmed = line.trim();
             if (trimmed && (trimmed.includes('@') || trimmed.includes('.'))) {
@@ -850,12 +1015,16 @@ const MXSorter: React.FC<MXSorterProps> = ({
     }
 
     let targetItemsToProcess = rawLines;
+    let latestCleanStats = cleanStats;
 
-    // Apply Smart Clean Filter and Deduplication if enabled
-    // User requested: "remove all public email, banks, junk email like webmaster, user etc, but leave info, sales, order. remove .gov and edu etc. we have one clean resullts after seperations, consider removing dublicates"
+    // Apply Smart Clean Filter and Deduplication if enabled (async chunked for 100k+ lists)
     if (enableAutoClean) {
-      const cleanResult = cleanAndDeduplicateTargets(rawLines, cleanFilterConfig);
+      setStatusText(`Cleaning & deduplicating ${rawLines.length.toLocaleString()} targets...`);
+      const cleanResult = await cleanAndDeduplicateTargetsAsync(rawLines, cleanFilterConfig, (done, total) => {
+        setStatusText(`Cleaning ${done.toLocaleString()} / ${total.toLocaleString()} targets...`);
+      });
       targetItemsToProcess = cleanResult.cleanTargets;
+      latestCleanStats = cleanResult.counts;
       setCleanStats(cleanResult.counts);
       setExcludedItems(cleanResult.excludedTargets);
 
@@ -865,27 +1034,28 @@ const MXSorter: React.FC<MXSorterProps> = ({
         return;
       }
     } else {
-      // Basic deduplication if auto-clean is disabled but duplicate removal is requested
       if (cleanFilterConfig.removeDuplicates) {
         const uniqueSet = new Set(rawLines.map(l => l.toLowerCase()));
         targetItemsToProcess = Array.from(uniqueSet);
       }
+      latestCleanStats = null;
       setCleanStats(null);
       setExcludedItems([]);
     }
 
-    const domainMap = new Map<string, string[]>();
+    // O(N) grouping using Map<string, Set<string>>
+    const domainMap = new Map<string, Set<string>>();
 
-    targetItemsToProcess.forEach(item => {
+    for (let i = 0; i < targetItemsToProcess.length; i++) {
+      const item = targetItemsToProcess[i];
       let domain = '';
       let target = item;
 
-      if (item.includes('@')) {
-        const parts = item.split('@');
-        domain = (parts[1] || '').toLowerCase().trim();
+      const atIdx = item.indexOf('@');
+      if (atIdx !== -1) {
+        domain = item.slice(atIdx + 1).toLowerCase().trim();
         target = item.toLowerCase().trim();
       } else {
-        // Standalone domain or URL
         let cleaned = item.replace(/^(?:https?:\/\/)?(?:www\.)?/i, '').split('/')[0].split('?')[0].split('#')[0].toLowerCase().trim();
         cleaned = cleaned.replace(/^[^a-z0-9]+|[^a-z0-9]+$/gi, '');
         if (cleaned.includes('.')) {
@@ -895,14 +1065,14 @@ const MXSorter: React.FC<MXSorterProps> = ({
       }
 
       if (domain && domain.includes('.')) {
-        if (!domainMap.has(domain)) {
-          domainMap.set(domain, []);
+        let set = domainMap.get(domain);
+        if (!set) {
+          set = new Set<string>();
+          domainMap.set(domain, set);
         }
-        if (!domainMap.get(domain)!.includes(target)) {
-          domainMap.get(domain)!.push(target);
-        }
+        set.add(target);
       }
-    });
+    }
 
     const domains: string[] = Array.from(domainMap.keys());
     const totalDomains = domains.length;
@@ -921,8 +1091,22 @@ const MXSorter: React.FC<MXSorterProps> = ({
     setSearchQuery('');
     setViewMode('clean-consolidated');
 
-    const providerMap = new Map<string, string[]>();
-    const BATCH_SIZE = 12;
+    const providerMap = new Map<string, Set<string>>();
+    const consolidated: { target: string; domain: string; provider: string; type: 'email' | 'domain' }[] = [];
+    const BATCH_SIZE = 400;
+    let lastUiUpdateAt = 0;
+    let lastCheckpointAt = 0;
+    let processedDomainsCount = 0;
+    let latestGroups: MXGroup[] = [];
+
+    const buildGroups = (): MXGroup[] => {
+      return Array.from(providerMap.entries())
+        .map(([provider, set]) => ({
+          provider,
+          emails: Array.from(set)
+        }))
+        .sort((a, b) => b.emails.length - a.emails.length);
+    };
 
     for (let i = 0; i < domains.length; i += BATCH_SIZE) {
       if (controlRef.current.shouldStop) break;
@@ -930,74 +1114,100 @@ const MXSorter: React.FC<MXSorterProps> = ({
         await new Promise(r => setTimeout(r, 200));
         if (controlRef.current.shouldStop) break;
       }
+      if (controlRef.current.shouldStop) break;
 
       const batch = domains.slice(i, i + BATCH_SIZE);
       setProgress({ current: i, total: totalDomains });
-      setStatusText(`Querying MX records for ${batch.length} domains (batch ${Math.floor(i / BATCH_SIZE) + 1}/${Math.ceil(totalDomains / BATCH_SIZE)})...`);
+      setStatusText(`Turbo MX lookup: resolving ${batch.length} domains in parallel (${i.toLocaleString()} / ${totalDomains.toLocaleString()})...`);
 
-      const batchPromises = batch.map(async (domain: string) => {
-        const provider = await fetchMX(domain);
+      // Separate already-cached domains from uncached domains
+      const uncached: string[] = [];
+      for (const domain of batch) {
+        if (!domainCache.current.has(domain)) {
+          uncached.push(domain);
+        }
+      }
+
+      if (uncached.length > 0) {
+        const mxResults = await checkDomainsMxBatch(uncached);
+        for (const domain of uncached) {
+          const mxInfo = mxResults[domain];
+          const provider = mapMxRecordsToProvider(mxInfo?.mxRecords, mxInfo?.provider);
+          domainCache.current.set(domain, provider);
+        }
+      }
+
+      // Accumulate resolved targets into O(1) provider sets + incremental consolidated list
+      for (const domain of batch) {
+        const provider = domainCache.current.get(domain) || 'Private / Custom Server';
         const targets = domainMap.get(domain)!;
-        if (!providerMap.has(provider)) providerMap.set(provider, []);
-        providerMap.get(provider)!.push(...targets);
-      });
-
-      await Promise.all(batchPromises);
-
-      // Live partial UI update
-      const currentGroups = Array.from(providerMap.entries()).map(([provider, emails]) => ({
-        provider,
-        emails: Array.from(new Set(emails))
-      })).sort((a, b) => b.emails.length - a.emails.length);
-
-      setResults(currentGroups);
-
-      // Build Clean Consolidated List
-      const consolidated: { target: string; domain: string; provider: string; type: 'email' | 'domain' }[] = [];
-      providerMap.forEach((targets, prov) => {
-        const uniqueInProv = Array.from(new Set(targets));
-        uniqueInProv.forEach(t => {
-          const isEmail = t.includes('@');
-          const d = isEmail ? t.split('@')[1] : t;
-          consolidated.push({
-            target: t,
-            domain: d,
-            provider: prov,
-            type: isEmail ? 'email' : 'domain'
-          });
+        let provSet = providerMap.get(provider);
+        if (!provSet) {
+          provSet = new Set<string>();
+          providerMap.set(provider, provSet);
+        }
+        targets.forEach(t => {
+          if (!provSet!.has(t)) {
+            provSet!.add(t);
+            const atPos = t.indexOf('@');
+            consolidated.push({
+              target: t,
+              domain,
+              provider,
+              type: atPos !== -1 ? 'email' : 'domain'
+            });
+          }
         });
-      });
-      setCleanConsolidatedList(consolidated);
+      }
 
-      // Auto-save checkpoint to server and local backup
-      saveSessionCheckpoint({
-        tab: 'mx-sorter',
-        title: `MX Sorter (${targetItemsToProcess.length.toLocaleString()} items)`,
-        sourceName: tempFilename || uploadedFile?.name || 'Uploaded Targets',
-        totalItems: totalDomains,
-        processedCount: Math.min(i + BATCH_SIZE, totalDomains),
-        percent: Math.round((Math.min(i + BATCH_SIZE, totalDomains) / totalDomains) * 100),
-        remainingItems: domains.slice(i + BATCH_SIZE),
-        processedResults: currentGroups,
-        filterSummary: cleanStats,
-        tempFileId: tempFileId || undefined,
-        tempFileOffset: i + BATCH_SIZE,
-        status: 'running'
-      });
+      processedDomainsCount = Math.min(i + BATCH_SIZE, totalDomains);
+      const now = Date.now();
+      const isLastBatch = processedDomainsCount >= totalDomains;
+
+      if (isLastBatch || now - lastUiUpdateAt >= 350) {
+        lastUiUpdateAt = now;
+        latestGroups = buildGroups();
+        setResults(latestGroups);
+        setCleanConsolidatedList([...consolidated]);
+      }
+
+      if (now - lastCheckpointAt >= 4000) {
+        lastCheckpointAt = now;
+        if (latestGroups.length === 0) latestGroups = buildGroups();
+        saveSessionCheckpoint({
+          tab: 'mx-sorter',
+          title: `MX Sorter (${targetItemsToProcess.length.toLocaleString()} items)`,
+          sourceName: tempFilename || uploadedFile?.name || 'Uploaded Targets',
+          totalItems: totalDomains,
+          processedCount: processedDomainsCount,
+          percent: Math.round((processedDomainsCount / totalDomains) * 100),
+          remainingItems: domains.slice(processedDomainsCount),
+          processedResults: latestGroups,
+          filterSummary: latestCleanStats,
+          tempFileId: tempFileId || undefined,
+          tempFileOffset: processedDomainsCount,
+          status: 'running'
+        });
+      }
     }
 
+    latestGroups = buildGroups();
+    setResults(latestGroups);
+    setCleanConsolidatedList(consolidated);
+
     if (controlRef.current.shouldStop) {
+      setIsProcessing(false);
       showToast("MX analysis stopped by user. Progress saved in checkpoint.");
       saveSessionCheckpoint({
         tab: 'mx-sorter',
-        title: `MX Sorter (Paused: ${results.reduce((a, g) => a + g.emails.length, 0)} items)`,
+        title: `MX Sorter (Paused: ${processedDomainsCount.toLocaleString()}/${totalDomains.toLocaleString()} domains)`,
         sourceName: tempFilename || uploadedFile?.name || 'Uploaded Targets',
         totalItems: totalDomains,
-        processedCount: results.reduce((a, g) => a + g.emails.length, 0),
-        percent: Math.round((results.reduce((a, g) => a + g.emails.length, 0) / totalDomains) * 100),
-        remainingItems: domains.slice(results.reduce((a, g) => a + g.emails.length, 0)),
-        processedResults: results,
-        filterSummary: cleanStats,
+        processedCount: processedDomainsCount,
+        percent: Math.round((processedDomainsCount / totalDomains) * 100),
+        remainingItems: domains.slice(processedDomainsCount),
+        processedResults: latestGroups,
+        filterSummary: latestCleanStats,
         tempFileId: tempFileId || undefined,
         status: 'interrupted'
       });
@@ -1011,7 +1221,7 @@ const MXSorter: React.FC<MXSorterProps> = ({
       clearSessionCheckpoint('mx-sorter');
       setCheckpointRefreshKey(prev => prev + 1);
 
-      const totalTargetsResolved = Array.from(providerMap.values()).reduce((sum, list) => sum + list.length, 0);
+      const totalTargetsResolved = Array.from(providerMap.values()).reduce((sum, set) => sum + set.size, 0);
       showToast(`Categorized ${totalTargetsResolved.toLocaleString()} clean targets across ${providerMap.size} MX providers.`);
 
       // Auto-Download ZIP if enabled
@@ -1023,8 +1233,8 @@ const MXSorter: React.FC<MXSorterProps> = ({
       }
       setShowFinishModal(true);
 
-      // Clean up cloud temp storage file
-      if (tempFileId) {
+      // Clean up temporary cloud storage only if legacy tmp_ file (keep persistent cfile_ files)
+      if (tempFileId && tempFileId.startsWith('tmp_')) {
         deleteCloudTempFile(tempFileId);
         setTempFileId(null);
         setTempFilename(null);
@@ -1611,7 +1821,15 @@ const MXSorter: React.FC<MXSorterProps> = ({
             {inputText && !isProcessing && (
               <button
                 type="button"
-                onClick={() => { setInputText(''); setUploadedFile(null); setUploadedFolder(null); rawFileContent.current = null; }}
+                onClick={() => {
+                  setInputText('');
+                  setUploadedFile(null);
+                  setUploadedFolder(null);
+                  setTempFileId(null);
+                  setTempFilename(null);
+                  setIsLargeFileMode(false);
+                  rawFileContent.current = null;
+                }}
                 className="text-xs text-gray-400 hover:text-red-400 transition"
               >
                 Clear
@@ -1626,6 +1844,8 @@ const MXSorter: React.FC<MXSorterProps> = ({
                 showToast("Large file mode active. Use 'Change File' or 'Remove' to reload.");
                 return;
               }
+              setTempFileId(null);
+              setTempFilename(null);
               setInputText(e.target.value);
             }}
             placeholder="ceo@microsoft.com&#10;sales@google.com&#10;admin@company.fr&#10;apple.com&#10;tesla.com"
@@ -1682,7 +1902,7 @@ const MXSorter: React.FC<MXSorterProps> = ({
                 No Banks/Finance
               </span>
               <span className={`text-[10px] px-2 py-0.5 rounded font-mono border transition ${
-                enableAutoClean && cleanFilterConfig.removeJunkBotEmails
+                enableAutoClean && cleanFilterConfig.removeJunkUsers
                   ? 'bg-purple-950/60 text-purple-300 border-purple-800/60'
                   : 'bg-gray-800 text-gray-500 border-gray-700 line-through'
               }`}>
@@ -1730,8 +1950,8 @@ const MXSorter: React.FC<MXSorterProps> = ({
                 <label className="flex items-center gap-2 cursor-pointer text-gray-300 hover:text-white">
                   <input
                     type="checkbox"
-                    checked={cleanFilterConfig.removeJunkBotEmails}
-                    onChange={(e) => setCleanFilterConfig(prev => ({ ...prev, removeJunkBotEmails: e.target.checked }))}
+                    checked={cleanFilterConfig.removeJunkUsers}
+                    onChange={(e) => setCleanFilterConfig(prev => ({ ...prev, removeJunkUsers: e.target.checked }))}
                     disabled={!enableAutoClean || isProcessing}
                     className="rounded border-gray-600 text-indigo-600 focus:ring-indigo-500 w-3.5 h-3.5 bg-gray-800"
                   />
@@ -1771,6 +1991,9 @@ const MXSorter: React.FC<MXSorterProps> = ({
                     const nextPaused = !isPaused;
                     setIsPaused(nextPaused);
                     controlRef.current.isPaused = nextPaused;
+                    if (activeTaskIdRef.current) {
+                      pauseServerProcess(activeTaskIdRef.current);
+                    }
                   }}
                   className={`px-4 py-2.5 rounded-lg text-sm font-bold flex-1 flex items-center justify-center border transition-all ${
                     isPaused
@@ -1783,7 +2006,12 @@ const MXSorter: React.FC<MXSorterProps> = ({
                 </button>
                 <button
                   type="button"
-                  onClick={() => { controlRef.current.shouldStop = true; }}
+                  onClick={() => {
+                    controlRef.current.shouldStop = true;
+                    if (activeTaskIdRef.current) {
+                      stopServerProcess(activeTaskIdRef.current);
+                    }
+                  }}
                   className="px-4 py-2.5 bg-red-600 hover:bg-red-700 text-white rounded-lg text-sm font-bold flex-1 flex items-center justify-center border border-red-500 transition-all"
                 >
                   <StopIcon className="w-4 h-4 mr-2" /> Stop

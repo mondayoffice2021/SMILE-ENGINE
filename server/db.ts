@@ -2,6 +2,7 @@ import fs from 'fs';
 import path from 'path';
 import crypto from 'crypto';
 import readline from 'readline';
+import * as XLSX from 'xlsx';
 
 // Base data directories
 const DATA_DIR = path.join(process.cwd(), 'data');
@@ -809,7 +810,7 @@ export const dbLeads = {
 
     const p = this.privateGetUserLeadsPath(userId);
     const tempP = `${p}.${Date.now()}.tmp`;
-    fs.writeFileSync(tempP, JSON.stringify(combined, null, 2), 'utf-8');
+    fs.writeFileSync(tempP, JSON.stringify(combined), 'utf-8');
     fs.renameSync(tempP, p);
 
     // Update user lead count
@@ -873,7 +874,7 @@ export const dbLeads = {
     const combined = Array.from(map.values());
     const p = this.privateGetUserLeadsPath(userId);
     const tempP = `${p}.${Date.now()}.tmp`;
-    fs.writeFileSync(tempP, JSON.stringify(combined, null, 2), 'utf-8');
+    fs.writeFileSync(tempP, JSON.stringify(combined), 'utf-8');
     fs.renameSync(tempP, p);
 
     const user = usersTable.get(userId);
@@ -1115,6 +1116,99 @@ export const dbSecretVault = {
   }
 };
 
+// Fast byte-offset cache so sequential getChunk() calls seek directly in O(1) instead of re-reading from byte 0
+const chunkSeekCache = new Map<string, { nextOffset: number; nextBytePos: number }>();
+
+async function readNonEmptyLineChunk(
+  cacheKey: string,
+  filePath: string,
+  totalLines: number,
+  offset: number,
+  limit: number
+): Promise<{
+  lines: string[];
+  totalLines: number;
+  offset: number;
+  limit: number;
+  hasMore: boolean;
+  nextOffset: number;
+}> {
+  const cached = chunkSeekCache.get(cacheKey);
+  let startByte = 0;
+  let currentIndex = 0;
+
+  if (cached && offset >= cached.nextOffset && offset - cached.nextOffset === 0) {
+    startByte = cached.nextBytePos;
+    currentIndex = cached.nextOffset;
+  }
+
+  const lines: string[] = [];
+  const fd = fs.openSync(filePath, 'r');
+  try {
+    const stat = fs.fstatSync(fd);
+    const fileSize = stat.size;
+    const BUF_SIZE = 512 * 1024;
+    const buf = Buffer.allocUnsafe(BUF_SIZE);
+    let pos = startByte;
+    let leftover = Buffer.alloc(0);
+
+    while (pos < fileSize && lines.length < limit) {
+      const bytesRead = fs.readSync(fd, buf, 0, BUF_SIZE, pos);
+      if (bytesRead <= 0) break;
+
+      const chunkBuf = leftover.length > 0 ? Buffer.concat([leftover, buf.subarray(0, bytesRead)]) : buf.subarray(0, bytesRead);
+      let lineStart = 0;
+
+      for (let i = 0; i < chunkBuf.length; i++) {
+        if (chunkBuf[i] === 10) { // '\n'
+          const trimmed = chunkBuf.subarray(lineStart, i).toString('utf8').trim();
+          const consumedLineEndByte = pos - leftover.length + i + 1;
+          lineStart = i + 1;
+
+          if (trimmed) {
+            if (currentIndex >= offset && lines.length < limit) {
+              lines.push(trimmed);
+            }
+            currentIndex++;
+            if (lines.length >= limit) {
+              chunkSeekCache.set(cacheKey, { nextOffset: currentIndex, nextBytePos: consumedLineEndByte });
+              const hasMore = (offset + lines.length) < totalLines;
+              return { lines, totalLines, offset, limit, hasMore, nextOffset: offset + lines.length };
+            }
+          }
+        }
+      }
+
+      leftover = lineStart < chunkBuf.length ? Buffer.from(chunkBuf.subarray(lineStart)) : Buffer.alloc(0);
+      pos += bytesRead;
+    }
+
+    if (leftover.length > 0 && lines.length < limit) {
+      const trimmed = leftover.toString('utf8').trim();
+      if (trimmed) {
+        if (currentIndex >= offset) {
+          lines.push(trimmed);
+        }
+        currentIndex++;
+      }
+    }
+
+    chunkSeekCache.set(cacheKey, { nextOffset: currentIndex, nextBytePos: fileSize });
+  } finally {
+    fs.closeSync(fd);
+  }
+
+  const hasMore = (offset + lines.length) < totalLines;
+  return {
+    lines,
+    totalLines,
+    offset,
+    limit,
+    hasMore,
+    nextOffset: offset + lines.length
+  };
+}
+
 // Zero-RAM Temporary Cloud Storage
 export const dbTempStorage = {
   cleanStaleTempFiles(): void {
@@ -1131,6 +1225,7 @@ export const dbTempStorage = {
       for (const rec of tempFilesTable.getAll()) {
         tempFilesTable.delete(rec.id);
       }
+      chunkSeekCache.clear();
       console.log('[Cloud Temp Storage] Cleaned up temporary files on server boot.');
     } catch (err: any) {
       console.warn('[Cloud Temp Storage] Cleanup error:', err?.message || err);
@@ -1144,7 +1239,7 @@ export const dbTempStorage = {
     let totalLines = 0;
     const previewLines: string[] = [];
 
-    const fileStream = fs.createReadStream(diskFilePath);
+    const fileStream = fs.createReadStream(diskFilePath, { highWaterMark: 256 * 1024 });
     const rl = readline.createInterface({
       input: fileStream,
       crlfDelay: Infinity
@@ -1201,37 +1296,7 @@ export const dbTempStorage = {
       throw new Error('Temporary file not found or has expired');
     }
 
-    const lines: string[] = [];
-    let currentIndex = 0;
-    const fileStream = fs.createReadStream(filePath);
-    const rl = readline.createInterface({
-      input: fileStream,
-      crlfDelay: Infinity
-    });
-
-    for await (const line of rl) {
-      const trimmed = line.trim();
-      if (!trimmed) continue;
-
-      if (currentIndex >= offset && lines.length < limit) {
-        lines.push(trimmed);
-      }
-      currentIndex++;
-      if (lines.length >= limit) {
-        fileStream.destroy();
-        break;
-      }
-    }
-
-    const hasMore = (offset + lines.length) < totalLines;
-    return {
-      lines,
-      totalLines,
-      offset,
-      limit,
-      hasMore,
-      nextOffset: offset + lines.length
-    };
+    return readNonEmptyLineChunk(tempId, filePath, totalLines, offset, limit);
   },
 
   getTempFile(tempId: string): TempFileRecord | undefined {
@@ -1247,6 +1312,7 @@ export const dbTempStorage = {
         fs.unlinkSync(record.filePath);
       } catch {}
     }
+    chunkSeekCache.delete(tempId);
     return tempFilesTable.delete(tempId);
   }
 };
@@ -1254,13 +1320,42 @@ export const dbTempStorage = {
 // Persistent Cloud Files Hub
 export const dbCloudFiles = {
   async registerCloudFile(originalName: string, diskFilePath: string, sourceTab?: string, uploadedBy?: string): Promise<CloudFileRecord> {
-    const stat = fs.statSync(diskFilePath);
     const fileId = `cfile_${crypto.randomUUID().slice(0, 12)}`;
     const cleanName = originalName.replace(/[^a-zA-Z0-9.-]/g, '_');
-    const destPath = path.join(CLOUD_FILES_DIR, `${fileId}_${cleanName}`);
+    const lowerName = originalName.toLowerCase();
+    const isExcel = lowerName.endsWith('.xlsx') || lowerName.endsWith('.xls');
 
-    if (diskFilePath !== destPath) {
+    let destPath = path.join(CLOUD_FILES_DIR, isExcel ? `${fileId}_${cleanName}.txt` : `${fileId}_${cleanName}`);
+    let stat = fs.statSync(diskFilePath);
+
+    if (isExcel) {
+      // Parse Excel spreadsheets cleanly into UTF-8 line records on disk for zero-RAM streaming & server processing
+      const workbook = XLSX.readFile(diskFilePath, { raw: false });
+      const extractedLines: string[] = [];
+      for (const sheetName of workbook.SheetNames) {
+        const sheet = workbook.Sheets[sheetName];
+        if (!sheet) continue;
+        const rows = XLSX.utils.sheet_to_json<any[]>(sheet, { header: 1, blankrows: false });
+        for (const row of rows) {
+          if (!Array.isArray(row)) continue;
+          const cells = row
+            .map((cell) => (cell === null || cell === undefined ? '' : String(cell).trim()))
+            .filter(Boolean);
+          if (cells.length > 0) {
+            extractedLines.push(cells.join(' '));
+          }
+        }
+      }
+      fs.writeFileSync(destPath, extractedLines.join('\n'), 'utf-8');
+      if (diskFilePath !== destPath && fs.existsSync(diskFilePath)) {
+        try { fs.unlinkSync(diskFilePath); } catch {}
+      }
+      stat = fs.statSync(destPath);
+    } else if (diskFilePath !== destPath) {
       fs.copyFileSync(diskFilePath, destPath);
+      if (fs.existsSync(diskFilePath)) {
+        try { fs.unlinkSync(diskFilePath); } catch {}
+      }
     }
 
     let totalLines = 0;
@@ -1303,6 +1398,61 @@ export const dbCloudFiles = {
     return record;
   },
 
+  async registerTextContent(content: string, originalName = 'pasted_input.txt', sourceTab = 'global', uploadedBy = 'anonymous'): Promise<CloudFileRecord> {
+    const fileId = `cfile_${crypto.randomUUID().slice(0, 12)}`;
+    const cleanName = originalName.replace(/[^a-zA-Z0-9.-]/g, '_');
+    const destPath = path.join(CLOUD_FILES_DIR, `${fileId}_${cleanName}`);
+    const normalizedText = String(content || '');
+    fs.writeFileSync(destPath, normalizedText, 'utf-8');
+
+    const stat = fs.statSync(destPath);
+    const rawLines = normalizedText.split(/\r?\n/);
+    let totalLines = 0;
+    const previewLines: string[] = [];
+    for (let i = 0; i < rawLines.length; i++) {
+      const trimmed = rawLines[i].trim();
+      if (trimmed) {
+        totalLines++;
+        if (previewLines.length < 50) {
+          previewLines.push(trimmed);
+        }
+      }
+    }
+
+    const sizeKb = (stat.size / 1024).toFixed(1);
+    const sizeFormatted = stat.size > 1024 * 1024
+      ? `${(stat.size / (1024 * 1024)).toFixed(2)} MB`
+      : `${sizeKb} KB`;
+
+    const record: CloudFileRecord = {
+      id: fileId,
+      originalName,
+      filePath: destPath,
+      fileSizeBytes: stat.size,
+      sizeFormatted,
+      totalLines,
+      previewLines,
+      uploadedBy,
+      sourceTab,
+      createdAt: new Date().toISOString()
+    };
+
+    cloudFilesTable.set(record.id, record);
+    return record;
+  },
+
+  getResolvedPath(fileId: string): { filePath: string; originalName: string; totalLines: number } | undefined {
+    const cloudRec = cloudFilesTable.get(fileId);
+    if (cloudRec && fs.existsSync(cloudRec.filePath)) {
+      return { filePath: cloudRec.filePath, originalName: cloudRec.originalName, totalLines: cloudRec.totalLines };
+    }
+    const tempRec = tempFilesTable.get(fileId);
+    if (tempRec && fs.existsSync(tempRec.filePath)) {
+      return { filePath: tempRec.filePath, originalName: tempRec.originalName, totalLines: tempRec.totalLines };
+    }
+    return undefined;
+  },
+
   listAll(): CloudFileRecord[] {
     return cloudFilesTable.getAll().sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime());
   },
@@ -1338,37 +1488,7 @@ export const dbCloudFiles = {
       throw new Error('Cloud file not found');
     }
 
-    const lines: string[] = [];
-    let currentIndex = 0;
-    const fileStream = fs.createReadStream(filePath);
-    const rl = readline.createInterface({
-      input: fileStream,
-      crlfDelay: Infinity
-    });
-
-    for await (const line of rl) {
-      const trimmed = line.trim();
-      if (!trimmed) continue;
-
-      if (currentIndex >= offset && lines.length < limit) {
-        lines.push(trimmed);
-      }
-      currentIndex++;
-      if (lines.length >= limit) {
-        fileStream.destroy();
-        break;
-      }
-    }
-
-    const hasMore = (offset + lines.length) < totalLines;
-    return {
-      lines,
-      totalLines,
-      offset,
-      limit,
-      hasMore,
-      nextOffset: offset + lines.length
-    };
+    return readNonEmptyLineChunk(fileId, filePath, totalLines, offset, limit);
   },
 
   delete(id: string): boolean {
@@ -1379,6 +1499,7 @@ export const dbCloudFiles = {
         fs.unlinkSync(record.filePath);
       } catch {}
     }
+    chunkSeekCache.delete(id);
     return cloudFilesTable.delete(id);
   }
 };

@@ -5,7 +5,7 @@ import { extractEmailsFromFile } from '../services/fileService';
 import { extractEmailsFromFiles } from '../services/folderEmailParser';
 import { getCountryFlag } from '../services/countryDetector';
 import { 
-  filterBusinessEmailsBulk, 
+  filterBusinessEmailsBulkAsync, 
   DEFAULT_BUSINESS_FILTER_OPTIONS, 
   type BusinessFilterOptions, 
   type BusinessBatchFilterSummary 
@@ -40,7 +40,8 @@ import { uploadFileToCloudTemp, deleteCloudTempFile, fetchLinesFromCloudTemp } f
 import { CloudFileHubBar } from './CloudFileHubBar';
 import { SessionRecoveryBanner } from './SessionRecoveryBanner';
 import { saveSessionCheckpoint, clearSessionCheckpoint, type SessionCheckpoint } from '../services/checkpointClient';
-import { uploadToCloudFiles, type CloudFileRecord } from '../services/cloudFilesClient';
+import { uploadToCloudFiles, uploadTextToCloudFiles, type CloudFileRecord } from '../services/cloudFilesClient';
+import { runServerProcessUntilDone, pauseServerProcess, stopServerProcess } from '../services/serverProcessClient';
 
 interface EmailSorterProps {
   showToast: (msg: string) => void;
@@ -115,6 +116,32 @@ const EmailSorter: React.FC<EmailSorterProps> = ({
   // Zero-RAM Cloud Temp Storage State
   const [tempFileId, setTempFileId] = useState<string | null>(null);
   const [tempFilename, setTempFilename] = useState<string | null>(null);
+  const activeTaskIdRef = useRef<string | null>(null);
+  const lastUploadedTextRef = useRef<string>('');
+
+  // Auto-upload pasted emails to persistent server disk so Country Sorting runs directly on server
+  useEffect(() => {
+    if (largeFileMode || isProcessing) return;
+    const trimmed = inputText.trim();
+    if (!trimmed || trimmed === lastUploadedTextRef.current || !trimmed.includes('@')) return;
+
+    const timer = setTimeout(async () => {
+      try {
+        lastUploadedTextRef.current = trimmed;
+        const record = await uploadTextToCloudFiles(
+          trimmed,
+          'country-sorter',
+          `country_paste_${new Date().toISOString().slice(0, 10)}.txt`
+        );
+        setTempFileId(record.id);
+        setTempFilename(record.originalName);
+      } catch {
+        // Fallback smoothly on Sort start
+      }
+    }, 700);
+
+    return () => clearTimeout(timer);
+  }, [inputText, largeFileMode, isProcessing]);
 
   // Multi-Category Selection for Country Categories (Send all or remove unwanted)
   const [selectedCountryCategories, setSelectedCountryCategories] = useState<string[]>([]);
@@ -246,16 +273,33 @@ const EmailSorter: React.FC<EmailSorterProps> = ({
         if (emails.length === 0) {
           showToast("No email addresses found across files in selected folder.");
         } else {
+          const joinedEmails = emails.join('\n');
           const isLarge = emails.length > 800;
           setLargeFileMode(isLarge);
+
+          // Auto-upload extracted folder leads to persistent server disk
+          try {
+            setStatusText(`Auto-uploading ${emails.length.toLocaleString()} emails to Cloud Server...`);
+            const cloudRecord = await uploadTextToCloudFiles(
+              joinedEmails,
+              'country-sorter',
+              `folder_${fileCount}_files_${new Date().toISOString().slice(0, 10)}.txt`
+            );
+            setTempFileId(cloudRecord.id);
+            setTempFilename(cloudRecord.originalName);
+          } catch {
+            // Fallback to local memory
+          }
+
           if (isLarge) {
-            rawFileContent.current = emails.join('\n');
-            setInputText(`[FOLDER EXTRACTED]\nFiles Scanned: ${fileCount}\nTotal Unique Emails Found: ${emails.length.toLocaleString()}\n\nPreview (first 10 emails):\n${emails.slice(0, 10).join('\n')}\n...plus ${(emails.length - 10).toLocaleString()} more emails stored safely in memory.\n\nReady to sort!`);
+            rawFileContent.current = joinedEmails;
+            setInputText(`[FOLDER EXTRACTED & AUTO-UPLOADED]\nFiles Scanned: ${fileCount}\nTotal Unique Emails Found: ${emails.length.toLocaleString()}\n\nPreview (first 10 emails):\n${emails.slice(0, 10).join('\n')}\n...plus ${(emails.length - 10).toLocaleString()} more emails stored safely on server.\n\nReady to sort!`);
           } else {
             rawFileContent.current = null;
-            setInputText(emails.join('\n'));
+            lastUploadedTextRef.current = joinedEmails.trim();
+            setInputText(joinedEmails);
           }
-          showToast(`Extracted ${emails.length.toLocaleString()} emails from ${fileCount} files in folder!`);
+          showToast(`Extracted & uploaded ${emails.length.toLocaleString()} emails from ${fileCount} files to server!`);
         }
       } catch (err: any) {
         showToast(err.message || "Error reading folder files.");
@@ -326,8 +370,9 @@ const EmailSorter: React.FC<EmailSorterProps> = ({
     priorResults.forEach(g => currentResultsMap.set(g.country, [...g.emails]));
     const currentAuditMap = new Map<string, CountryResolutionItem>(priorAudit);
 
-    const BATCH_SIZE = 20;
+    const BATCH_SIZE = 60;
     const totalRemaining = remainingDomains.length;
+    let lastCheckpointAt = 0;
 
     for (let i = 0; i < totalRemaining; i += BATCH_SIZE) {
       if (controlRef.current.shouldStop) break;
@@ -338,8 +383,9 @@ const EmailSorter: React.FC<EmailSorterProps> = ({
       if (controlRef.current.shouldStop) break;
 
       const batch = remainingDomains.slice(i, i + BATCH_SIZE);
-      setProgress({ current: i + batch.length, total: totalRemaining });
-      setStatusText(`Resumed deep contact crawling (${i + batch.length}/${totalRemaining})...`);
+      const processedNow = i + batch.length;
+      setProgress({ current: processedNow, total: totalRemaining });
+      setStatusText(`Resumed turbo contact crawling (${processedNow.toLocaleString()}/${totalRemaining.toLocaleString()})...`);
 
       const batchResults = new Map<string, string>();
       const identified = await processBatchWithRetry(() =>
@@ -370,21 +416,24 @@ const EmailSorter: React.FC<EmailSorterProps> = ({
 
       setSortedResults(updatedResults);
 
-      // Save progressive checkpoint
-      saveSessionCheckpoint({
-        tab: 'country-sorter',
-        title: `Country Sorter (Resumed: ${i + batch.length}/${totalRemaining})`,
-        sourceName: tempFilename || 'Uploaded Leads',
-        totalItems: totalRemaining,
-        processedCount: i + batch.length,
-        percent: Math.round(((i + batch.length) / totalRemaining) * 100),
-        remainingItems: remainingDomains.slice(i + BATCH_SIZE),
-        processedResults: updatedResults,
-        auditEvidence: Array.from(currentAuditMap.entries()),
-        filterSummary: filterSummary,
-        tempFileId: tempFileId || undefined,
-        status: 'running'
-      });
+      const now = Date.now();
+      if (now - lastCheckpointAt >= 4000) {
+        lastCheckpointAt = now;
+        saveSessionCheckpoint({
+          tab: 'country-sorter',
+          title: `Country Sorter (Resumed: ${processedNow}/${totalRemaining})`,
+          sourceName: tempFilename || 'Uploaded Leads',
+          totalItems: totalRemaining,
+          processedCount: processedNow,
+          percent: Math.round((processedNow / totalRemaining) * 100),
+          remainingItems: remainingDomains.slice(i + BATCH_SIZE),
+          processedResults: updatedResults,
+          auditEvidence: Array.from(currentAuditMap.entries()),
+          filterSummary: filterSummary,
+          tempFileId: tempFileId || undefined,
+          status: 'running'
+        });
+      }
     }
 
     setIsProcessing(false);
@@ -674,6 +723,9 @@ const EmailSorter: React.FC<EmailSorterProps> = ({
     controlRef.current.shouldStop = true;
     controlRef.current.isPaused = false;
     setIsPaused(false);
+    if (activeTaskIdRef.current) {
+      stopServerProcess(activeTaskIdRef.current);
+    }
     showToast("Stopping process...");
   };
 
@@ -681,6 +733,9 @@ const EmailSorter: React.FC<EmailSorterProps> = ({
     const nextState = !isPaused;
     setIsPaused(nextState);
     controlRef.current.isPaused = nextState;
+    if (activeTaskIdRef.current) {
+      pauseServerProcess(activeTaskIdRef.current);
+    }
   };
 
   const handleTextChange = (e: React.ChangeEvent<HTMLTextAreaElement>) => {
@@ -689,6 +744,8 @@ const EmailSorter: React.FC<EmailSorterProps> = ({
           setLargeFileMode(false);
           rawFileContent.current = null;
       }
+      setTempFileId(null);
+      setTempFilename(null);
       setInputText(e.target.value);
   };
 
@@ -726,7 +783,7 @@ const EmailSorter: React.FC<EmailSorterProps> = ({
   const processEmails = async () => {
     const contentToProcess = largeFileMode && rawFileContent.current ? rawFileContent.current : inputText;
 
-    if (!contentToProcess.trim()) {
+    if (!contentToProcess.trim() && !(tempFileId && !tempFileId.startsWith('tmp_'))) {
       showToast("Please enter emails to sort.");
       return;
     }
@@ -735,8 +792,101 @@ const EmailSorter: React.FC<EmailSorterProps> = ({
     setIsPaused(false);
     setIsProcessing(true);
     setSortedResults([]);
-    setStatusText('Preparing batch...');
-    
+    setProgress({ current: 0, total: 100 });
+    setStatusText('Auto-uploading & running high-speed Country Sorter on server...');
+
+    // Primary ultra-fast Server Disk Processing Path
+    try {
+      const persistentFileId = tempFileId && !tempFileId.startsWith('tmp_') ? tempFileId : undefined;
+      const rawFallback = rawFileContent.current || (!largeFileMode ? contentToProcess : undefined);
+
+      const finishedTask = await runServerProcessUntilDone<{
+        sortedResults: SortedGroup[];
+        auditEntries: [string, CountryResolutionItem][];
+        filterSummary: BusinessBatchFilterSummary | null;
+      }>(
+        {
+          mode: 'country-sort',
+          fileId: persistentFileId,
+          rawText: !persistentFileId ? rawFallback : undefined,
+          filename: tempFilename || `country_leads_${new Date().toISOString().slice(0, 10)}.txt`,
+          sourceTab: 'country-sorter',
+          options: {
+            enableBusinessFilter,
+            filterOptions,
+            useOfflineMode,
+            enableDeepResolution
+          }
+        },
+        {
+          onTaskCreated: (task) => {
+            activeTaskIdRef.current = task.id;
+            if (task.fileId && task.fileId !== tempFileId) {
+              setTempFileId(task.fileId);
+              setTempFilename(task.filename);
+            }
+          },
+          onProgress: (task) => {
+            setStatusText(task.statusText || 'Server sorting leads by country...');
+            setIsPaused(task.isPaused);
+            if (task.totalItems > 0) {
+              setProgress({ current: task.processedItems, total: task.totalItems });
+            }
+          }
+        }
+      );
+
+      activeTaskIdRef.current = null;
+      const srv = finishedTask.result;
+      const srvSorted: SortedGroup[] = srv?.sortedResults || [];
+      const srvAudit = new Map<string, CountryResolutionItem>(srv?.auditEntries || []);
+      const srvFilter: BusinessBatchFilterSummary | null = srv?.filterSummary || null;
+
+      setSortedResults(srvSorted);
+      setDomainAuditMap(srvAudit);
+      setFilterSummary(srvFilter);
+
+      if (srvSorted.length === 0 && srvFilter && srvFilter.excludedEmails.length > 0) {
+        setResultsActiveTab('unwanted');
+        showToast(`All ${srvFilter.excludedEmails.length.toLocaleString()} emails were unwanted and separated cleanly.`);
+        setStatusText('All inputs separated as unwanted');
+        setIsProcessing(false);
+        setProgress(null);
+        return;
+      }
+
+      if (finishedTask.status === 'stopped') {
+        showToast("Country sorting stopped by user. Partial results preserved.");
+      } else {
+        const cleanCount = srvSorted.reduce((sum, g) => sum + g.emails.length, 0);
+        const filterMsg = enableBusinessFilter && srvFilter
+          ? ` (${srvFilter.excludedEmails.length.toLocaleString()} unwanted separated)`
+          : '';
+        showToast(`Sorted ${cleanCount.toLocaleString()} pure business leads across ${srvSorted.length} countries at server speed.${filterMsg}`);
+        clearSessionCheckpoint('country-sorter');
+        setCheckpointRefreshKey(prev => prev + 1);
+
+        if (autoDownloadZip && srvSorted.length > 0) {
+          handleExportZip();
+          setWasAutoDownloaded(true);
+        } else {
+          setWasAutoDownloaded(false);
+        }
+        if (srvSorted.length > 0) {
+          setShowFinishModal(true);
+        }
+      }
+
+      setIsProcessing(false);
+      setIsPaused(false);
+      setProgress(null);
+      setStatusText('Idle');
+      return;
+    } catch (serverErr: any) {
+      activeTaskIdRef.current = null;
+      console.warn("Server Country Sorter unavailable, falling back to browser stream:", serverErr?.message);
+    }
+
     try {
       // 1. Parse Emails
       let uniqueEmails: string[] = [];
@@ -749,7 +899,7 @@ const EmailSorter: React.FC<EmailSorterProps> = ({
 
         try {
           while (hasMore) {
-            const chunk = await fetchLinesFromCloudTemp(tempFileId, offset, 5000);
+            const chunk = await fetchLinesFromCloudTemp(tempFileId, offset, 50000);
             for (const line of chunk.lines) {
               const matches = line.match(/[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}/g);
               if (matches) {
@@ -794,11 +944,15 @@ const EmailSorter: React.FC<EmailSorterProps> = ({
         return;
       }
 
-      // 2. Business Relevance Filter (Remove Bank, Gov, Edu, News, Webmaster, Bot emails)
+      // 2. Business Relevance Filter (async chunked for 100k+ lists)
       let emailsToProcess = uniqueEmails;
+      let latestFilterSummary: BusinessBatchFilterSummary | null = null;
       if (enableBusinessFilter) {
-        setStatusText("Filtering out non-business emails (bank, gov, edu, news, webmasters)...");
-        const summary = filterBusinessEmailsBulk(uniqueEmails, filterOptions);
+        setStatusText(`Filtering ${uniqueEmails.length.toLocaleString()} emails (removing bank, gov, edu, news, bots)...`);
+        const summary = await filterBusinessEmailsBulkAsync(uniqueEmails, filterOptions, (done, total) => {
+          setStatusText(`Filtering ${done.toLocaleString()} / ${total.toLocaleString()} emails...`);
+        });
+        latestFilterSummary = summary;
         setFilterSummary(summary);
         emailsToProcess = summary.businessEmails;
 
@@ -893,8 +1047,11 @@ const EmailSorter: React.FC<EmailSorterProps> = ({
       }
 
       // --- STEP 2: Deep Domain Resolution (Crawls website contact pages & queries multi-engine search) ---
-      const BATCH_SIZE = 20;
+      const BATCH_SIZE = 60;
       const totalUnresolved = unresolvedDomains.length;
+      let latestPartialResults: SortedGroup[] = initialResults;
+      let processedUnresolvedCount = 0;
+      let lastCheckpointAt = 0;
 
       for (let i = 0; i < totalUnresolved; i += BATCH_SIZE) {
         if (controlRef.current.shouldStop) break;
@@ -906,10 +1063,11 @@ const EmailSorter: React.FC<EmailSorterProps> = ({
         if (controlRef.current.shouldStop) break;
 
         const batch = unresolvedDomains.slice(i, i + BATCH_SIZE);
-        setProgress({ current: Math.min(i + BATCH_SIZE, totalUnresolved), total: totalUnresolved });
+        processedUnresolvedCount = Math.min(i + BATCH_SIZE, totalUnresolved);
+        setProgress({ current: processedUnresolvedCount, total: totalUnresolved });
         
         const sampleText = batch.slice(0, 3).join(', ') + (batch.length > 3 ? ` +${batch.length - 3} more` : '');
-        setStatusText(`Deep contact crawling & search grounding: ${sampleText}...`);
+        setStatusText(`Turbo contact crawling (${processedUnresolvedCount.toLocaleString()}/${totalUnresolved.toLocaleString()}): ${sampleText}...`);
         
         const batchResults = new Map<string, string>();
         
@@ -925,7 +1083,6 @@ const EmailSorter: React.FC<EmailSorterProps> = ({
                     batchResults.set(item.domain.toLowerCase(), item.country);
                 }
             });
-            setDomainAuditMap(new Map(currentAuditMap));
         }
         
         // Fill in 'Unknown' or any identified country
@@ -951,52 +1108,55 @@ const EmailSorter: React.FC<EmailSorterProps> = ({
 
         setDomainAuditMap(new Map(currentAuditMap));
 
-        const partialResults: SortedGroup[] = Array.from(currentResultsMap.entries())
+        latestPartialResults = Array.from(currentResultsMap.entries())
             .map(([country, emails]) => ({ country, emails }))
             .sort((a, b) => b.emails.length - a.emails.length);
 
-        setSortedResults(partialResults);
+        setSortedResults(latestPartialResults);
 
-        // Auto-save checkpoint to server and local backup
-        saveSessionCheckpoint({
-          tab: 'country-sorter',
-          title: `Country Sorter (${uniqueEmails.length.toLocaleString()} leads)`,
-          sourceName: tempFilename || 'Uploaded Leads',
-          totalItems: totalUnresolved,
-          processedCount: Math.min(i + BATCH_SIZE, totalUnresolved),
-          percent: Math.round((Math.min(i + BATCH_SIZE, totalUnresolved) / totalUnresolved) * 100),
-          remainingItems: unresolvedDomains.slice(i + BATCH_SIZE),
-          processedResults: partialResults,
-          auditEvidence: Array.from(currentAuditMap.entries()),
-          filterSummary: filterSummary,
-          tempFileId: tempFileId || undefined,
-          tempFileOffset: i + BATCH_SIZE,
-          status: 'running'
-        });
+        const now = Date.now();
+        if (now - lastCheckpointAt >= 4000) {
+          lastCheckpointAt = now;
+          saveSessionCheckpoint({
+            tab: 'country-sorter',
+            title: `Country Sorter (${uniqueEmails.length.toLocaleString()} leads)`,
+            sourceName: tempFilename || 'Uploaded Leads',
+            totalItems: totalUnresolved,
+            processedCount: processedUnresolvedCount,
+            percent: Math.round((processedUnresolvedCount / totalUnresolved) * 100),
+            remainingItems: unresolvedDomains.slice(processedUnresolvedCount),
+            processedResults: latestPartialResults,
+            auditEvidence: Array.from(currentAuditMap.entries()),
+            filterSummary: latestFilterSummary,
+            tempFileId: tempFileId || undefined,
+            tempFileOffset: processedUnresolvedCount,
+            status: 'running'
+          });
+        }
       }
 
       if (controlRef.current.shouldStop) {
         showToast("Processing stopped by user. Progress saved in checkpoint.");
         saveSessionCheckpoint({
           tab: 'country-sorter',
-          title: `Country Sorter (Paused: ${sortedResults.reduce((a, g) => a + g.emails.length, 0)} leads)`,
+          title: `Country Sorter (Paused: ${processedUnresolvedCount.toLocaleString()}/${totalUnresolved.toLocaleString()})`,
           sourceName: tempFilename || 'Uploaded Leads',
           totalItems: totalUnresolved,
-          processedCount: sortedResults.reduce((a, g) => a + g.emails.length, 0),
-          percent: Math.round((sortedResults.reduce((a, g) => a + g.emails.length, 0) / totalUnresolved) * 100),
-          remainingItems: unresolvedDomains.slice(sortedResults.reduce((a, g) => a + g.emails.length, 0)),
-          processedResults: sortedResults,
+          processedCount: processedUnresolvedCount,
+          percent: Math.round((processedUnresolvedCount / totalUnresolved) * 100),
+          remainingItems: unresolvedDomains.slice(processedUnresolvedCount),
+          processedResults: latestPartialResults,
           auditEvidence: Array.from(currentAuditMap.entries()),
-          filterSummary: filterSummary,
+          filterSummary: latestFilterSummary,
           tempFileId: tempFileId || undefined,
           status: 'interrupted'
         });
         setCheckpointRefreshKey(prev => prev + 1);
       } else {
-        const filterMsg = enableBusinessFilter && filterSummary 
-          ? ` (${filterSummary.excludedEmails.length} non-business excluded)` 
+        const filterMsg = enableBusinessFilter && latestFilterSummary 
+          ? ` (${latestFilterSummary.excludedEmails.length} non-business excluded)` 
           : '';
-        showToast(`Sorting complete! Processed ${emailsToProcess.length} business emails.${filterMsg}`);
+        showToast(`Sorting complete! Processed ${emailsToProcess.length.toLocaleString()} business emails.${filterMsg}`);
 
         // Clear checkpoint on successful completion
         clearSessionCheckpoint('country-sorter');
@@ -1011,8 +1171,8 @@ const EmailSorter: React.FC<EmailSorterProps> = ({
         }
         setShowFinishModal(true);
 
-        // Clean up cloud temp storage file
-        if (tempFileId) {
+        // Clean up cloud temp storage only if legacy tmp_ file (preserve persistent cfile_ files)
+        if (tempFileId && tempFileId.startsWith('tmp_')) {
           deleteCloudTempFile(tempFileId);
           setTempFileId(null);
           setTempFilename(null);
@@ -1297,7 +1457,7 @@ const EmailSorter: React.FC<EmailSorterProps> = ({
 
                     <label className="flex items-center justify-between text-gray-300 cursor-pointer">
                       <span className="flex items-center gap-1.5">
-                        <span>🔢</span> Exclude Numbers, Hashes & System Tokens (171076..., monday.49.14d, UUIDs, plus-address)
+                        <span>🔢</span> Exclude URL-Encoded (%20), Trace Logs (.hmail), UUIDs, Ticketing & QQ/Sohu Handles
                       </span>
                       <input 
                         type="checkbox" 
@@ -2070,7 +2230,7 @@ const EmailSorter: React.FC<EmailSorterProps> = ({
                                     {item.email}
                                   </span>
                                   <span className={`text-[10px] uppercase font-bold px-1.5 py-0.5 rounded border ${catBg}`}>
-                                    {item.category.replace('_', ' ')}
+                                    {item.junkSubType ? item.junkSubType.replace(/_/g, ' ') : item.category.replace(/_/g, ' ')}
                                   </span>
                                 </div>
                                 <p className="text-[11px] text-gray-400 mt-0.5 leading-snug">

@@ -73,6 +73,23 @@ export async function uploadToCloudFiles(
   });
 }
 
+export async function uploadTextToCloudFiles(
+  content: string,
+  sourceTab: string = 'global',
+  filename?: string
+): Promise<CloudFileRecord> {
+  const res = await fetch('/api/cloud-files/upload-text', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ content, sourceTab, filename })
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok || !data?.success || !data?.file) {
+    throw new Error(data?.error || `Text upload failed with status ${res.status}`);
+  }
+  return data.file as CloudFileRecord;
+}
+
 export async function listCloudFiles(): Promise<CloudFileRecord[]> {
   try {
     const res = await fetch('/api/cloud-files');

@@ -22,6 +22,11 @@ const IGNORED_EXTENSIONS = new Set([
   'csv', 'xlsx', 'xls', 'tsv', 'txt', 'json', 'xml', 'css', 'js', 'html', 'htm', 'md'
 ]);
 
+const JUNK_PREFIX_PATTERN = /^(?:image|part|attachment|frame|thumb|clip|img|file)\d+/i;
+const FILE_EXT_PATTERN = /\.(?:gif|jpe?g|png|bmp|svg|pdf|docx?|zip|rar)$/i;
+const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const FORBIDDEN_ROLE_SET = new Set(['postmaster', 'privacy', 'webmaster', 'abuse', 'mailer-daemon', 'root']);
+
 /**
  * Extracts emails from a string using robust linear regex.
  * Filters out junk patterns like image001.gif, part1, etc.
@@ -34,34 +39,34 @@ export const extractEmailsFromString = (
   const matches = text.match(EMAIL_REGEX);
   if (!matches) return [];
 
-  const junkPrefixes = ['image', 'part', 'attachment', 'frame', 'thumb', 'clip', 'img', 'file'];
-  const fileExtensions = ['.gif', '.jpg', '.jpeg', '.png', '.bmp', '.svg', '.pdf', '.doc', '.docx', '.zip', '.rar'];
-  const forbiddenUsernames = new Set(['postmaster', 'privacy', 'webmaster', 'abuse', 'mailer-daemon', 'root']);
-
   const seen = new Set<string>();
   const results: string[] = [];
+  const preserveRole = Boolean(options?.preserveRoleAccounts);
 
   for (let i = 0; i < matches.length; i++) {
     const raw = matches[i];
     const email = raw.toLowerCase().trim().replace(/^[.<>]+|[.<>]+$/g, '');
-    if (email.length < 5 || email.length > 100 || !email.includes('@')) continue;
+    if (email.length < 5 || email.length > 100) continue;
 
-    const [user, domain] = email.split('@');
+    const atIdx = email.indexOf('@');
+    if (atIdx <= 0) continue;
+    const user = email.slice(0, atIdx);
+    const domain = email.slice(atIdx + 1);
     if (!user || !domain || !domain.includes('.')) continue;
 
-    if (!options?.preserveRoleAccounts) {
-      if (forbiddenUsernames.has(user) || 
-          user.includes('noreply') || 
-          user.includes('no-reply') || 
-          user.includes('news') || 
+    if (!preserveRole) {
+      if (FORBIDDEN_ROLE_SET.has(user) ||
+          user.includes('noreply') ||
+          user.includes('no-reply') ||
+          user.includes('news') ||
           user.includes('newsletter')) {
         continue;
       }
     }
 
-    if (junkPrefixes.some(prefix => new RegExp(`^${prefix}\\d+`, 'i').test(user))) continue;
-    if (fileExtensions.some(ext => user.endsWith(ext))) continue;
-    if (/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(user)) continue;
+    if (JUNK_PREFIX_PATTERN.test(user)) continue;
+    if (FILE_EXT_PATTERN.test(user)) continue;
+    if (UUID_PATTERN.test(user)) continue;
 
     if (!seen.has(email)) {
       seen.add(email);
@@ -338,7 +343,7 @@ export const extractTargetsForMXFromFile = async (
       }
     } else {
       // Chunked slice reader for text/CSV files to never freeze on 1MB-100MB files
-      const chunkSize = 1024 * 1024; // 1MB chunks
+      const chunkSize = 4 * 1024 * 1024; // 4MB high-throughput chunks
       const totalBytes = file.size;
       let bytesProcessed = 0;
       let overlapBuffer = '';

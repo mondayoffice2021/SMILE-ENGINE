@@ -29,7 +29,7 @@ export const PUBLIC_PROVIDER_ROOTS = new Set([
   // British & Irish ISPs
   'btinternet', 'virginmedia', 'sky', 'talktalk', 'plus', 'blueyonder', 'ntlworld',
   // Asian Webmail
-  'qq', '163', '126', 'yeah', 'sina', 'sohu', 'aliyun', 'foxmail',
+  'qq', '163', '126', 'yeah', 'sina', 'sohu', 'aliyun', 'foxmail', '21cn', 'tom',
   'naver', 'daum', 'hanmail', 'nate', 'rediffmail', 'indiatimes',
   // Polish & Eastern Europe
   'wp', 'onet', 'interia', 'o2', 'seznam', 'centrum', 'abv', 'ukr', 'i',
@@ -61,7 +61,7 @@ export const PUBLIC_DOMAINS = new Set([
   'shaw.ca', 'rogers.com', 'sympatico.ca', 'telus.net', 'bell.net',
   'btinternet.com', 'virginmedia.com', 'sky.com', 'talktalk.net', 'plus.net',
   'uol.com.br', 'bol.com.br', 'terra.com.br', 'ig.com.br', 'globo.com', 'globomail.com',
-  'qq.com', '163.com', '126.com', 'yeah.net', 'sina.com', 'sina.cn', 'sohu.com', 'aliyun.com', 'foxmail.com',
+  'qq.com', 'vip.qq.com', '163.com', '126.com', 'yeah.net', 'sina.com', 'sina.cn', 'vip.sina.com', 'sohu.com', 'vip.sohu.com', 'aliyun.com', 'foxmail.com', '21cn.com', 'tom.com', '139.com', '189.cn', 'wo.cn',
   'naver.com', 'daum.net', 'hanmail.net', 'nate.com',
   'rediffmail.com', 'indiatimes.com',
   'wp.pl', 'onet.pl', 'interia.pl', 'o2.pl', 'seznam.cz', 'centrum.cz', 'abv.bg', 'mail.bg', 'ukr.net', 'i.ua',

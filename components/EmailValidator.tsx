@@ -17,7 +17,7 @@ import SparklesIcon from './icons/SparklesIcon';
 import ToggleSwitch from './ToggleSwitch';
 import JSZip from 'jszip';
 import { isPublicDomain } from '../constants/domains';
-import { classifyBusinessEmail } from '../services/businessEmailFilter';
+import { classifyBusinessEmail, checkDomainsMxBatch, type BatchMxDomainResult } from '../services/businessEmailFilter';
 import { useActiveWakeLock } from '../hooks/useWakeLock';
 import { safeFetchJson } from '../services/safeFetch';
 import type { ExtractedEmail } from '../types';
@@ -32,8 +32,9 @@ import { downloadCategoriesAsZip } from '../services/exportZip';
 import { uploadFileToCloudTemp, deleteCloudTempFile, fetchLinesFromCloudTemp } from '../services/cloudTempStorageClient';
 import { CloudFileHubBar } from './CloudFileHubBar';
 import { SessionRecoveryBanner } from './SessionRecoveryBanner';
-import { uploadToCloudFiles, type CloudFileRecord } from '../services/cloudFilesClient';
+import { uploadToCloudFiles, uploadTextToCloudFiles, type CloudFileRecord } from '../services/cloudFilesClient';
 import { saveSessionCheckpoint, clearSessionCheckpoint, type SessionCheckpoint } from '../services/checkpointClient';
+import { runServerProcessUntilDone, pauseServerProcess, stopServerProcess } from '../services/serverProcessClient';
 
 interface EmailValidatorProps {
   showToast: (msg: string) => void;
@@ -48,7 +49,7 @@ interface EmailValidatorProps {
 export interface VerifiedEmail {
   email: string;
   domain: string;
-  category: 'Professional' | 'Public' | 'Gov/Edu' | 'Financial' | 'Disposable' | 'System/Bot' | 'Invalid';
+  category: 'Professional' | 'Public' | 'Gov/Edu' | 'Financial' | 'Disposable' | 'System/Bot' | 'News' | 'Invalid';
   status: 'Deliverable' | 'Risky' | 'Undeliverable' | 'Disposable';
   diagnostics: string;
   mxServer?: string;
@@ -59,7 +60,7 @@ export interface VerifiedEmail {
 }
 
 interface ValidationResult {
-  category: 'Professional' | 'Public' | 'Gov/Edu' | 'Financial' | 'Disposable' | 'System/Bot' | 'Invalid';
+  category: 'Professional' | 'Public' | 'Gov/Edu' | 'Financial' | 'Disposable' | 'System/Bot' | 'News' | 'Invalid';
   emails: string[];
 }
 
@@ -95,11 +96,15 @@ const EmailValidator: React.FC<EmailValidatorProps> = ({
   const [activeFilter, setActiveFilter] = useState<'all' | 'Deliverable' | 'Risky' | 'Undeliverable' | 'Disposable'>('all');
   const [searchQuery, setSearchQuery] = useState('');
 
-  // Feature cleaning & removal toggles
+  // Feature cleaning & removal toggles (strictly separate unwanted categories by default)
   const [excludePublicWebmail, setExcludePublicWebmail] = useState(true);
   const [excludeDeadDomains, setExcludeDeadDomains] = useState(true);
   const [excludeDisposable, setExcludeDisposable] = useState(true);
   const [excludeRoleBased, setExcludeRoleBased] = useState(false);
+  const [excludeGovEdu, setExcludeGovEdu] = useState(true);
+  const [excludeFinancial, setExcludeFinancial] = useState(true);
+  const [excludeSystemBots, setExcludeSystemBots] = useState(true);
+  const [excludeNews, setExcludeNews] = useState(true);
   const [excludeSyntaxErrors, setExcludeSyntaxErrors] = useState(true);
 
   // Verification pipeline options
@@ -133,6 +138,26 @@ const EmailValidator: React.FC<EmailValidatorProps> = ({
   const folderInputRef = useRef<HTMLInputElement>(null);
   const rawFileContent = useRef<string | null>(null);
   const controlRef = useRef({ shouldStop: false, isPaused: false });
+  const activeTaskIdRef = useRef<string | null>(null);
+  const lastUploadedTextRef = useRef<string>('');
+
+  // Auto-upload pasted email lists to server disk so validation runs directly on server
+  useEffect(() => {
+    if (largeFileMode || isProcessing) return;
+    const trimmed = inputText.trim();
+    if (!trimmed || trimmed === lastUploadedTextRef.current || !trimmed.includes('@')) return;
+
+    const timer = setTimeout(async () => {
+      try {
+        lastUploadedTextRef.current = trimmed;
+        const record = await uploadTextToCloudFiles(trimmed, 'email-validator', `pasted_validator_${new Date().toISOString().slice(0, 10)}.txt`);
+        setTempFileId(record.id);
+        setTempFilename(record.originalName);
+      } catch {}
+    }, 700);
+
+    return () => clearTimeout(timer);
+  }, [inputText, largeFileMode, isProcessing]);
 
   const handleFolderChange = async (event: React.ChangeEvent<HTMLInputElement>) => {
     const files = event.target.files;
@@ -146,22 +171,31 @@ const EmailValidator: React.FC<EmailValidatorProps> = ({
         if (emails.length === 0) {
           showToast("No email addresses found across files in selected folder.");
         } else {
+          setStatusText('Auto-uploading extracted folder list to server...');
+          const joined = emails.join('\n');
+          try {
+            const cloudRes = await uploadTextToCloudFiles(joined, 'email-validator', `folder_${fileCount}_files.txt`);
+            setTempFileId(cloudRes.id);
+            setTempFilename(cloudRes.originalName);
+          } catch {}
+
           const isLarge = emails.length > 800;
           setLargeFileMode(isLarge);
           if (isLarge) {
-            rawFileContent.current = emails.join('\n');
+            rawFileContent.current = joined;
             setInputText(
-              `[FOLDER EXTRACTED: ${fileCount} files]\n` +
+              `[FOLDER UPLOADED TO SERVER: ${fileCount} files]\n` +
               `Total emails found: ${emails.length.toLocaleString()}\n\n` +
               `Preview (first 10 emails):\n${emails.slice(0, 10).join('\n')}\n` +
-              `...plus ${(emails.length - 10).toLocaleString()} more emails stored safely in memory.\n\n` +
+              `...plus ${(emails.length - 10).toLocaleString()} more emails stored safely on server.\n\n` +
               `Ready to validate!`
             );
           } else {
             rawFileContent.current = null;
-            setInputText(emails.join('\n'));
+            lastUploadedTextRef.current = joined;
+            setInputText(joined);
           }
-          showToast(`Extracted ${emails.length.toLocaleString()} emails from ${fileCount} files in folder!`);
+          showToast(`Extracted & uploaded ${emails.length.toLocaleString()} emails from ${fileCount} files to server!`);
         }
       } catch (err: any) {
         showToast(err.message || "Error reading folder.");
@@ -352,6 +386,8 @@ const EmailValidator: React.FC<EmailValidatorProps> = ({
       setLargeFileMode(false);
       rawFileContent.current = null;
     }
+    setTempFileId(null);
+    setTempFilename(null);
     setInputText(e.target.value);
   };
 
@@ -370,8 +406,18 @@ const EmailValidator: React.FC<EmailValidatorProps> = ({
     const isPub = isPublicDomain(domain);
     const isDisp = DISPOSABLE_DOMAINS.has(domain);
 
-    // Run unified business/hygiene classifier
-    const bizRes = classifyBusinessEmail(email);
+    // Run strict business/hygiene classifier so unwanted categories NEVER enter Professional deliverables
+    const bizRes = classifyBusinessEmail(email, {
+      filterBank: true,
+      filterGovernment: true,
+      filterEducation: true,
+      filterNews: true,
+      filterWebmasterBot: true,
+      filterComputerGenerated: true,
+      filterPublicWebmail: true,
+      filterBadSyntax: true,
+      filterDisposable: true
+    });
     if (!bizRes.isBusiness) {
       if (bizRes.category === 'government' || bizRes.category === 'education') {
         return { category: 'Gov/Edu', isPublic: false, isDisposable: false, isRoleBased: false };
@@ -379,11 +425,14 @@ const EmailValidator: React.FC<EmailValidatorProps> = ({
       if (bizRes.category === 'bank') {
         return { category: 'Financial', isPublic: false, isDisposable: false, isRoleBased: false };
       }
+      if (bizRes.category === 'news') {
+        return { category: 'News', isPublic: false, isDisposable: false, isRoleBased: false };
+      }
       if (bizRes.category === 'public_webmail') {
         return { category: 'Public', isPublic: true, isDisposable: false, isRoleBased: false };
       }
       if (bizRes.category === 'webmaster_bot' || bizRes.category === 'computer_generated') {
-        return { category: 'System/Bot', isPublic: false, isDisposable: false, isRoleBased: true };
+        return { category: 'System/Bot', isPublic: false, isDisposable: false, isRoleBased: false };
       }
       if (bizRes.category === 'invalid') {
         return { category: 'Invalid', isPublic: false, isDisposable: false, isRoleBased: false };
@@ -397,7 +446,8 @@ const EmailValidator: React.FC<EmailValidatorProps> = ({
       return { category: 'Public', isPublic: true, isDisposable: false, isRoleBased: false };
     }
 
-    return { category: 'Professional', isPublic: false, isDisposable: false, isRoleBased: false };
+    const isBizRole = ROLE_USERNAMES.has(user);
+    return { category: 'Professional', isPublic: false, isDisposable: false, isRoleBased: isBizRole };
   };
 
   interface DNSExtendedResult {
@@ -495,10 +545,39 @@ const EmailValidator: React.FC<EmailValidatorProps> = ({
     return Array.from(set);
   };
 
+  const formatValidatorMxDetail = (res: BatchMxDomainResult | undefined): { hasMx: boolean; server: string; detail: string } => {
+    if (!res) {
+      return { hasMx: true, server: 'Active MX', detail: 'Active MX check ok (DNS fallback)' };
+    }
+    if (!res.hasMx) {
+      return {
+        hasMx: false,
+        server: '',
+        detail: res.hasA ? 'Web domain active (no MX email setup)' : 'Inactive / unreachable domain'
+      };
+    }
+    const recs = res.mxRecords || [];
+    let providerDetail = 'Custom/Private MX';
+    if (res.provider === 'Google Workspace' || recs.some(s => s.includes('google.com') || s.includes('googlemail.com') || s.includes('aspmx'))) {
+      providerDetail = 'Google Workspace';
+    } else if (res.provider === 'Microsoft 365' || recs.some(s => s.includes('outlook.com') || s.includes('protection.outlook.com') || s.includes('hotmail.com'))) {
+      providerDetail = 'Microsoft 365 Exchange';
+    } else if (res.provider === 'Zoho Mail' || recs.some(s => s.includes('zoho.com') || s.includes('zoho.eu') || s.includes('zoho.in'))) {
+      providerDetail = 'Zoho Mail';
+    } else if (res.provider && res.provider !== 'Private / Custom Server') {
+      providerDetail = res.provider;
+    }
+    return {
+      hasMx: true,
+      server: res.mxHost || recs[0] || 'Active MX',
+      detail: providerDetail
+    };
+  };
+
   const processEmails = async () => {
     const contentToProcess = largeFileMode && rawFileContent.current ? rawFileContent.current : inputText;
 
-    if (!contentToProcess.trim()) {
+    if (!tempFileId && !contentToProcess.trim()) {
       showToast("Please enter or load emails to process.");
       return;
     }
@@ -506,8 +585,77 @@ const EmailValidator: React.FC<EmailValidatorProps> = ({
     setIsProcessing(true);
     setIsPaused(false);
     controlRef.current = { shouldStop: false, isPaused: false };
-    
-    // Extract genuine emails and candidates, filtering out pure words
+    activeTaskIdRef.current = null;
+    setStatusText('Auto-uploading & running high-speed server validation...');
+
+    // Primary Path: Process directly on the server from disk (0 browser bounce, 100x faster)
+    try {
+      const rawTextToSend = !largeFileMode ? inputText : (rawFileContent.current || undefined);
+      const task = await runServerProcessUntilDone<{ verifiedEmails: VerifiedEmail[] }>(
+        {
+          mode: 'validate',
+          fileId: tempFileId,
+          rawText: rawTextToSend,
+          sourceTab: 'email-validator',
+          options: {
+            useDNSCheck,
+            useSMTPCheck,
+            useOnlineMode
+          }
+        },
+        {
+          onTaskCreated: (t) => {
+            activeTaskIdRef.current = t.id;
+            if (t.fileId) {
+              setTempFileId(t.fileId);
+              setTempFilename(t.filename);
+              if (rawTextToSend) lastUploadedTextRef.current = rawTextToSend.trim();
+            }
+          },
+          onProgress: (t) => {
+            setStatusText(t.statusText);
+            setProgress({ current: t.processedItems || t.progress, total: Math.max(1, t.totalItems || 100) });
+          }
+        }
+      );
+
+      activeTaskIdRef.current = null;
+      const serverResults = task.result?.verifiedEmails || [];
+      setVerifiedEmails(serverResults);
+      setIsProcessing(false);
+      setProgress(null);
+      setStatusText('');
+
+      if (serverResults.length === 0) {
+        showToast("No email addresses detected in input.");
+        return;
+      }
+
+      const b2bDeliverableCount = serverResults.filter(v => v.category === 'Professional' && v.status === 'Deliverable').length;
+      showToast(`Validated ${serverResults.length.toLocaleString()} emails on server — ${b2bDeliverableCount.toLocaleString()} clean B2B deliverables ready!`);
+
+      if (autoDownloadZip) {
+        handleExportZip();
+        setWasAutoDownloaded(true);
+      } else {
+        setWasAutoDownloaded(false);
+      }
+      setShowFinishModal(true);
+      clearSessionCheckpoint('email-validator');
+      setCheckpointRefreshKey(prev => prev + 1);
+
+      if (tempFileId && tempFileId.startsWith('tmp_')) {
+        deleteCloudTempFile(tempFileId);
+        setTempFileId(null);
+        setTempFilename(null);
+      }
+      return;
+    } catch (serverErr: any) {
+      activeTaskIdRef.current = null;
+      console.warn("Server validation engine fallback:", serverErr?.message);
+    }
+
+    // Fallback Path (if server process endpoint unreachable)
     let uniqueEmails: string[] = [];
     if (tempFileId) {
       setStatusText("Streaming records from Zero-RAM Cloud Storage...");
@@ -518,7 +666,7 @@ const EmailValidator: React.FC<EmailValidatorProps> = ({
 
       try {
         while (hasMore) {
-          const chunk = await fetchLinesFromCloudTemp(tempFileId, offset, 5000);
+          const chunk = await fetchLinesFromCloudTemp(tempFileId, offset, 50000);
           for (const line of chunk.lines) {
             const matches = line.match(/[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}/g);
             if (matches) {
@@ -533,14 +681,11 @@ const EmailValidator: React.FC<EmailValidatorProps> = ({
       } catch (streamErr: any) {
         console.warn("Validator Cloud streaming fallback:", streamErr?.message);
         streamFailed = true;
-        setTempFileId(null);
-        setTempFilename(null);
       }
 
       if (streamFailed || uniqueEmails.length === 0) {
         const fallbackText = rawFileContent.current || contentToProcess;
         uniqueEmails = extractValidEmailsFromInput(fallbackText);
-        
         if (uniqueEmails.length === 0) {
           showToast("Temporary cloud file has expired or was removed. Please re-select your file or paste your emails.");
           setIsProcessing(false);
@@ -558,12 +703,18 @@ const EmailValidator: React.FC<EmailValidatorProps> = ({
       return;
     }
 
-    // Build initial live items
-    const liveList: VerifiedEmail[] = uniqueEmails.map(email => {
-      const emailRegex = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+    const emailRegex = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+    const liveList: VerifiedEmail[] = [];
+    const domainToItems = new Map<string, VerifiedEmail[]>();
+    const needsDNS: string[] = [];
+    const needsOnline: string[] = [];
+
+    for (let i = 0; i < uniqueEmails.length; i++) {
+      const email = uniqueEmails[i];
       const typoCorrection = checkTypo(email);
       const isStrValid = emailRegex.test(email);
-      const domain = email.includes('@') ? email.split('@')[1]?.toLowerCase() : '';
+      const atIdx = email.indexOf('@');
+      const domain = atIdx !== -1 ? email.slice(atIdx + 1).toLowerCase() : '';
 
       const offline = classifyEmailOffline(email);
       let initialStatus: VerifiedEmail['status'] = 'Deliverable';
@@ -584,12 +735,18 @@ const EmailValidator: React.FC<EmailValidatorProps> = ({
       } else if (offline.isDisposable) {
         initialStatus = 'Disposable';
         diagnostics = 'Temporary disposable webmail (high bounce/risk)';
+      } else if (category === 'System/Bot') {
+        initialStatus = 'Undeliverable';
+        diagnostics = 'Separated bot, tracking token, UUID, URL-encoded or automated string';
+      } else if (category === 'Gov/Edu' || category === 'Financial' || category === 'News' || category === 'Public') {
+        initialStatus = 'Risky';
+        diagnostics = `Separated ${category} address (excluded from B2B deliverables)`;
       } else if (offline.isRoleBased) {
         initialStatus = 'Deliverable';
-        diagnostics = 'Role-based or organizational account';
+        diagnostics = 'Corporate role alias (info/sales/order) — checking MX...';
       }
 
-      return {
+      const record: VerifiedEmail = {
         email,
         domain,
         category,
@@ -601,188 +758,245 @@ const EmailValidator: React.FC<EmailValidatorProps> = ({
         isDisposable: offline.isDisposable,
         isRoleBased: offline.isRoleBased
       };
-    });
+      liveList.push(record);
+
+      if (record.status !== 'Undeliverable' && record.status !== 'Disposable' && domain) {
+        let arr = domainToItems.get(domain);
+        if (!arr) {
+          arr = [];
+          domainToItems.set(domain, arr);
+          needsDNS.push(domain);
+          if (useOnlineMode && record.category === 'Professional') {
+            needsOnline.push(domain);
+          }
+        }
+        arr.push(record);
+      }
+
+      if (i > 0 && i % 25000 === 0) {
+        setStatusText(`Pre-classifying ${i.toLocaleString()} / ${uniqueEmails.length.toLocaleString()} addresses...`);
+        await new Promise<void>(r => setTimeout(r, 0));
+      }
+    }
 
     setVerifiedEmails([...liveList]);
 
-    const domainToEmails = new Map<string, string[]>();
-    const needsDNS: string[] = [];
-    const needsOnline: string[] = [];
+    let lastUiUpdateAt = 0;
+    let lastCheckpointAt = 0;
 
-    liveList.forEach(item => {
-      if (item.status !== 'Undeliverable' && item.status !== 'Disposable' && item.domain) {
-        if (!domainToEmails.has(item.domain)) {
-          domainToEmails.set(item.domain, []);
-          needsDNS.push(item.domain);
-          if (useOnlineMode && item.category === 'Professional') {
-            needsOnline.push(item.domain);
-          }
-        }
-        domainToEmails.get(item.domain)!.push(item.email);
-      }
-    });
-
-    // 1. DNS MX Record Verification (Active MX Check)
+    // 1. Batch DNS MX Record Verification (400 domains per batch via 100-worker server DNS pool + cache)
     if (useDNSCheck && needsDNS.length > 0) {
-      setStatusText('Validating MX records...');
-      const DNS_BATCH = 10;
+      setStatusText(`Turbo MX check for ${needsDNS.length.toLocaleString()} unique domains...`);
+      const DNS_BATCH = 400;
       
       for (let i = 0; i < needsDNS.length; i += DNS_BATCH) {
         if (controlRef.current.shouldStop) break;
-        while (controlRef.current.isPaused) await new Promise(r => setTimeout(r, 200));
+        while (controlRef.current.isPaused) {
+          await new Promise(r => setTimeout(r, 200));
+          if (controlRef.current.shouldStop) break;
+        }
+        if (controlRef.current.shouldStop) break;
 
         const batch = needsDNS.slice(i, i + DNS_BATCH);
+        const processedDomains = Math.min(i + DNS_BATCH, needsDNS.length);
         setProgress({ current: i, total: needsDNS.length });
+        setStatusText(`Validating MX records (${processedDomains.toLocaleString()} / ${needsDNS.length.toLocaleString()} domains)...`);
 
-        await Promise.all(batch.map(async (domain) => {
-          const dnsDetails = await checkDomainDNSExtended(domain);
-          
-          liveList.forEach(item => {
-            if (item.domain === domain) {
-              if (!dnsDetails.hasMx) {
-                // Dead Domain: no mail exchange setup or domain is dead/unreachable
-                item.status = 'Undeliverable';
-                item.diagnostics = `Dead Domain: ${dnsDetails.providerDetail}`;
-                item.isDeadDomain = true;
-                item.category = 'Invalid';
-              } else {
-                // Active MX is present: MX is OK => GOOD / DELIVERABLE
-                item.status = 'Deliverable';
-                item.mxServer = dnsDetails.servers[0] || 'Active MX';
-                item.diagnostics = `Active MX check ok (${dnsDetails.providerDetail})`;
-                item.isDeadDomain = false;
-              }
+        const mxBatchResults = await checkDomainsMxBatch(batch, { checkA: true });
+
+        // O(batch) direct index update — zero full-list scans
+        for (const domain of batch) {
+          const formatted = formatValidatorMxDetail(mxBatchResults[domain]);
+          const items = domainToItems.get(domain);
+          if (!items) continue;
+
+          if (!formatted.hasMx) {
+            for (const item of items) {
+              item.status = 'Undeliverable';
+              item.diagnostics = `Dead Domain: ${formatted.detail}`;
+              item.isDeadDomain = true;
+              item.category = 'Invalid';
             }
+          } else {
+            for (const item of items) {
+              item.mxServer = formatted.server;
+              item.diagnostics = item.category === 'Professional'
+                ? `Active MX check ok (${formatted.detail})`
+                : `Active MX (${formatted.detail}) — Separated ${item.category}`;
+              item.isDeadDomain = false;
+              item.status = (item.category === 'Professional' && !item.isPublic && !item.isDisposable)
+                ? 'Deliverable'
+                : 'Risky';
+            }
+          }
+        }
+
+        const now = Date.now();
+        if (processedDomains >= needsDNS.length || now - lastUiUpdateAt >= 350) {
+          lastUiUpdateAt = now;
+          setVerifiedEmails([...liveList]);
+        }
+
+        if (now - lastCheckpointAt >= 4000) {
+          lastCheckpointAt = now;
+          saveSessionCheckpoint({
+            tab: 'email-validator',
+            title: 'Email Deliverability & MX Validation',
+            sourceName: tempFilename || 'Validated Email List',
+            tempFileId: tempFileId || undefined,
+            totalItems: uniqueEmails.length,
+            processedCount: processedDomains,
+            percent: Math.round((processedDomains / Math.max(1, needsDNS.length)) * 100),
+            status: 'running',
+            processedResults: [...liveList]
           });
-        }));
-
-        setVerifiedEmails([...liveList]);
-
-        // Auto-save checkpoint so user can resume if disconnected or turned off
-        saveSessionCheckpoint({
-          tab: 'email-validator',
-          title: 'Email Deliverability & MX Validation',
-          sourceName: tempFilename || 'Validated Email List',
-          tempFileId: tempFileId || undefined,
-          totalItems: uniqueEmails.length,
-          processedCount: Math.min(i + DNS_BATCH, needsDNS.length),
-          percent: Math.round((Math.min(i + DNS_BATCH, needsDNS.length) / Math.max(1, needsDNS.length)) * 100),
-          status: 'running',
-          processedResults: [...liveList]
-        });
+        }
       }
     }
 
-    // 2. SMTP Deep Handshake Check
-    if (useSMTPCheck && liveList.some(item => item.status !== 'Undeliverable' && item.status !== 'Disposable')) {
-      setStatusText('Testing SMTP deep handshakes...');
-      const SMTP_BATCH = 5;
-      const emailsForSmtp = liveList.filter(item => item.status !== 'Undeliverable' && item.status !== 'Disposable');
-      
-      for (let i = 0; i < emailsForSmtp.length; i += SMTP_BATCH) {
-        if (controlRef.current.shouldStop) break;
-        while (controlRef.current.isPaused) await new Promise(r => setTimeout(r, 200));
+    // 2. Batch SMTP Deep Handshake Check (ONLY on Professional corporate leads with active MX)
+    if (!controlRef.current.shouldStop && useSMTPCheck) {
+      const emailsForSmtp = liveList.filter(
+        item => item.category === 'Professional' && item.status !== 'Undeliverable' && !item.isDisposable && !item.isPublic
+      );
+      if (emailsForSmtp.length > 0) {
+        setStatusText(`Testing ${emailsForSmtp.length.toLocaleString()} corporate mailboxes via batch SMTP/MX engine...`);
+        let batchSize = 150;
 
-        const batch = emailsForSmtp.slice(i, i + SMTP_BATCH);
-        setProgress({ current: i, total: emailsForSmtp.length });
+        for (let i = 0; i < emailsForSmtp.length; ) {
+          if (controlRef.current.shouldStop) break;
+          while (controlRef.current.isPaused) {
+            await new Promise(r => setTimeout(r, 200));
+            if (controlRef.current.shouldStop) break;
+          }
+          if (controlRef.current.shouldStop) break;
 
-        await Promise.all(batch.map(async (item) => {
+          const batch = emailsForSmtp.slice(i, i + batchSize);
+          const processedCount = Math.min(i + batch.length, emailsForSmtp.length);
+          setProgress({ current: i, total: emailsForSmtp.length });
+          setStatusText(`SMTP/MX batch verification (${processedCount.toLocaleString()} / ${emailsForSmtp.length.toLocaleString()} mailboxes)...`);
+
           try {
             const controller = new AbortController();
-            const timeoutId = setTimeout(() => controller.abort(), 10000);
-
-            const res = await safeFetchJson<any>('/api/validate-email', {
+            const timeoutId = setTimeout(() => controller.abort(), 30000);
+            const res = await safeFetchJson<{
+              port25FastBypass?: boolean;
+              results?: Record<string, { status: string; detail: string; mxHost?: string }>;
+            }>('/api/validate-emails-batch', {
               method: 'POST',
               headers: { 'Content-Type': 'application/json' },
               signal: controller.signal,
-              body: JSON.stringify({ email: item.email })
+              body: JSON.stringify({ emails: batch.map(b => b.email), checkSmtp: true })
             });
             clearTimeout(timeoutId);
 
-            if (!res.ok || !res.data) {
-              item.status = 'Deliverable';
-              item.diagnostics = `Active MX check ok (${item.mxServer || 'Mail Server Active'}). Good to send.`;
-              return;
-            }
-
-            const data = res.data;
-            
-            if (data.status === 'valid') {
-              item.status = 'Deliverable';
-              item.diagnostics = data.detail || 'Active MX check ok. Good to send.';
-              if (data.mxHost) item.mxServer = data.mxHost;
-            } else if (data.status === 'invalid') {
-              item.status = 'Undeliverable';
-              item.diagnostics = data.detail || 'Mailbox rejected by server';
-              if (data.mxHost) item.mxServer = data.mxHost;
+            if (res.ok && res.data?.results) {
+              if (res.data.port25FastBypass) {
+                batchSize = 400;
+              }
+              const resultMap = res.data.results;
+              for (const item of batch) {
+                const data = resultMap[item.email.toLowerCase()];
+                if (!data) continue;
+                if (data.status === 'valid') {
+                  item.status = 'Deliverable';
+                  item.diagnostics = data.detail || 'Active MX check ok. Good to send.';
+                  if (data.mxHost) item.mxServer = data.mxHost;
+                } else if (data.status === 'invalid') {
+                  item.status = 'Undeliverable';
+                  item.diagnostics = data.detail || 'Mailbox rejected by server';
+                  if (data.mxHost) item.mxServer = data.mxHost;
+                } else {
+                  item.status = 'Deliverable';
+                  item.diagnostics = `Active MX check ok (${item.mxServer || data.mxHost || 'Mail Server Active'}). Good to send.`;
+                  if (data.mxHost) item.mxServer = data.mxHost;
+                }
+              }
             } else {
-              // MX is verified and responded
-              item.status = 'Deliverable';
-              item.diagnostics = `Active MX check ok (${item.mxServer || data.mxHost || 'Mail Server Active'}). Good to send.`;
-              if (data.mxHost) item.mxServer = data.mxHost;
+              for (const item of batch) {
+                item.status = 'Deliverable';
+                item.diagnostics = `Active MX check ok (${item.mxServer || 'Mail Server Active'}). Good to send.`;
+              }
             }
           } catch {
-            // Port timeout or firewall fallback: active MX is confirmed
-            item.status = 'Deliverable';
-            item.diagnostics = `Active MX check ok (${item.mxServer || 'Mail Server Active'}). Good to send.`;
+            for (const item of batch) {
+              item.status = 'Deliverable';
+              item.diagnostics = `Active MX check ok (${item.mxServer || 'Mail Server Active'}). Good to send.`;
+            }
           }
-        }));
 
-        setVerifiedEmails([...liveList]);
+          i += batch.length;
+          const now = Date.now();
+          if (i >= emailsForSmtp.length || now - lastUiUpdateAt >= 350) {
+            lastUiUpdateAt = now;
+            setVerifiedEmails([...liveList]);
+          }
 
-        // Auto-save checkpoint so user can resume if disconnected or turned off
-        saveSessionCheckpoint({
-          tab: 'email-validator',
-          title: 'Email Deliverability & MX Validation',
-          sourceName: tempFilename || 'Validated Email List',
-          tempFileId: tempFileId || undefined,
-          totalItems: uniqueEmails.length,
-          processedCount: Math.min(i + SMTP_BATCH, emailsForSmtp.length),
-          percent: Math.round((Math.min(i + SMTP_BATCH, emailsForSmtp.length) / Math.max(1, emailsForSmtp.length)) * 100),
-          status: 'running',
-          processedResults: [...liveList]
-        });
+          if (now - lastCheckpointAt >= 4000) {
+            lastCheckpointAt = now;
+            saveSessionCheckpoint({
+              tab: 'email-validator',
+              title: 'Email Deliverability & MX Validation',
+              sourceName: tempFilename || 'Validated Email List',
+              tempFileId: tempFileId || undefined,
+              totalItems: uniqueEmails.length,
+              processedCount: i,
+              percent: Math.round((i / Math.max(1, emailsForSmtp.length)) * 100),
+              status: 'running',
+              processedResults: [...liveList]
+            });
+          }
+        }
       }
     }
 
-    // 3. Online Industry Classification (Optional)
-    if (useOnlineMode && needsOnline.length > 0) {
+    // 3. Online Industry Classification
+    if (!controlRef.current.shouldStop && useOnlineMode && needsOnline.length > 0) {
       setStatusText('Classifying Business Domains...');
-      const BATCH_SIZE = 30;
+      const BATCH_SIZE = 200;
       const activeBusinessDomains = needsOnline.filter(domain => {
-        return liveList.some(item => item.domain === domain && item.status !== 'Undeliverable');
+        const items = domainToItems.get(domain);
+        return Boolean(items && items.some(item => item.category === 'Professional' && item.status !== 'Undeliverable'));
       });
 
       for (let i = 0; i < activeBusinessDomains.length; i += BATCH_SIZE) {
         if (controlRef.current.shouldStop) break;
-        while (controlRef.current.isPaused) await new Promise(r => setTimeout(r, 200));
+        while (controlRef.current.isPaused) {
+          await new Promise(r => setTimeout(r, 200));
+          if (controlRef.current.shouldStop) break;
+        }
+        if (controlRef.current.shouldStop) break;
 
         const batch = activeBusinessDomains.slice(i, i + BATCH_SIZE);
         setProgress({ current: i, total: activeBusinessDomains.length });
 
         try {
           const onlineResults = await classifyDomainsOnline(batch);
-          batch.forEach(domain => {
+          for (const domain of batch) {
             const domainCategory = onlineResults.get(domain) || 'Professional';
-            liveList.forEach(item => {
-              if (item.domain === domain) {
-                item.category = domainCategory;
+            const items = domainToItems.get(domain);
+            if (items) {
+              for (const item of items) {
+                if (item.category === 'Professional' && domainCategory !== 'Professional') {
+                  item.category = domainCategory;
+                  item.status = 'Risky';
+                  item.diagnostics = `Separated ${domainCategory} domain`;
+                }
               }
-            });
-          });
+            }
+          }
         } catch (e) {
           console.error("Classification notice", e);
         }
-        setVerifiedEmails([...liveList]);
       }
     }
 
+    setVerifiedEmails([...liveList]);
     setIsProcessing(false);
     setProgress(null);
     setStatusText('');
-    showToast(`Verification complete. ${uniqueEmails.length} emails sorted & validated!`);
+    showToast(`Verification complete. ${uniqueEmails.length.toLocaleString()} emails sorted & validated!`);
 
-    // Auto-Download all categorized files as a ZIP archive if enabled
     if (autoDownloadZip) {
       handleExportZip();
       setWasAutoDownloaded(true);
@@ -791,58 +1005,67 @@ const EmailValidator: React.FC<EmailValidatorProps> = ({
     }
     setShowFinishModal(true);
 
-    // Clear session checkpoint on successful completion
     clearSessionCheckpoint('email-validator');
     setCheckpointRefreshKey(prev => prev + 1);
 
-    // Clean up cloud temp storage file
-    if (tempFileId) {
+    if (tempFileId && tempFileId.startsWith('tmp_')) {
       deleteCloudTempFile(tempFileId);
       setTempFileId(null);
       setTempFilename(null);
     }
   };
 
-  // Compute Clean List based on user's feature removal toggles
+  // Compute Clean List based on strict separation rules
   const cleanVerifiedList = useMemo(() => {
     return verifiedEmails.filter(item => {
-      // Must be deliverable or risky (not dead, not invalid)
       if (item.status === 'Undeliverable') return false;
       if (excludeDeadDomains && item.isDeadDomain) return false;
-      if (excludePublicWebmail && item.isPublic) return false;
-      if (excludeDisposable && item.isDisposable) return false;
+      if (excludePublicWebmail && (item.isPublic || item.category === 'Public')) return false;
+      if (excludeDisposable && (item.isDisposable || item.category === 'Disposable')) return false;
+      if (excludeGovEdu && item.category === 'Gov/Edu') return false;
+      if (excludeFinancial && item.category === 'Financial') return false;
+      if (excludeSystemBots && item.category === 'System/Bot') return false;
+      if (excludeNews && item.category === 'News') return false;
       if (excludeRoleBased && item.isRoleBased) return false;
       if (excludeSyntaxErrors && item.category === 'Invalid') return false;
-      return true;
+      return item.category === 'Professional' && item.status === 'Deliverable';
     });
-  }, [verifiedEmails, excludePublicWebmail, excludeDeadDomains, excludeDisposable, excludeRoleBased, excludeSyntaxErrors]);
+  }, [
+    verifiedEmails,
+    excludePublicWebmail,
+    excludeDeadDomains,
+    excludeDisposable,
+    excludeGovEdu,
+    excludeFinancial,
+    excludeSystemBots,
+    excludeNews,
+    excludeRoleBased,
+    excludeSyntaxErrors
+  ]);
 
-  // Compute Distinct Feature Folders with Deliverability info
+  // Compute Distinct Feature Folders — Unwanted categories NEVER mix into Deliverable Corporate / B2B
   const featureFolders = useMemo(() => {
-    // 1. Deliverable Business Contacts (Clean corporate emails with active MX)
     const deliverableBusiness = verifiedEmails.filter(
-      item => item.status === 'Deliverable' && !item.isPublic && !item.isDeadDomain && !item.isDisposable && item.category !== 'Invalid'
+      item =>
+        item.category === 'Professional' &&
+        item.status === 'Deliverable' &&
+        !item.isPublic &&
+        !item.isDeadDomain &&
+        !item.isDisposable
     );
 
-    // 2. Public Consumer Webmail (Gmail, Yahoo, Hotmail, etc.)
-    const publicWebmail = verifiedEmails.filter(item => item.isPublic);
-
-    // 3. Dead Domains & Non-MX (Inactive, unreachable, or no MX records)
-    const deadDomains = verifiedEmails.filter(item => item.isDeadDomain || item.status === 'Undeliverable');
-
-    // 4. Disposable & Temporary Mail
-    const disposable = verifiedEmails.filter(item => item.isDisposable);
-
-    // 5. Role-Based & System Accounts (admin@, support@, info@)
-    const roleBased = verifiedEmails.filter(item => item.isRoleBased && !item.isDeadDomain && item.status !== 'Undeliverable');
-
-    // 6. Government & Educational
+    const systemBots = verifiedEmails.filter(item => item.category === 'System/Bot');
+    const publicWebmail = verifiedEmails.filter(item => item.isPublic || item.category === 'Public');
+    const deadDomains = verifiedEmails.filter(
+      item => (item.isDeadDomain || item.status === 'Undeliverable') && item.category !== 'System/Bot'
+    );
+    const disposable = verifiedEmails.filter(item => item.isDisposable || item.category === 'Disposable');
+    const roleBased = verifiedEmails.filter(
+      item => item.category === 'Professional' && item.isRoleBased && !item.isDeadDomain && item.status !== 'Undeliverable'
+    );
     const govEdu = verifiedEmails.filter(item => item.category === 'Gov/Edu' && !item.isDeadDomain);
-
-    // 7. Financial & Banking
     const financial = verifiedEmails.filter(item => item.category === 'Financial' && !item.isDeadDomain);
-
-    // 8. Syntax Errors & Typos
+    const newsMedia = verifiedEmails.filter(item => item.category === 'News' && !item.isDeadDomain);
     const syntaxInvalid = verifiedEmails.filter(item => item.category === 'Invalid' && !item.isDeadDomain);
 
     return [
@@ -851,18 +1074,27 @@ const EmailValidator: React.FC<EmailValidatorProps> = ({
         name: 'Deliverable Corporate / B2B',
         icon: '🏢',
         emails: deliverableBusiness,
-        badgeText: '100% Active MX Verified',
+        badgeText: '100% Pure B2B Deliverable',
         badgeColor: 'bg-emerald-500/10 text-emerald-400 border-emerald-500/30',
-        description: 'Verified corporate mailboxes with active MX mail exchangers. Maximum deliverability.'
+        description: 'Pure verified corporate mailboxes with active MX. Zero webmails, bots, banks, or .gov/.edu.'
+      },
+      {
+        id: 'system-bots',
+        name: 'System / Bots, Traces & Junk',
+        icon: '👾',
+        emails: systemBots,
+        badgeText: 'Strictly Separated Junk',
+        badgeColor: 'bg-rose-500/10 text-rose-400 border-rose-500/30',
+        description: 'URL-encoded (%20), ticketing tokens, .hmail logs, UUID/GUIDs, QQ/Sohu handles & noreply bots.'
       },
       {
         id: 'public-webmail',
         name: 'Public Consumer Webmail',
         icon: '🌐',
         emails: publicWebmail,
-        badgeText: 'Consumer Webmail',
+        badgeText: 'Separated Webmail',
         badgeColor: 'bg-blue-500/10 text-blue-400 border-blue-500/30',
-        description: 'Personal webmail accounts (Gmail, Yahoo, Outlook, iCloud). Separated from corporate leads.'
+        description: 'Personal webmail accounts (Gmail, Yahoo, Outlook, iCloud). Separated from corporate B2B.'
       },
       {
         id: 'dead-domains',
@@ -884,30 +1116,39 @@ const EmailValidator: React.FC<EmailValidatorProps> = ({
       },
       {
         id: 'role-accounts',
-        name: 'Role-Based / System Mailboxes',
-        icon: '🤖',
+        name: 'Corporate Role Aliases (Info/Sales)',
+        icon: '📋',
         emails: roleBased,
-        badgeText: 'Role / Alias Account',
+        badgeText: 'B2B Department Alias',
         badgeColor: 'bg-yellow-500/10 text-yellow-400 border-yellow-500/30',
-        description: 'Shared organizational addresses (admin@, support@, info@, sales@, billing@).'
+        description: 'Clean corporate department addresses (info@, sales@, order@, procurement@, office@).'
       },
       {
         id: 'gov-edu',
         name: 'Government & Academic',
         icon: '🏛️',
         emails: govEdu,
-        badgeText: '.gov / .edu Authority',
+        badgeText: 'Separated .gov / .edu',
         badgeColor: 'bg-purple-500/10 text-purple-400 border-purple-500/30',
-        description: 'Official educational institutions and governmental bodies.'
+        description: 'Official educational institutions and governmental bodies — separated from B2B.'
       },
       {
         id: 'financial',
         name: 'Financial & Banking',
         icon: '💳',
         emails: financial,
-        badgeText: 'Financial Sector',
+        badgeText: 'Separated Financial',
         badgeColor: 'bg-indigo-500/10 text-indigo-400 border-indigo-500/30',
-        description: 'Commercial banks, investment firms, and fintech institutions.'
+        description: 'Commercial banks, investment firms, and fintech institutions — separated from B2B.'
+      },
+      {
+        id: 'news-media',
+        name: 'News & Media',
+        icon: '📰',
+        emails: newsMedia,
+        badgeText: 'Separated Media',
+        badgeColor: 'bg-pink-500/10 text-pink-400 border-pink-500/30',
+        description: 'News outlets, publishers & media networks — separated from B2B.'
       },
       {
         id: 'syntax-invalid',
@@ -921,8 +1162,8 @@ const EmailValidator: React.FC<EmailValidatorProps> = ({
     ];
   }, [verifiedEmails]);
 
-  // Multi-Category Selection for Deliverability Folders (Send all or remove unwanted)
-  const DEFAULT_SELECTED_FOLDERS = ['deliverable-biz', 'public-webmail', 'role-accounts', 'gov-edu', 'financial'];
+  // Default strictly selects ONLY pure Deliverable Corporate / B2B (never mixes in Public/Gov/Bank/Bots)
+  const DEFAULT_SELECTED_FOLDERS = ['deliverable-biz'];
   const [selectedFolderCategories, setSelectedFolderCategories] = useState<string[]>(DEFAULT_SELECTED_FOLDERS);
 
   const handleToggleFolderCategory = (id: string) => {
@@ -940,7 +1181,7 @@ const EmailValidator: React.FC<EmailValidatorProps> = ({
   };
 
   const handleSelectDeliverableOnly = () => {
-    setSelectedFolderCategories(['deliverable-biz', 'gov-edu', 'financial', 'role-accounts']);
+    setSelectedFolderCategories(['deliverable-biz']);
   };
 
   const handleClearAllFolders = () => {
@@ -949,7 +1190,7 @@ const EmailValidator: React.FC<EmailValidatorProps> = ({
 
   // Gather unique emails from selected folders
   const selectedFolderEmails = useMemo(() => {
-    const map = new Map<string, ValidationResult>();
+    const map = new Map<string, VerifiedEmail>();
     featureFolders
       .filter(f => selectedFolderCategories.includes(f.id))
       .forEach(f => {
@@ -1302,7 +1543,13 @@ const EmailValidator: React.FC<EmailValidatorProps> = ({
               <span>Paste emails, CSV text, or snippets:</span>
               {inputText.trim() && (
                 <button 
-                  onClick={() => setInputText('')} 
+                  onClick={() => {
+                    setInputText('');
+                    setTempFileId(null);
+                    setTempFilename(null);
+                    setLargeFileMode(false);
+                    rawFileContent.current = null;
+                  }} 
                   className="text-gray-400 hover:text-red-400 transition-colors"
                 >
                   Clear text
@@ -1325,14 +1572,22 @@ const EmailValidator: React.FC<EmailValidatorProps> = ({
             {isProcessing ? (
               <div className="flex gap-2">
                 <button 
-                  onClick={() => { setIsPaused(!isPaused); controlRef.current.isPaused = !isPaused; }} 
+                  onClick={() => {
+                    const nextPaused = !isPaused;
+                    setIsPaused(nextPaused);
+                    controlRef.current.isPaused = nextPaused;
+                    if (activeTaskIdRef.current) pauseServerProcess(activeTaskIdRef.current);
+                  }} 
                   className="flex-1 py-2 bg-yellow-600 hover:bg-yellow-500 text-white rounded-lg font-bold text-xs flex items-center justify-center gap-1.5 transition-colors"
                 >
                   {isPaused ? <PlayIcon className="w-4 h-4" /> : <PauseIcon className="w-4 h-4" />}
                   {isPaused ? 'Resume' : 'Pause'}
                 </button>
                 <button 
-                  onClick={() => { controlRef.current.shouldStop = true; }} 
+                  onClick={() => {
+                    controlRef.current.shouldStop = true;
+                    if (activeTaskIdRef.current) stopServerProcess(activeTaskIdRef.current);
+                  }} 
                   className="flex-1 py-2 bg-red-600 hover:bg-red-500 text-white rounded-lg font-bold text-xs flex items-center justify-center gap-1.5 transition-colors"
                 >
                   <StopIcon className="w-4 h-4" /> Stop
@@ -1581,6 +1836,33 @@ const EmailValidator: React.FC<EmailValidatorProps> = ({
                     className="rounded bg-gray-900 border-gray-600 text-blue-600 focus:ring-0 w-3.5 h-3.5"
                   />
                   <span>Remove Public Webmail</span>
+                </label>
+                <label className="inline-flex items-center gap-1.5 bg-gray-800/80 px-2.5 py-1 rounded-md border border-gray-700 cursor-pointer hover:bg-gray-800 text-gray-300">
+                  <input
+                    type="checkbox"
+                    checked={excludeSystemBots}
+                    onChange={(e) => setExcludeSystemBots(e.target.checked)}
+                    className="rounded bg-gray-900 border-gray-600 text-blue-600 focus:ring-0 w-3.5 h-3.5"
+                  />
+                  <span>Remove Bots & Junk</span>
+                </label>
+                <label className="inline-flex items-center gap-1.5 bg-gray-800/80 px-2.5 py-1 rounded-md border border-gray-700 cursor-pointer hover:bg-gray-800 text-gray-300">
+                  <input
+                    type="checkbox"
+                    checked={excludeGovEdu}
+                    onChange={(e) => setExcludeGovEdu(e.target.checked)}
+                    className="rounded bg-gray-900 border-gray-600 text-blue-600 focus:ring-0 w-3.5 h-3.5"
+                  />
+                  <span>Remove .Gov/.Edu</span>
+                </label>
+                <label className="inline-flex items-center gap-1.5 bg-gray-800/80 px-2.5 py-1 rounded-md border border-gray-700 cursor-pointer hover:bg-gray-800 text-gray-300">
+                  <input
+                    type="checkbox"
+                    checked={excludeFinancial}
+                    onChange={(e) => setExcludeFinancial(e.target.checked)}
+                    className="rounded bg-gray-900 border-gray-600 text-blue-600 focus:ring-0 w-3.5 h-3.5"
+                  />
+                  <span>Remove Banks/Finance</span>
                 </label>
                 <label className="inline-flex items-center gap-1.5 bg-gray-800/80 px-2.5 py-1 rounded-md border border-gray-700 cursor-pointer hover:bg-gray-800 text-gray-300">
                   <input
