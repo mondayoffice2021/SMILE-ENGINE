@@ -1,8 +1,9 @@
 import fs from 'fs';
+import path from 'path';
 import readline from 'readline';
 import crypto from 'crypto';
 import type express from 'express';
-import { dbCloudFiles } from './db';
+import { dbCloudFiles, dbMaintenance, TEMP_STORAGE_DIR } from './db';
 import { resolveMxCached, validateSmtp, runWithConcurrency, isPort25Blocked, SERVER_MX_PATTERNS } from './networkEngine';
 import {
   classifyBusinessEmail,
@@ -37,6 +38,15 @@ export interface ServerProcessTask {
 }
 
 const serverTasks = new Map<string, ServerProcessTask>();
+
+function pruneCompletedServerTasks(keepTaskId?: string) {
+  for (const [id, t] of serverTasks.entries()) {
+    if (keepTaskId && id === keepTaskId) continue;
+    if (t.status !== 'running' && t.status !== 'paused') {
+      serverTasks.delete(id);
+    }
+  }
+}
 
 const DISPOSABLE_DOMAINS = new Set([
   'temp-mail.org', 'guerrillamail.com', '10minutemail.com', 'mailinator.com', 'sharklasers.com',
@@ -787,24 +797,51 @@ export function registerServerProcessRoutes(app: express.Application) {
         return res.status(400).json({ error: 'Valid processing mode is required' });
       }
 
+      const clearPreviousDb = Boolean(options?.clearPreviousDb);
+      const ephemeral = Boolean(options?.ephemeral);
+
       let resolvedFileId = typeof fileId === 'string' && fileId.trim() ? fileId.trim() : '';
       let resolvedPathInfo = resolvedFileId ? dbCloudFiles.getResolvedPath(resolvedFileId) : undefined;
+      let ephemeralDiskPath: string | null = null;
 
-      // Guarantee auto-upload to persistent server file storage if rawText provided or previous tempId expired
+      if (clearPreviousDb) {
+        dbMaintenance.clearLeadDatabase({ keepFileId: resolvedFileId || undefined });
+        pruneCompletedServerTasks();
+      } else {
+        pruneCompletedServerTasks();
+      }
+
+      // Write either persistent cloud file OR ephemeral temp file if no resolvedFileId yet
       if (!resolvedPathInfo) {
         if (typeof rawText === 'string' && rawText.trim()) {
-          const autoRecord = await dbCloudFiles.registerTextContent(
-            rawText,
-            (typeof filename === 'string' && filename.trim()) || `pasted_${mode}_${new Date().toISOString().slice(0, 10)}.txt`,
-            sourceTab || mode,
-            req.user?.id || 'anonymous'
-          );
-          resolvedFileId = autoRecord.id;
-          resolvedPathInfo = {
-            filePath: autoRecord.filePath,
-            originalName: autoRecord.originalName,
-            totalLines: autoRecord.totalLines
-          };
+          if (ephemeral) {
+            if (!fs.existsSync(TEMP_STORAGE_DIR)) {
+              fs.mkdirSync(TEMP_STORAGE_DIR, { recursive: true });
+            }
+            const ephemId = `eph_${crypto.randomUUID().slice(0, 12)}`;
+            ephemeralDiskPath = path.join(TEMP_STORAGE_DIR, `${ephemId}.txt`);
+            fs.writeFileSync(ephemeralDiskPath, rawText, 'utf-8');
+            const approxLines = rawText.split(/\r?\n/).filter((l: string) => l.trim().length > 0).length;
+            resolvedFileId = '';
+            resolvedPathInfo = {
+              filePath: ephemeralDiskPath,
+              originalName: (typeof filename === 'string' && filename.trim()) || `ephemeral_${mode}.txt`,
+              totalLines: approxLines
+            };
+          } else {
+            const autoRecord = await dbCloudFiles.registerTextContent(
+              rawText,
+              (typeof filename === 'string' && filename.trim()) || `pasted_${mode}_${new Date().toISOString().slice(0, 10)}.txt`,
+              sourceTab || mode,
+              req.user?.id || 'anonymous'
+            );
+            resolvedFileId = autoRecord.id;
+            resolvedPathInfo = {
+              filePath: autoRecord.filePath,
+              originalName: autoRecord.originalName,
+              totalLines: autoRecord.totalLines
+            };
+          }
         } else {
           return res.status(404).json({ error: 'File not found on server and no raw text content provided. Please upload or paste data.' });
         }
@@ -845,6 +882,10 @@ export function registerServerProcessRoutes(app: express.Application) {
           task.error = err?.message || 'Server processing failed';
           task.statusText = `Error: ${task.error}`;
           task.updatedAt = new Date().toISOString();
+        } finally {
+          if (ephemeralDiskPath && fs.existsSync(ephemeralDiskPath)) {
+            try { fs.unlinkSync(ephemeralDiskPath); } catch {}
+          }
         }
       })();
 

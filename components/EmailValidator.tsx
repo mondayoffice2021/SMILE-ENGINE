@@ -32,9 +32,17 @@ import { downloadCategoriesAsZip } from '../services/exportZip';
 import { uploadFileToCloudTemp, deleteCloudTempFile, fetchLinesFromCloudTemp } from '../services/cloudTempStorageClient';
 import { CloudFileHubBar } from './CloudFileHubBar';
 import { SessionRecoveryBanner } from './SessionRecoveryBanner';
-import { uploadToCloudFiles, uploadTextToCloudFiles, type CloudFileRecord } from '../services/cloudFilesClient';
+import {
+  uploadToCloudFiles,
+  uploadTextToCloudFiles,
+  deleteCloudFile,
+  clearServerDatabase,
+  type CloudFileRecord
+} from '../services/cloudFilesClient';
 import { saveSessionCheckpoint, clearSessionCheckpoint, type SessionCheckpoint } from '../services/checkpointClient';
 import { runServerProcessUntilDone, pauseServerProcess, stopServerProcess } from '../services/serverProcessClient';
+import { getLeadStoragePreferences } from '../services/leadStoragePreferences';
+import { UploadLeadPromptModal } from './UploadLeadPromptModal';
 
 interface EmailValidatorProps {
   showToast: (msg: string) => void;
@@ -139,71 +147,84 @@ const EmailValidator: React.FC<EmailValidatorProps> = ({
   const rawFileContent = useRef<string | null>(null);
   const controlRef = useRef({ shouldStop: false, isPaused: false });
   const activeTaskIdRef = useRef<string | null>(null);
-  const lastUploadedTextRef = useRef<string>('');
 
-  // Auto-upload pasted email lists to server disk so validation runs directly on server
-  useEffect(() => {
-    if (largeFileMode || isProcessing) return;
-    const trimmed = inputText.trim();
-    if (!trimmed || trimmed === lastUploadedTextRef.current || !trimmed.includes('@')) return;
+  type ValidatorPendingPrompt =
+    | { kind: 'file'; file: File }
+    | { kind: 'folder'; files: File[] }
+    | { kind: 'run' };
+  const [pendingPrompt, setPendingPrompt] = useState<ValidatorPendingPrompt | null>(null);
 
-    const timer = setTimeout(async () => {
-      try {
-        lastUploadedTextRef.current = trimmed;
-        const record = await uploadTextToCloudFiles(trimmed, 'email-validator', `pasted_validator_${new Date().toISOString().slice(0, 10)}.txt`);
-        setTempFileId(record.id);
-        setTempFilename(record.originalName);
-      } catch {}
-    }, 700);
+  const executeFolderLoad = async (files: File[], shouldUploadToServer: boolean, clearPreviousDb: boolean) => {
+    setIsProcessing(true);
+    setStatusText(`Scanning folder (${files.length} files)...`);
+    try {
+      const { emails, fileCount } = await extractEmailsFromFiles(files, (curr, total, name) => {
+        setStatusText(`Reading ${curr}/${total}: ${name}`);
+      });
+      if (emails.length === 0) {
+        showToast("No email addresses found across files in selected folder.");
+        return;
+      }
 
-    return () => clearTimeout(timer);
-  }, [inputText, largeFileMode, isProcessing]);
+      const joined = emails.join('\n');
+      if (shouldUploadToServer) {
+        setStatusText(clearPreviousDb ? 'Clearing old DB & uploading extracted folder list to server...' : 'Uploading extracted folder list to server...');
+        try {
+          const cloudRes = await uploadTextToCloudFiles(joined, 'email-validator', `folder_${fileCount}_files.txt`, clearPreviousDb);
+          setTempFileId(cloudRes.id);
+          setTempFilename(cloudRes.originalName);
+        } catch {
+          setTempFileId(null);
+          setTempFilename(null);
+        }
+      } else {
+        if (clearPreviousDb) {
+          await clearServerDatabase();
+        }
+        setTempFileId(null);
+        setTempFilename(null);
+      }
+
+      const isLarge = emails.length > 800;
+      setLargeFileMode(isLarge);
+      if (isLarge) {
+        rawFileContent.current = joined;
+        setInputText(
+          `[FOLDER LOADED: ${fileCount} files]\n` +
+          `Total emails found: ${emails.length.toLocaleString()}\n` +
+          `Storage: ${shouldUploadToServer ? 'Saved to Server DB' : 'Local Memory Only (Not saved in DB)'}\n\n` +
+          `Preview (first 10 emails):\n${emails.slice(0, 10).join('\n')}\n` +
+          `...plus ${(emails.length - 10).toLocaleString()} more emails.\n\n` +
+          `Ready to validate!`
+        );
+      } else {
+        rawFileContent.current = null;
+        setInputText(joined);
+      }
+      showToast(
+        shouldUploadToServer
+          ? `Extracted & uploaded ${emails.length.toLocaleString()} emails from ${fileCount} files to server!`
+          : `Loaded ${emails.length.toLocaleString()} emails locally (not saved to DB).`
+      );
+    } catch (err: any) {
+      showToast(err.message || "Error reading folder.");
+    } finally {
+      setIsProcessing(false);
+      setStatusText('');
+      if (folderInputRef.current) folderInputRef.current.value = '';
+    }
+  };
 
   const handleFolderChange = async (event: React.ChangeEvent<HTMLInputElement>) => {
-    const files = event.target.files;
-    if (files && files.length > 0) {
-      setIsProcessing(true);
-      setStatusText(`Scanning folder (${files.length} files)...`);
-      try {
-        const { emails, fileCount } = await extractEmailsFromFiles(files, (curr, total, name) => {
-          setStatusText(`Reading ${curr}/${total}: ${name}`);
-        });
-        if (emails.length === 0) {
-          showToast("No email addresses found across files in selected folder.");
-        } else {
-          setStatusText('Auto-uploading extracted folder list to server...');
-          const joined = emails.join('\n');
-          try {
-            const cloudRes = await uploadTextToCloudFiles(joined, 'email-validator', `folder_${fileCount}_files.txt`);
-            setTempFileId(cloudRes.id);
-            setTempFilename(cloudRes.originalName);
-          } catch {}
+    const files = event.target.files ? (Array.from(event.target.files) as File[]) : [];
+    if (folderInputRef.current) folderInputRef.current.value = '';
+    if (files.length === 0) return;
 
-          const isLarge = emails.length > 800;
-          setLargeFileMode(isLarge);
-          if (isLarge) {
-            rawFileContent.current = joined;
-            setInputText(
-              `[FOLDER UPLOADED TO SERVER: ${fileCount} files]\n` +
-              `Total emails found: ${emails.length.toLocaleString()}\n\n` +
-              `Preview (first 10 emails):\n${emails.slice(0, 10).join('\n')}\n` +
-              `...plus ${(emails.length - 10).toLocaleString()} more emails stored safely on server.\n\n` +
-              `Ready to validate!`
-            );
-          } else {
-            rawFileContent.current = null;
-            lastUploadedTextRef.current = joined;
-            setInputText(joined);
-          }
-          showToast(`Extracted & uploaded ${emails.length.toLocaleString()} emails from ${fileCount} files to server!`);
-        }
-      } catch (err: any) {
-        showToast(err.message || "Error reading folder.");
-      } finally {
-        setIsProcessing(false);
-        setStatusText('');
-        if (folderInputRef.current) folderInputRef.current.value = '';
-      }
+    const prefs = getLeadStoragePreferences();
+    if (prefs.askBeforeUpload) {
+      setPendingPrompt({ kind: 'folder', files });
+    } else {
+      await executeFolderLoad(files, true, prefs.autoClearDbOnNewRun);
     }
   };
 
@@ -318,15 +339,17 @@ const EmailValidator: React.FC<EmailValidatorProps> = ({
     }
   };
 
-  const handleFileChange = async (event: React.ChangeEvent<HTMLInputElement>) => {
-    const file = event.target.files?.[0];
-    if (file) {
-      setIsProcessing(true);
-      setStatusText(`Uploading ${file.name} to Cloud Server Repository...`);
-      try {
-        const cloudRes = await uploadToCloudFiles(file, 'email-validator', (pct) => {
-          setStatusText(`Uploading ${file.name} to Cloud Server Repository (${pct}%)...`);
-        });
+  const executeFileUpload = async (file: File, shouldUploadToServer: boolean, clearPreviousDb: boolean) => {
+    setIsProcessing(true);
+    setStatusText(shouldUploadToServer ? `Uploading ${file.name} to Cloud Server Repository...` : `Reading ${file.name} locally...`);
+    try {
+      if (shouldUploadToServer) {
+        const cloudRes = await uploadToCloudFiles(
+          file,
+          'email-validator',
+          (pct) => setStatusText(`Uploading ${file.name} to Cloud Server Repository (${pct}%)...`),
+          clearPreviousDb
+        );
 
         setTempFileId(cloudRes.id);
         setTempFilename(cloudRes.originalName);
@@ -335,15 +358,49 @@ const EmailValidator: React.FC<EmailValidatorProps> = ({
 
         setInputText(
           `[CLOUD FILE STORED: ${cloudRes.originalName}]\n` +
-          `Status: Auto-Saved on Cloud Server Repository (Shared Across All Tabs • Zero Browser RAM)\n` +
+          `Status: Saved on Cloud Server Repository (Shared Across All Tabs • Zero Browser RAM)\n` +
           `File Size: ${cloudRes.sizeFormatted} | Total Records: ${cloudRes.totalLines.toLocaleString()}\n\n` +
           `Preview (first 10 items):\n` +
           `${cloudRes.previewLines.slice(0, 10).join('\n')}\n` +
           `...plus ${(Math.max(0, cloudRes.totalLines - 10)).toLocaleString()} more lines ready for instant processing!\n\n` +
           `Ready to validate!`
         );
-        showToast(`Auto-uploaded ${cloudRes.originalName} (${cloudRes.sizeFormatted}, ${cloudRes.totalLines.toLocaleString()} records) to Cloud Server! Usable in all tabs.`);
-      } catch (err: any) {
+        showToast(`Uploaded ${cloudRes.originalName} (${cloudRes.sizeFormatted}, ${cloudRes.totalLines.toLocaleString()} records) to Cloud Server!`);
+        return;
+      }
+
+      if (clearPreviousDb) {
+        await clearServerDatabase();
+      }
+      setTempFileId(null);
+      setTempFilename(null);
+
+      const emails = await extractEmailsFromFile(file, {
+        onProgress: (stats) => setStatusText(`Reading ${file.name} (${stats.percent}%)...`)
+      });
+      if (emails.length === 0) {
+        showToast("No emails found in the file.");
+      } else {
+        const isLarge = file.size > 100 * 1024 || emails.length > 800;
+        setLargeFileMode(isLarge);
+        if (isLarge) {
+          rawFileContent.current = emails.join('\n');
+          setInputText(
+            `[LOCAL FILE LOADED: ${file.name}]\n` +
+            `Total emails found: ${emails.length.toLocaleString()}\n` +
+            `Size: ${(file.size / 1024).toFixed(1)} KB (Not saved in DB)\n\n` +
+            `Preview (first 10 emails):\n${emails.slice(0, 10).join('\n')}\n` +
+            `...plus ${(emails.length - 10).toLocaleString()} more emails stored safely in memory.\n\n` +
+            `Ready to validate!`
+          );
+        } else {
+          rawFileContent.current = null;
+          setInputText(emails.join('\n'));
+        }
+        showToast(`${emails.length.toLocaleString()} emails loaded locally (not saved to DB).`);
+      }
+    } catch (err: any) {
+      if (shouldUploadToServer) {
         console.warn("Cloud upload fallback to local file reader:", err);
         try {
           const emails = await extractEmailsFromFile(file, {
@@ -373,11 +430,26 @@ const EmailValidator: React.FC<EmailValidatorProps> = ({
         } catch (innerErr: any) {
           showToast(innerErr.message || "Error loading file.");
         }
-      } finally {
-        setIsProcessing(false);
-        setStatusText('');
-        if (fileInputRef.current) fileInputRef.current.value = '';
+      } else {
+        showToast(err?.message || "Error loading file.");
       }
+    } finally {
+      setIsProcessing(false);
+      setStatusText('');
+      if (fileInputRef.current) fileInputRef.current.value = '';
+    }
+  };
+
+  const handleFileChange = async (event: React.ChangeEvent<HTMLInputElement>) => {
+    const file = event.target.files?.[0];
+    if (fileInputRef.current) fileInputRef.current.value = '';
+    if (!file) return;
+
+    const prefs = getLeadStoragePreferences();
+    if (prefs.askBeforeUpload) {
+      setPendingPrompt({ kind: 'file', file });
+    } else {
+      await executeFileUpload(file, true, prefs.autoClearDbOnNewRun);
     }
   };
 
@@ -582,34 +654,69 @@ const EmailValidator: React.FC<EmailValidatorProps> = ({
       return;
     }
 
+    const prefs = getLeadStoragePreferences();
+    if (!tempFileId && prefs.askBeforeUpload) {
+      setPendingPrompt({ kind: 'run' });
+      return;
+    }
+
+    await executeValidationRun({
+      uploadFirst: !tempFileId,
+      clearPreviousDb: prefs.autoClearDbOnNewRun,
+      ephemeral: false
+    });
+  };
+
+  const executeValidationRun = async (runOpts: { uploadFirst: boolean; clearPreviousDb: boolean; ephemeral: boolean }) => {
+    const contentToProcess = largeFileMode && rawFileContent.current ? rawFileContent.current : inputText;
+
     setIsProcessing(true);
     setIsPaused(false);
     controlRef.current = { shouldStop: false, isPaused: false };
     activeTaskIdRef.current = null;
-    setStatusText('Auto-uploading & running high-speed server validation...');
+    setStatusText(
+      runOpts.ephemeral
+        ? 'Running high-speed server validation (without saving lead to DB)...'
+        : 'Uploading & running high-speed server validation...'
+    );
 
     // Primary Path: Process directly on the server from disk (0 browser bounce, 100x faster)
     try {
+      let activeFileId = tempFileId;
       const rawTextToSend = !largeFileMode ? inputText : (rawFileContent.current || undefined);
+
+      if (runOpts.uploadFirst && !activeFileId && rawTextToSend?.trim()) {
+        const record = await uploadTextToCloudFiles(
+          rawTextToSend,
+          'email-validator',
+          `pasted_validator_${new Date().toISOString().slice(0, 10)}.txt`,
+          runOpts.clearPreviousDb
+        );
+        activeFileId = record.id;
+        setTempFileId(record.id);
+        setTempFilename(record.originalName);
+      }
+
       const task = await runServerProcessUntilDone<{ verifiedEmails: VerifiedEmail[] }>(
         {
           mode: 'validate',
-          fileId: tempFileId,
-          rawText: rawTextToSend,
+          fileId: activeFileId,
+          rawText: !activeFileId ? rawTextToSend : undefined,
           sourceTab: 'email-validator',
           options: {
             useDNSCheck,
             useSMTPCheck,
-            useOnlineMode
+            useOnlineMode,
+            clearPreviousDb: runOpts.clearPreviousDb && !runOpts.uploadFirst,
+            ephemeral: runOpts.ephemeral
           }
         },
         {
           onTaskCreated: (t) => {
             activeTaskIdRef.current = t.id;
-            if (t.fileId) {
+            if (t.fileId && !runOpts.ephemeral) {
               setTempFileId(t.fileId);
               setTempFilename(t.filename);
-              if (rawTextToSend) lastUploadedTextRef.current = rawTextToSend.trim();
             }
           },
           onProgress: (t) => {
@@ -625,6 +732,7 @@ const EmailValidator: React.FC<EmailValidatorProps> = ({
       setIsProcessing(false);
       setProgress(null);
       setStatusText('');
+      window.dispatchEvent(new CustomEvent('smile-storage-updated'));
 
       if (serverResults.length === 0) {
         showToast("No email addresses detected in input.");
@@ -1448,6 +1556,10 @@ const EmailValidator: React.FC<EmailValidatorProps> = ({
         activeFileId={tempFileId}
         activeFileName={tempFilename}
         onSelectFile={handleSelectCloudFile}
+        onDatabaseCleared={() => {
+          setTempFileId(null);
+          setTempFilename(null);
+        }}
         showToast={showToast}
       />
 
@@ -2347,6 +2459,24 @@ const EmailValidator: React.FC<EmailValidatorProps> = ({
         autoDownloaded={wasAutoDownloaded}
         onDownloadZip={handleExportZip}
         onOpenSecretVault={handleOpenSecretVaultSave}
+        uploadedFileId={tempFileId}
+        uploadedFileName={tempFilename}
+        onDeleteUploadedLead={async () => {
+          if (tempFileId && !tempFileId.startsWith('tmp_')) {
+            await deleteCloudFile(tempFileId);
+          } else if (tempFileId) {
+            await deleteCloudTempFile(tempFileId);
+          }
+          setTempFileId(null);
+          setTempFilename(null);
+          clearSessionCheckpoint('email-validator');
+        }}
+        onDatabaseCleared={() => {
+          setTempFileId(null);
+          setTempFilename(null);
+          clearSessionCheckpoint('email-validator');
+        }}
+        showToast={showToast}
       />
 
       {/* Secret Cloud Vault Modal */}
@@ -2369,6 +2499,51 @@ const EmailValidator: React.FC<EmailValidatorProps> = ({
           } else if (Array.isArray(data)) {
             setInputText(data.join('\n'));
             showToast(`Loaded "${vaultName}" from Secret Cloud Vault into Input!`);
+          }
+        }}
+      />
+
+      <UploadLeadPromptModal
+        isOpen={pendingPrompt !== null}
+        onClose={() => setPendingPrompt(null)}
+        title={
+          pendingPrompt?.kind === 'file'
+            ? `Upload "${pendingPrompt.file.name}" Before Processing?`
+            : pendingPrompt?.kind === 'folder'
+            ? `Upload Folder (${pendingPrompt.files.length} files) Before Processing?`
+            : 'Upload Email Leads Before Validating?'
+        }
+        itemDescription={
+          pendingPrompt?.kind === 'file'
+            ? `${pendingPrompt.file.name} (${(pendingPrompt.file.size / 1024).toFixed(1)} KB)`
+            : pendingPrompt?.kind === 'folder'
+            ? `${pendingPrompt.files.length} files in selected folder`
+            : 'Pasted lead list ready for validation'
+        }
+        uploadButtonLabel={pendingPrompt?.kind === 'run' ? 'Yes, Upload & Validate' : 'Yes, Upload & Prepare'}
+        localButtonLabel={pendingPrompt?.kind === 'run' ? 'No, Validate Without Saving to DB' : 'Load Locally Only (No DB Save)'}
+        onConfirmUpload={async ({ clearPreviousDb }) => {
+          const current = pendingPrompt;
+          setPendingPrompt(null);
+          if (!current) return;
+          if (current.kind === 'file') {
+            await executeFileUpload(current.file, true, clearPreviousDb);
+          } else if (current.kind === 'folder') {
+            await executeFolderLoad(current.files, true, clearPreviousDb);
+          } else {
+            await executeValidationRun({ uploadFirst: true, clearPreviousDb, ephemeral: false });
+          }
+        }}
+        onConfirmLocalOnly={async ({ clearPreviousDb }) => {
+          const current = pendingPrompt;
+          setPendingPrompt(null);
+          if (!current) return;
+          if (current.kind === 'file') {
+            await executeFileUpload(current.file, false, clearPreviousDb);
+          } else if (current.kind === 'folder') {
+            await executeFolderLoad(current.files, false, clearPreviousDb);
+          } else {
+            await executeValidationRun({ uploadFirst: false, clearPreviousDb, ephemeral: true });
           }
         }}
       />

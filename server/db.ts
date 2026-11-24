@@ -1607,4 +1607,199 @@ export const dbCompanyDiscoveries = {
   }
 };
 
+function getDirSizeBytes(dirPath: string): { bytes: number; files: number } {
+  let bytes = 0;
+  let files = 0;
+  try {
+    if (!fs.existsSync(dirPath)) return { bytes: 0, files: 0 };
+    const entries = fs.readdirSync(dirPath, { withFileTypes: true });
+    for (const entry of entries) {
+      const fullPath = path.join(dirPath, entry.name);
+      if (entry.isDirectory()) {
+        const sub = getDirSizeBytes(fullPath);
+        bytes += sub.bytes;
+        files += sub.files;
+      } else if (entry.isFile()) {
+        try {
+          bytes += fs.statSync(fullPath).size;
+          files++;
+        } catch {}
+      }
+    }
+  } catch {}
+  return { bytes, files };
+}
+
+function formatSizeReadable(bytes: number): string {
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  if (bytes < 1024 * 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
+  return `${(bytes / (1024 * 1024 * 1024)).toFixed(2)} GB`;
+}
+
+export const dbMaintenance = {
+  getStorageStats() {
+    const cloudStats = getDirSizeBytes(CLOUD_FILES_DIR);
+    const tempStats = getDirSizeBytes(TEMP_STORAGE_DIR);
+    const uploadStats = getDirSizeBytes(UPLOADS_DIR);
+    const exportStats = getDirSizeBytes(EXPORTS_DIR);
+    const leadsStats = getDirSizeBytes(LEADS_DIR);
+
+    const cloudFiles = cloudFilesTable.getAll();
+    const tempFiles = tempFilesTable.getAll();
+    const checkpoints = checkpointsTable.getAll();
+    const jobs = jobsTable.getAll();
+
+    let storedLeadsCount = 0;
+    try {
+      if (fs.existsSync(LEADS_DIR)) {
+        for (const f of fs.readdirSync(LEADS_DIR)) {
+          if (f.endsWith('.json')) {
+            try {
+              const parsed = JSON.parse(fs.readFileSync(path.join(LEADS_DIR, f), 'utf-8'));
+              if (Array.isArray(parsed)) storedLeadsCount += parsed.length;
+            } catch {}
+          }
+        }
+      }
+    } catch {}
+
+    const totalBytes =
+      cloudStats.bytes +
+      tempStats.bytes +
+      uploadStats.bytes +
+      exportStats.bytes +
+      leadsStats.bytes;
+
+    return {
+      totalBytes,
+      sizeFormatted: formatSizeReadable(totalBytes),
+      cloudFilesCount: cloudFiles.length,
+      cloudFilesBytes: cloudStats.bytes,
+      tempFilesCount: tempFiles.length,
+      tempFilesBytes: tempStats.bytes,
+      storedLeadsCount,
+      storedLeadsBytes: leadsStats.bytes,
+      checkpointsCount: checkpoints.length,
+      jobsCount: jobs.length,
+      uploadsBytes: uploadStats.bytes,
+      exportsBytes: exportStats.bytes
+    };
+  },
+
+  clearLeadDatabase(options?: { keepFileId?: string; excludeDiskPath?: string }) {
+    const beforeStats = this.getStorageStats();
+    const keepFileId = options?.keepFileId;
+    const excludeDiskPath = options?.excludeDiskPath ? path.resolve(options.excludeDiskPath) : '';
+
+    let deletedCloudFiles = 0;
+    let deletedTempFiles = 0;
+    let deletedCheckpoints = 0;
+    let deletedJobs = 0;
+    let clearedLeadsUsers = 0;
+
+    // 1. Clear Cloud Files (keeping keepFileId if specified)
+    let keepCloudDiskPath = '';
+    for (const rec of cloudFilesTable.getAll()) {
+      if (keepFileId && rec.id === keepFileId) {
+        keepCloudDiskPath = path.resolve(rec.filePath);
+        continue;
+      }
+      if (rec.filePath && fs.existsSync(rec.filePath)) {
+        try { fs.unlinkSync(rec.filePath); } catch {}
+      }
+      chunkSeekCache.delete(rec.id);
+      if (cloudFilesTable.delete(rec.id)) deletedCloudFiles++;
+    }
+
+    if (fs.existsSync(CLOUD_FILES_DIR)) {
+      for (const name of fs.readdirSync(CLOUD_FILES_DIR)) {
+        const full = path.resolve(path.join(CLOUD_FILES_DIR, name));
+        if ((excludeDiskPath && full === excludeDiskPath) || (keepCloudDiskPath && full === keepCloudDiskPath)) {
+          continue;
+        }
+        try { fs.unlinkSync(full); } catch {}
+      }
+    }
+
+    // 2. Clear Temp Files (keeping keepFileId if it happened to be in temp storage)
+    let keepTempDiskPath = '';
+    for (const rec of tempFilesTable.getAll()) {
+      if (keepFileId && rec.id === keepFileId) {
+        keepTempDiskPath = path.resolve(rec.filePath);
+        continue;
+      }
+      if (rec.filePath && fs.existsSync(rec.filePath)) {
+        try { fs.unlinkSync(rec.filePath); } catch {}
+      }
+      chunkSeekCache.delete(rec.id);
+      if (tempFilesTable.delete(rec.id)) deletedTempFiles++;
+    }
+
+    if (fs.existsSync(TEMP_STORAGE_DIR)) {
+      for (const name of fs.readdirSync(TEMP_STORAGE_DIR)) {
+        const full = path.resolve(path.join(TEMP_STORAGE_DIR, name));
+        if ((excludeDiskPath && full === excludeDiskPath) || (keepTempDiskPath && full === keepTempDiskPath)) {
+          continue;
+        }
+        try { fs.unlinkSync(full); } catch {}
+      }
+    }
+
+    // 3. Clear raw uploads & exports directories
+    for (const dir of [UPLOADS_DIR, EXPORTS_DIR]) {
+      if (fs.existsSync(dir)) {
+        for (const entry of fs.readdirSync(dir)) {
+          const full = path.join(dir, entry);
+          try {
+            fs.rmSync(full, { recursive: true, force: true });
+          } catch {}
+        }
+      }
+    }
+
+    // 4. Clear stored user leads
+    if (fs.existsSync(LEADS_DIR)) {
+      for (const entry of fs.readdirSync(LEADS_DIR)) {
+        try {
+          fs.unlinkSync(path.join(LEADS_DIR, entry));
+          clearedLeadsUsers++;
+        } catch {}
+      }
+    }
+    for (const u of usersTable.getAll()) {
+      if (u.totalLeadsStored && u.totalLeadsStored > 0) {
+        u.totalLeadsStored = 0;
+        usersTable.set(u.id, u);
+      }
+    }
+
+    // 5. Clear session checkpoints
+    for (const cp of checkpointsTable.getAll()) {
+      if (checkpointsTable.delete(cp.id)) deletedCheckpoints++;
+    }
+
+    // 6. Clear completed/finished background jobs (and old job references)
+    for (const job of jobsTable.getAll()) {
+      if (job.status !== 'running') {
+        if (jobsTable.delete(job.id)) deletedJobs++;
+      }
+    }
+
+    const afterStats = this.getStorageStats();
+    const freedBytes = Math.max(0, beforeStats.totalBytes - afterStats.totalBytes);
+
+    return {
+      freedBytes,
+      freedFormatted: formatSizeReadable(freedBytes),
+      deletedCloudFiles,
+      deletedTempFiles,
+      deletedCheckpoints,
+      deletedJobs,
+      clearedLeadsUsers,
+      stats: afterStats
+    };
+  }
+};
+
 export { DATA_DIR, UPLOADS_DIR, EXPORTS_DIR, LEADS_DIR, TEMP_STORAGE_DIR, CLOUD_FILES_DIR };

@@ -30,13 +30,17 @@ export interface CloudFileLinesChunk {
 export async function uploadToCloudFiles(
   file: File,
   sourceTab: string = 'global',
-  onProgress?: (percent: number) => void
+  onProgress?: (percent: number) => void,
+  clearPreviousDb: boolean = false
 ): Promise<CloudFileRecord> {
   return new Promise((resolve, reject) => {
     const xhr = new XMLHttpRequest();
     const formData = new FormData();
     formData.append('file', file, file.name);
     formData.append('sourceTab', sourceTab);
+    if (clearPreviousDb) {
+      formData.append('clearPreviousDb', 'true');
+    }
 
     xhr.upload.onprogress = (evt) => {
       if (evt.lengthComputable && onProgress) {
@@ -50,6 +54,7 @@ export async function uploadToCloudFiles(
         try {
           const res = JSON.parse(xhr.responseText);
           if (res.success && res.file) {
+            window.dispatchEvent(new CustomEvent('smile-storage-updated'));
             resolve(res.file);
           } else {
             reject(new Error(res.error || 'Failed to register cloud file'));
@@ -76,17 +81,19 @@ export async function uploadToCloudFiles(
 export async function uploadTextToCloudFiles(
   content: string,
   sourceTab: string = 'global',
-  filename?: string
+  filename?: string,
+  clearPreviousDb: boolean = false
 ): Promise<CloudFileRecord> {
   const res = await fetch('/api/cloud-files/upload-text', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ content, sourceTab, filename })
+    body: JSON.stringify({ content, sourceTab, filename, clearPreviousDb })
   });
   const data = await res.json().catch(() => ({}));
   if (!res.ok || !data?.success || !data?.file) {
     throw new Error(data?.error || `Text upload failed with status ${res.status}`);
   }
+  window.dispatchEvent(new CustomEvent('smile-storage-updated'));
   return data.file as CloudFileRecord;
 }
 
@@ -138,8 +145,60 @@ export async function deleteCloudFile(id: string): Promise<boolean> {
       method: 'DELETE'
     });
     const data = await res.json();
+    if (data.success) {
+      window.dispatchEvent(new CustomEvent('smile-storage-updated'));
+    }
     return Boolean(data.success);
   } catch {
     return false;
+  }
+}
+
+export interface ServerStorageStats {
+  totalBytes: number;
+  sizeFormatted: string;
+  cloudFilesCount: number;
+  cloudFilesBytes: number;
+  tempFilesCount: number;
+  tempFilesBytes: number;
+  storedLeadsCount: number;
+  storedLeadsBytes: number;
+  checkpointsCount: number;
+  jobsCount: number;
+  uploadsBytes: number;
+  exportsBytes: number;
+}
+
+export async function getServerStorageStats(): Promise<ServerStorageStats | null> {
+  try {
+    const res = await fetch('/api/storage/stats');
+    if (!res.ok) return null;
+    const data = await res.json();
+    return data.stats || null;
+  } catch {
+    return null;
+  }
+}
+
+export async function clearServerDatabase(keepFileId?: string): Promise<{
+  success: boolean;
+  freedBytes: number;
+  freedFormatted: string;
+  deletedCloudFiles: number;
+  deletedTempFiles: number;
+  stats?: ServerStorageStats;
+} | null> {
+  try {
+    const res = await fetch('/api/storage/clear', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ keepFileId })
+    });
+    if (!res.ok) return null;
+    const data = await res.json();
+    window.dispatchEvent(new CustomEvent('smile-storage-updated'));
+    return data;
+  } catch {
+    return null;
   }
 }

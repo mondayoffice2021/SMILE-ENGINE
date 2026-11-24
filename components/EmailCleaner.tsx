@@ -11,8 +11,16 @@ import { classifyBusinessEmail } from '../services/businessEmailFilter';
 import { extractEmailsFromFile } from '../services/fileService';
 import { extractEmailsFromFiles } from '../services/folderEmailParser';
 import { CloudFileHubBar } from './CloudFileHubBar';
-import { uploadToCloudFiles, uploadTextToCloudFiles, type CloudFileRecord } from '../services/cloudFilesClient';
+import {
+  uploadToCloudFiles,
+  uploadTextToCloudFiles,
+  deleteCloudFile,
+  clearServerDatabase,
+  type CloudFileRecord
+} from '../services/cloudFilesClient';
 import { runServerProcessUntilDone } from '../services/serverProcessClient';
+import { getLeadStoragePreferences, useLeadStoragePreferences } from '../services/leadStoragePreferences';
+import { UploadLeadPromptModal } from './UploadLeadPromptModal';
 
 interface EmailCleanerProps {
   showToast: (msg: string) => void;
@@ -60,27 +68,14 @@ const EmailCleaner: React.FC<EmailCleanerProps> = ({ showToast }) => {
   const fileInputRef = useRef<HTMLInputElement>(null);
   const folderInputRef = useRef<HTMLInputElement>(null);
   const rawFileContent = useRef<string | null>(null);
-  const lastUploadedTextRef = useRef<string>('');
+  const { autoClearDbOnNewRun, setAutoClearDbOnNewRun } = useLeadStoragePreferences();
+  const [showPostCleanBanner, setShowPostCleanBanner] = useState(false);
 
-  // Auto-upload pasted text to server disk so processing runs directly on the server
-  useEffect(() => {
-    if (largeFileMode || isProcessing) return;
-    const trimmed = inputText.trim();
-    if (!trimmed || trimmed === lastUploadedTextRef.current || !trimmed.includes('@')) return;
-
-    const timer = setTimeout(async () => {
-      try {
-        lastUploadedTextRef.current = trimmed;
-        const record = await uploadTextToCloudFiles(trimmed, 'email-cleaner', `cleaner_paste_${new Date().toISOString().slice(0, 10)}.txt`);
-        setCloudFileId(record.id);
-        setCloudFilename(record.originalName);
-      } catch {
-        // Fallback smoothly on demand when Clean List runs
-      }
-    }, 700);
-
-    return () => clearTimeout(timer);
-  }, [inputText, largeFileMode, isProcessing]);
+  type CleanerPendingPrompt =
+    | { kind: 'file'; file: File }
+    | { kind: 'folder'; files: File[] }
+    | { kind: 'run' };
+  const [pendingPrompt, setPendingPrompt] = useState<CleanerPendingPrompt | null>(null);
 
   const handleSelectCloudFile = (cloudFile: CloudFileRecord) => {
     setCloudFileId(cloudFile.id);
@@ -96,100 +91,172 @@ const EmailCleaner: React.FC<EmailCleanerProps> = ({ showToast }) => {
     );
   };
 
-  const handleFolderChange = async (event: React.ChangeEvent<HTMLInputElement>) => {
-    const files = event.target.files;
-    if (files && files.length > 0) {
-      setIsProcessing(true);
-      setStatusText(`Scanning folder (${files.length} files)...`);
-      try {
-        const { emails, fileCount } = await extractEmailsFromFiles(files);
-        if (emails.length === 0) {
-          showToast("No emails found across files in selected folder.");
-        } else {
-          setStatusText('Uploading extracted folder list to server...');
-          const joined = emails.join('\n');
-          try {
-            const record = await uploadTextToCloudFiles(joined, 'email-cleaner', `folder_${fileCount}_files.txt`);
-            setCloudFileId(record.id);
-            setCloudFilename(record.originalName);
-          } catch {}
-
-          const isLarge = emails.length > 800;
-          setLargeFileMode(isLarge);
-          if (isLarge) {
-            rawFileContent.current = joined;
-            setInputText(`[FOLDER UPLOADED TO SERVER]\nFiles Scanned: ${fileCount}\nEmails Found: ${emails.length.toLocaleString()}\n\nReady to clean directly on server.`);
-          } else {
-            rawFileContent.current = null;
-            lastUploadedTextRef.current = joined;
-            setInputText(joined);
-          }
-          showToast(`Extracted & uploaded ${emails.length.toLocaleString()} emails from ${fileCount} files to server!`);
-        }
-      } catch (e: any) {
-        showToast("Error extracting emails from folder.");
-      } finally {
-        setIsProcessing(false);
-        setStatusText('');
-        if (folderInputRef.current) folderInputRef.current.value = '';
+  const executeFolderLoad = async (files: File[], shouldUploadToServer: boolean, clearPreviousDb: boolean) => {
+    setIsProcessing(true);
+    setStatusText(`Scanning folder (${files.length} files)...`);
+    try {
+      const { emails, fileCount } = await extractEmailsFromFiles(files);
+      if (emails.length === 0) {
+        showToast("No emails found across files in selected folder.");
+        return;
       }
+
+      const joined = emails.join('\n');
+      if (shouldUploadToServer) {
+        setStatusText(clearPreviousDb ? 'Clearing old DB & uploading folder list to server...' : 'Uploading extracted folder list to server...');
+        try {
+          const record = await uploadTextToCloudFiles(
+            joined,
+            'email-cleaner',
+            `folder_${fileCount}_files.txt`,
+            clearPreviousDb
+          );
+          setCloudFileId(record.id);
+          setCloudFilename(record.originalName);
+        } catch {
+          setCloudFileId(null);
+          setCloudFilename(null);
+        }
+      } else {
+        if (clearPreviousDb) {
+          await clearServerDatabase();
+        }
+        setCloudFileId(null);
+        setCloudFilename(null);
+      }
+
+      const isLarge = emails.length > 800;
+      setLargeFileMode(isLarge);
+      if (isLarge) {
+        rawFileContent.current = joined;
+        setInputText(
+          `[FOLDER LOADED: ${fileCount} files]\n` +
+          `Emails Found: ${emails.length.toLocaleString()}\n` +
+          `Storage: ${shouldUploadToServer ? 'Uploaded to Server DB' : 'Local Memory Only (Not saved in DB)'}\n\nReady to clean.`
+        );
+      } else {
+        rawFileContent.current = null;
+        setInputText(joined);
+      }
+      showToast(
+        shouldUploadToServer
+          ? `Extracted & uploaded ${emails.length.toLocaleString()} emails from ${fileCount} files to server!`
+          : `Loaded ${emails.length.toLocaleString()} emails locally (not saved to DB).`
+      );
+    } catch {
+      showToast("Error extracting emails from folder.");
+    } finally {
+      setIsProcessing(false);
+      setStatusText('');
+      if (folderInputRef.current) folderInputRef.current.value = '';
     }
   };
 
-  const handleFileChange = async (event: React.ChangeEvent<HTMLInputElement>) => {
-    const file = event.target.files?.[0];
-    if (!file) return;
-
+  const executeFileUpload = async (file: File, shouldUploadToServer: boolean, clearPreviousDb: boolean) => {
     setIsProcessing(true);
-    setStatusText(`Uploading ${file.name} to Server...`);
+    setStatusText(shouldUploadToServer ? `Uploading ${file.name} to Server...` : `Reading ${file.name} locally...`);
     try {
-      const cloudRes = await uploadToCloudFiles(file, 'email-cleaner', (pct) => {
-        setStatusText(`Uploading ${file.name} to Server (${pct}%)...`);
+      if (shouldUploadToServer) {
+        const cloudRes = await uploadToCloudFiles(
+          file,
+          'email-cleaner',
+          (pct) => setStatusText(`Uploading ${file.name} to Server (${pct}%)...`),
+          clearPreviousDb
+        );
+
+        setCloudFileId(cloudRes.id);
+        setCloudFilename(cloudRes.originalName);
+        setLargeFileMode(true);
+        rawFileContent.current = null;
+
+        setInputText(
+          `[CLOUD FILE STORED: ${cloudRes.originalName}]\n` +
+          `Status: Saved on Server (${cloudRes.sizeFormatted} • ${cloudRes.totalLines.toLocaleString()} records)\n\n` +
+          `Preview (first 10 items):\n${cloudRes.previewLines.slice(0, 10).join('\n')}\n` +
+          `...plus ${Math.max(0, cloudRes.totalLines - 10).toLocaleString()} more lines ready on server!\n\n` +
+          `Ready to clean on server!`
+        );
+        showToast(`Uploaded ${cloudRes.originalName} (${cloudRes.totalLines.toLocaleString()} records) to server!`);
+        return;
+      }
+
+      if (clearPreviousDb) {
+        await clearServerDatabase();
+      }
+      setCloudFileId(null);
+      setCloudFilename(null);
+
+      const emails = await extractEmailsFromFile(file, {
+        onProgress: (stats) => setStatusText(`Streaming ${file.name} (${stats.percent}%) — ${stats.emailsFound.toLocaleString()} found`)
       });
 
-      setCloudFileId(cloudRes.id);
-      setCloudFilename(cloudRes.originalName);
-      setLargeFileMode(true);
-      rawFileContent.current = null;
+      if (emails.length === 0) {
+        showToast("No emails found in the uploaded file.");
+        return;
+      }
 
-      setInputText(
-        `[CLOUD FILE STORED: ${cloudRes.originalName}]\n` +
-        `Status: Saved on Server (${cloudRes.sizeFormatted} • ${cloudRes.totalLines.toLocaleString()} records)\n\n` +
-        `Preview (first 10 items):\n${cloudRes.previewLines.slice(0, 10).join('\n')}\n` +
-        `...plus ${Math.max(0, cloudRes.totalLines - 10).toLocaleString()} more lines ready on server!\n\n` +
-        `Ready to clean on server!`
-      );
-      showToast(`Auto-uploaded ${cloudRes.originalName} (${cloudRes.totalLines.toLocaleString()} records) to server!`);
-    } catch (uploadErr: any) {
-      try {
-        const emails = await extractEmailsFromFile(file, {
-          onProgress: (stats) => setStatusText(`Streaming ${file.name} (${stats.percent}%) — ${stats.emailsFound.toLocaleString()} found`)
-        });
-
-        if (emails.length === 0) {
-          showToast("No emails found in the uploaded file.");
-          return;
+      const isLarge = file.size > 150 * 1024 || emails.length > 800;
+      setLargeFileMode(isLarge);
+      if (isLarge) {
+        rawFileContent.current = emails.join('\n');
+        setInputText(
+          `[LOCAL FILE LOADED: ${file.name}]\nUnique Emails: ${emails.length.toLocaleString()}\nSize: ${(file.size / 1024 / 1024).toFixed(2)} MB\nNot saved in server DB. Ready to clean.`
+        );
+      } else {
+        rawFileContent.current = null;
+        setInputText(emails.join('\n'));
+      }
+      showToast(`Loaded ${emails.length.toLocaleString()} unique emails locally (not stored in DB).`);
+    } catch (err: any) {
+      if (shouldUploadToServer) {
+        // Fallback to local extraction if server upload fails
+        try {
+          const emails = await extractEmailsFromFile(file, {
+            onProgress: (stats) => setStatusText(`Streaming ${file.name} (${stats.percent}%) — ${stats.emailsFound.toLocaleString()} found`)
+          });
+          if (emails.length > 0) {
+            const isLarge = file.size > 150 * 1024 || emails.length > 800;
+            setLargeFileMode(isLarge);
+            rawFileContent.current = isLarge ? emails.join('\n') : null;
+            setInputText(isLarge ? `[LARGE FILE LOADED]\nName: ${file.name}\nUnique Emails: ${emails.length.toLocaleString()}` : emails.join('\n'));
+            showToast(`Loaded ${emails.length.toLocaleString()} unique emails from ${file.name}.`);
+          }
+        } catch (innerErr: any) {
+          showToast(innerErr?.message || "Failed to read file.");
         }
-
-        const isLarge = file.size > 150 * 1024 || emails.length > 800;
-        setLargeFileMode(isLarge);
-        if (isLarge) {
-          rawFileContent.current = emails.join('\n');
-          setInputText(
-            `[LARGE FILE LOADED]\nName: ${file.name}\nUnique Emails: ${emails.length.toLocaleString()}\nSize: ${(file.size / 1024 / 1024).toFixed(2)} MB\n\nContent hidden for performance. Ready to clean.`
-          );
-        } else {
-          rawFileContent.current = null;
-          setInputText(emails.join('\n'));
-        }
-        showToast(`Loaded ${emails.length.toLocaleString()} unique emails from ${file.name}.`);
-      } catch (err: any) {
+      } else {
         showToast(err?.message || "Failed to read file.");
       }
     } finally {
       setIsProcessing(false);
       setStatusText('');
       if (fileInputRef.current) fileInputRef.current.value = '';
+    }
+  };
+
+  const handleFolderChange = async (event: React.ChangeEvent<HTMLInputElement>) => {
+    const files = event.target.files ? (Array.from(event.target.files) as File[]) : [];
+    if (folderInputRef.current) folderInputRef.current.value = '';
+    if (files.length === 0) return;
+
+    const prefs = getLeadStoragePreferences();
+    if (prefs.askBeforeUpload) {
+      setPendingPrompt({ kind: 'folder', files });
+    } else {
+      await executeFolderLoad(files, true, prefs.autoClearDbOnNewRun);
+    }
+  };
+
+  const handleFileChange = async (event: React.ChangeEvent<HTMLInputElement>) => {
+    const file = event.target.files?.[0];
+    if (fileInputRef.current) fileInputRef.current.value = '';
+    if (!file) return;
+
+    const prefs = getLeadStoragePreferences();
+    if (prefs.askBeforeUpload) {
+      setPendingPrompt({ kind: 'file', file });
+    } else {
+      await executeFileUpload(file, true, prefs.autoClearDbOnNewRun);
     }
   };
 
@@ -224,34 +291,70 @@ const EmailCleaner: React.FC<EmailCleanerProps> = ({ showToast }) => {
       return;
     }
 
+    const prefs = getLeadStoragePreferences();
+    if (!cloudFileId && prefs.askBeforeUpload) {
+      setPendingPrompt({ kind: 'run' });
+      return;
+    }
+
+    await executeCleanRun({
+      uploadFirst: !cloudFileId,
+      clearPreviousDb: prefs.autoClearDbOnNewRun,
+      ephemeral: false
+    });
+  };
+
+  const executeCleanRun = async (runOpts: { uploadFirst: boolean; clearPreviousDb: boolean; ephemeral: boolean }) => {
+    const content = largeFileMode && rawFileContent.current ? rawFileContent.current : inputText;
+
     setIsProcessing(true);
-    setStatusText('Auto-uploading & cleaning on server...');
+    setShowPostCleanBanner(false);
+    setStatusText(runOpts.ephemeral ? 'Cleaning on server (without saving to DB)...' : 'Uploading & cleaning on server...');
 
     try {
+      let activeFileId = cloudFileId;
       const rawToSend = !largeFileMode ? inputText : (rawFileContent.current || undefined);
+
+      if (runOpts.uploadFirst && !activeFileId && rawToSend?.trim()) {
+        const uploaded = await uploadTextToCloudFiles(
+          rawToSend,
+          'email-cleaner',
+          `cleaner_input_${new Date().toISOString().slice(0, 10)}.txt`,
+          runOpts.clearPreviousDb
+        );
+        activeFileId = uploaded.id;
+        setCloudFileId(uploaded.id);
+        setCloudFilename(uploaded.originalName);
+      }
+
       const task = await runServerProcessUntilDone<{ totalUnique: number; cleanCount: number; buckets: FilterResult[] }>(
         {
           mode: 'clean',
-          fileId: cloudFileId,
-          rawText: rawToSend,
-          sourceTab: 'email-cleaner'
+          fileId: activeFileId,
+          rawText: !activeFileId ? rawToSend : undefined,
+          sourceTab: 'email-cleaner',
+          options: {
+            clearPreviousDb: runOpts.clearPreviousDb && !runOpts.uploadFirst,
+            ephemeral: runOpts.ephemeral
+          }
         },
         {
           onProgress: (t) => setStatusText(t.statusText)
         }
       );
 
-      if (task.fileId) {
+      if (task.fileId && !runOpts.ephemeral) {
         setCloudFileId(task.fileId);
         setCloudFilename(task.filename);
-        if (rawToSend) lastUploadedTextRef.current = rawToSend.trim();
       }
 
       if (task.result?.buckets) {
         setResults(task.result.buckets);
+        setShowPostCleanBanner(true);
         showToast(
           `Server cleaned ${task.result.totalUnique.toLocaleString()} emails! Found ${task.result.cleanCount.toLocaleString()} pure business leads.`
         );
+        window.dispatchEvent(new CustomEvent('smile-storage-updated'));
         return;
       }
     } catch (serverErr: any) {
@@ -354,6 +457,7 @@ const EmailCleaner: React.FC<EmailCleanerProps> = ({ showToast }) => {
         { category: 'Invalid & Malformed', icon: '⚠️', emails: invalidEmails },
       ]);
 
+      setShowPostCleanBanner(true);
       showToast(`Processed ${uniqueList.length.toLocaleString()} emails. Found ${clean.length.toLocaleString()} clean business emails.`);
     } finally {
       setIsProcessing(false);
@@ -431,6 +535,10 @@ const EmailCleaner: React.FC<EmailCleanerProps> = ({ showToast }) => {
         activeFileId={cloudFileId}
         activeFileName={cloudFilename}
         onSelectFile={handleSelectCloudFile}
+        onDatabaseCleared={() => {
+          setCloudFileId(null);
+          setCloudFilename(null);
+        }}
         showToast={showToast}
       />
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-8 h-full">
@@ -519,6 +627,66 @@ const EmailCleaner: React.FC<EmailCleanerProps> = ({ showToast }) => {
                  </div>
 
                  <div className="flex-grow overflow-y-auto p-4 custom-scrollbar bg-gray-900/20">
+                     {results.length > 0 && showPostCleanBanner && (
+                        <div className="mb-4 p-3.5 rounded-xl bg-rose-950/20 border border-rose-500/30 flex flex-wrap items-center justify-between gap-3">
+                          <div className="text-xs text-slate-200">
+                            <span className="font-bold text-white block">Sorting Complete — Delete Lead or Clear Database to Save Space?</span>
+                            <span className="text-[11px] text-slate-400">
+                              Results remain below for ZIP/copy export. Clean up server files now or auto-clear DB on every new run.
+                            </span>
+                            <label className="flex items-center gap-1.5 mt-1.5 cursor-pointer text-[11px] text-slate-300">
+                              <input
+                                type="checkbox"
+                                checked={autoClearDbOnNewRun}
+                                onChange={(e) => {
+                                  setAutoClearDbOnNewRun(e.target.checked);
+                                  showToast(e.target.checked ? 'Auto-clear DB enabled for every new run & upload.' : 'Auto-clear DB disabled.');
+                                }}
+                                className="rounded border-slate-600 bg-slate-800 text-rose-500 w-3.5 h-3.5"
+                              />
+                              <span>Clear database on every new run &amp; upload to save space</span>
+                            </label>
+                          </div>
+                          <div className="flex flex-wrap items-center gap-2">
+                            {cloudFileId && (
+                              <button
+                                type="button"
+                                onClick={async () => {
+                                  const ok = await deleteCloudFile(cloudFileId);
+                                  if (ok) {
+                                    setCloudFileId(null);
+                                    setCloudFilename(null);
+                                    showToast('Deleted processed lead file from server. Cleaned results stay on screen.');
+                                  }
+                                }}
+                                className="px-3 py-1.5 rounded-lg bg-rose-600 hover:bg-rose-500 text-white text-xs font-bold transition"
+                              >
+                                Delete Processed Lead
+                              </button>
+                            )}
+                            <button
+                              type="button"
+                              onClick={async () => {
+                                const res = await clearServerDatabase();
+                                setCloudFileId(null);
+                                setCloudFilename(null);
+                                setShowPostCleanBanner(false);
+                                showToast(res ? `Cleared DB (${res.freedFormatted} freed).` : 'Cleared lead database.');
+                              }}
+                              className="px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-rose-950/70 text-rose-300 border border-rose-500/40 text-xs font-semibold transition"
+                            >
+                              Clear Entire DB Now
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => setShowPostCleanBanner(false)}
+                              className="px-2 py-1 text-xs text-slate-400 hover:text-white"
+                            >
+                              Dismiss
+                            </button>
+                          </div>
+                        </div>
+                     )}
                      {results.length === 0 ? (
                         <div className="flex flex-col items-center justify-center h-full text-gray-500 opacity-60">
                             <ArrowPathIcon className="w-12 h-12 mb-3" />
@@ -577,6 +745,51 @@ const EmailCleaner: React.FC<EmailCleanerProps> = ({ showToast }) => {
             </div>
         </div>
       </div>
+
+      <UploadLeadPromptModal
+        isOpen={pendingPrompt !== null}
+        onClose={() => setPendingPrompt(null)}
+        title={
+          pendingPrompt?.kind === 'file'
+            ? `Upload "${pendingPrompt.file.name}" Before Processing?`
+            : pendingPrompt?.kind === 'folder'
+            ? `Upload Folder (${pendingPrompt.files.length} files) Before Processing?`
+            : 'Upload Pasted Email Leads Before Cleaning?'
+        }
+        itemDescription={
+          pendingPrompt?.kind === 'file'
+            ? `${pendingPrompt.file.name} (${(pendingPrompt.file.size / 1024).toFixed(1)} KB)`
+            : pendingPrompt?.kind === 'folder'
+            ? `${pendingPrompt.files.length} files in selected folder`
+            : 'Pasted lead list ready to clean'
+        }
+        uploadButtonLabel={pendingPrompt?.kind === 'run' ? 'Yes, Upload & Clean on Server' : 'Yes, Upload & Prepare'}
+        localButtonLabel={pendingPrompt?.kind === 'run' ? 'No, Clean Without Saving to DB' : 'Load Locally Only (No DB Save)'}
+        onConfirmUpload={async ({ clearPreviousDb }) => {
+          const current = pendingPrompt;
+          setPendingPrompt(null);
+          if (!current) return;
+          if (current.kind === 'file') {
+            await executeFileUpload(current.file, true, clearPreviousDb);
+          } else if (current.kind === 'folder') {
+            await executeFolderLoad(current.files, true, clearPreviousDb);
+          } else {
+            await executeCleanRun({ uploadFirst: true, clearPreviousDb, ephemeral: false });
+          }
+        }}
+        onConfirmLocalOnly={async ({ clearPreviousDb }) => {
+          const current = pendingPrompt;
+          setPendingPrompt(null);
+          if (!current) return;
+          if (current.kind === 'file') {
+            await executeFileUpload(current.file, false, clearPreviousDb);
+          } else if (current.kind === 'folder') {
+            await executeFolderLoad(current.files, false, clearPreviousDb);
+          } else {
+            await executeCleanRun({ uploadFirst: false, clearPreviousDb, ephemeral: true });
+          }
+        }}
+      />
     </div>
   );
 };

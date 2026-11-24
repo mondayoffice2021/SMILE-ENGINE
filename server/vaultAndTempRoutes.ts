@@ -2,7 +2,7 @@ import fs from 'fs';
 import path from 'path';
 import multer from 'multer';
 import type express from 'express';
-import { dbSecretVault, dbTempStorage, dbCloudFiles, dbCheckpoints, TEMP_STORAGE_DIR, CLOUD_FILES_DIR } from './db';
+import { dbSecretVault, dbTempStorage, dbCloudFiles, dbCheckpoints, dbMaintenance, TEMP_STORAGE_DIR, CLOUD_FILES_DIR } from './db';
 import type { AuthRequest } from './auth';
 
 // Multer storage for zero-RAM cloud temporary uploads
@@ -207,6 +207,11 @@ export function registerVaultAndTempRoutes(app: express.Application) {
       const diskFilePath = req.file.path;
       const sourceTab = req.body?.sourceTab || 'global';
       const userId = req.user?.id || 'anonymous';
+      const clearPreviousDb = req.body?.clearPreviousDb === true || req.body?.clearPreviousDb === 'true';
+
+      if (clearPreviousDb) {
+        dbMaintenance.clearLeadDatabase({ excludeDiskPath: diskFilePath });
+      }
 
       const record = await dbCloudFiles.registerCloudFile(originalName, diskFilePath, sourceTab, userId);
 
@@ -220,12 +225,16 @@ export function registerVaultAndTempRoutes(app: express.Application) {
     }
   });
 
-  // Auto-upload pasted text / folder-extracted list to persistent Cloud File Hub
+  // Upload pasted text / folder-extracted list to persistent Cloud File Hub
   app.post('/api/cloud-files/upload-text', async (req: AuthRequest, res) => {
     try {
-      const { content, filename, sourceTab } = req.body || {};
+      const { content, filename, sourceTab, clearPreviousDb } = req.body || {};
       if (typeof content !== 'string' || !content.trim()) {
         return res.status(400).json({ error: 'Text content is required' });
+      }
+
+      if (clearPreviousDb === true || clearPreviousDb === 'true') {
+        dbMaintenance.clearLeadDatabase();
       }
 
       const originalName = (typeof filename === 'string' && filename.trim())
@@ -369,6 +378,27 @@ export function registerVaultAndTempRoutes(app: express.Application) {
       res.json({ success: deleted });
     } catch (err: any) {
       res.status(500).json({ error: err?.message || 'Failed to clear checkpoint' });
+    }
+  });
+
+  // --- Server Storage & Database Cleanup Routes (Save Space) ---
+
+  app.get('/api/storage/stats', (_req, res) => {
+    try {
+      const stats = dbMaintenance.getStorageStats();
+      res.json({ success: true, stats });
+    } catch (err: any) {
+      res.status(500).json({ error: err?.message || 'Failed to read storage stats' });
+    }
+  });
+
+  app.post('/api/storage/clear', (req, res) => {
+    try {
+      const keepFileId = typeof req.body?.keepFileId === 'string' ? req.body.keepFileId : undefined;
+      const result = dbMaintenance.clearLeadDatabase({ keepFileId });
+      res.json({ success: true, ...result });
+    } catch (err: any) {
+      res.status(500).json({ error: err?.message || 'Failed to clear lead database' });
     }
   });
 }

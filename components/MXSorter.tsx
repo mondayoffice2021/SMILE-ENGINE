@@ -41,8 +41,16 @@ import { uploadFileToCloudTemp, deleteCloudTempFile, fetchLinesFromCloudTemp } f
 import { CloudFileHubBar } from './CloudFileHubBar';
 import { SessionRecoveryBanner } from './SessionRecoveryBanner';
 import { saveSessionCheckpoint, clearSessionCheckpoint, type SessionCheckpoint } from '../services/checkpointClient';
-import { uploadToCloudFiles, uploadTextToCloudFiles, type CloudFileRecord } from '../services/cloudFilesClient';
+import {
+  uploadToCloudFiles,
+  uploadTextToCloudFiles,
+  deleteCloudFile,
+  clearServerDatabase,
+  type CloudFileRecord
+} from '../services/cloudFilesClient';
 import { runServerProcessUntilDone, pauseServerProcess, stopServerProcess } from '../services/serverProcessClient';
+import { getLeadStoragePreferences } from '../services/leadStoragePreferences';
+import { UploadLeadPromptModal } from './UploadLeadPromptModal';
 
 interface MXSorterProps {
   showToast: (msg: string) => void;
@@ -153,32 +161,12 @@ const MXSorter: React.FC<MXSorterProps> = ({
   const [tempFileId, setTempFileId] = useState<string | null>(null);
   const [tempFilename, setTempFilename] = useState<string | null>(null);
   const activeTaskIdRef = useRef<string | null>(null);
-  const lastUploadedTextRef = useRef<string>('');
 
-  // Auto-upload pasted emails/domains to persistent server disk so MX sorting runs directly on server
-  useEffect(() => {
-    if (isLargeFileMode || isProcessing) return;
-    const trimmed = inputText.trim();
-    if (!trimmed || trimmed === lastUploadedTextRef.current) return;
-    if (!trimmed.includes('@') && !trimmed.includes('.')) return;
-
-    const timer = setTimeout(async () => {
-      try {
-        lastUploadedTextRef.current = trimmed;
-        const record = await uploadTextToCloudFiles(
-          trimmed,
-          'mx-sorter',
-          `mx_paste_${new Date().toISOString().slice(0, 10)}.txt`
-        );
-        setTempFileId(record.id);
-        setTempFilename(record.originalName);
-      } catch {
-        // Silent fallback on start
-      }
-    }, 700);
-
-    return () => clearTimeout(timer);
-  }, [inputText, isLargeFileMode, isProcessing]);
+  type MxPendingPrompt =
+    | { kind: 'file'; file: File }
+    | { kind: 'folder'; files: File[]; folderName?: string }
+    | { kind: 'run' };
+  const [pendingPrompt, setPendingPrompt] = useState<MxPendingPrompt | null>(null);
 
   // Results Filter & Multi-Category Email Server Compose State
   const [selectedCategory, setSelectedCategory] = useState<string>('all');
@@ -524,68 +512,113 @@ const MXSorter: React.FC<MXSorterProps> = ({
     }
   };
 
-  // Handle uploaded file (Excel .xlsx/.xls, CSV .csv/.cvs, TXT .txt)
-  const processUploadedFile = async (file: File) => {
+  const executeFileUpload = async (file: File, shouldUploadToServer: boolean, clearPreviousDb: boolean) => {
     setIsReadingFile(true);
-    setStatusText(`Uploading ${file.name} to Cloud Server Repository...`);
+    setStatusText(shouldUploadToServer ? `Uploading ${file.name} to Cloud Server Repository...` : `Reading ${file.name} locally...`);
     try {
-      // Automatically upload to persistent Cloud File Hub
-      const cloudRes = await uploadToCloudFiles(file, 'mx-sorter', (pct) => {
-        setStatusText(`Uploading ${file.name} to Cloud Server Repository (${pct}%)...`);
-      });
+      if (shouldUploadToServer) {
+        const cloudRes = await uploadToCloudFiles(
+          file,
+          'mx-sorter',
+          (pct) => setStatusText(`Uploading ${file.name} to Cloud Server Repository (${pct}%)...`),
+          clearPreviousDb
+        );
 
-      setTempFileId(cloudRes.id);
-      setTempFilename(cloudRes.originalName);
-      setIsLargeFileMode(true);
-      rawFileContent.current = null;
-      setUploadedFile(null);
-      setUploadedFolder(null);
-
-      setInputText(
-        `[CLOUD FILE STORED: ${cloudRes.originalName}]\n` +
-        `Status: Auto-Saved on Cloud Server Repository (Shared Across All Tabs • Zero Browser RAM)\n` +
-        `File Size: ${cloudRes.sizeFormatted} | Total Records: ${cloudRes.totalLines.toLocaleString()}\n\n` +
-        `Preview (first 10 items):\n` +
-        `${cloudRes.previewLines.slice(0, 10).join('\n')}\n` +
-        `...plus ${(Math.max(0, cloudRes.totalLines - 10)).toLocaleString()} more lines ready for instant processing!\n\n` +
-        `Ready to analyze MX records!`
-      );
-      showToast(`Auto-uploaded ${cloudRes.originalName} (${cloudRes.sizeFormatted}, ${cloudRes.totalLines.toLocaleString()} records) to Cloud Server! Usable in all tabs.`);
-    } catch (err: any) {
-      console.warn("Cloud upload fallback to local file reader:", err);
-      try {
-        const extracted = await extractTargetsForMXFromFile(file, (stats) => {
-          setStatusText(stats.status || `Reading ${file.name} (${stats.percent}%)...`);
-        });
-        if (extracted.items.length === 0) {
-          showToast(`No email addresses or domain names found in ${file.name}.`);
-          return;
-        }
-
-        setUploadedFile(extracted);
+        setTempFileId(cloudRes.id);
+        setTempFilename(cloudRes.originalName);
+        setIsLargeFileMode(true);
+        rawFileContent.current = null;
+        setUploadedFile(null);
         setUploadedFolder(null);
 
-        const isLarge = file.size > 80 * 1024 || extracted.items.length > 400;
-        setIsLargeFileMode(isLarge);
+        setInputText(
+          `[CLOUD FILE STORED: ${cloudRes.originalName}]\n` +
+          `Status: Saved on Cloud Server Repository (Shared Across All Tabs • Zero Browser RAM)\n` +
+          `File Size: ${cloudRes.sizeFormatted} | Total Records: ${cloudRes.totalLines.toLocaleString()}\n\n` +
+          `Preview (first 10 items):\n` +
+          `${cloudRes.previewLines.slice(0, 10).join('\n')}\n` +
+          `...plus ${(Math.max(0, cloudRes.totalLines - 10)).toLocaleString()} more lines ready for instant processing!\n\n` +
+          `Ready to analyze MX records!`
+        );
+        showToast(`Uploaded ${cloudRes.originalName} (${cloudRes.sizeFormatted}, ${cloudRes.totalLines.toLocaleString()} records) to Cloud Server!`);
+        return;
+      }
 
-        if (isLarge) {
-          rawFileContent.current = extracted.items.join('\n');
-          setInputText(
-            `[LOADED: ${file.name}]\n` +
-            `Format: ${extracted.fileType.toUpperCase()} | Size: ${formatBytes(file.size)}\n` +
-            `Targets Found: ${extracted.totalUnique.toLocaleString()} (${extracted.emailsCount.toLocaleString()} emails, ${extracted.domainsCount.toLocaleString()} domains)\n\n` +
-            `Preview (first 10 items):\n${extracted.items.slice(0, 10).join('\n')}\n` +
-            `...plus ${(extracted.items.length - 10).toLocaleString()} more items.\n\n` +
-            `Ready to analyze MX records!`
-          );
-        } else {
-          rawFileContent.current = null;
-          setInputText(extracted.items.join('\n'));
+      if (clearPreviousDb) {
+        await clearServerDatabase();
+      }
+      setTempFileId(null);
+      setTempFilename(null);
+
+      const extracted = await extractTargetsForMXFromFile(file, (stats) => {
+        setStatusText(stats.status || `Reading ${file.name} (${stats.percent}%)...`);
+      });
+      if (extracted.items.length === 0) {
+        showToast(`No email addresses or domain names found in ${file.name}.`);
+        return;
+      }
+
+      setUploadedFile(extracted);
+      setUploadedFolder(null);
+
+      const isLarge = file.size > 80 * 1024 || extracted.items.length > 400;
+      setIsLargeFileMode(isLarge);
+
+      if (isLarge) {
+        rawFileContent.current = extracted.items.join('\n');
+        setInputText(
+          `[LOCAL FILE LOADED: ${file.name}]\n` +
+          `Format: ${extracted.fileType.toUpperCase()} | Size: ${formatBytes(file.size)} (Not saved in DB)\n` +
+          `Targets Found: ${extracted.totalUnique.toLocaleString()} (${extracted.emailsCount.toLocaleString()} emails, ${extracted.domainsCount.toLocaleString()} domains)\n\n` +
+          `Preview (first 10 items):\n${extracted.items.slice(0, 10).join('\n')}\n` +
+          `...plus ${(extracted.items.length - 10).toLocaleString()} more items.\n\n` +
+          `Ready to analyze MX records!`
+        );
+      } else {
+        rawFileContent.current = null;
+        setInputText(extracted.items.join('\n'));
+      }
+
+      showToast(`Loaded ${extracted.totalUnique.toLocaleString()} targets locally from ${file.name} (not saved to DB).`);
+    } catch (err: any) {
+      if (shouldUploadToServer) {
+        console.warn("Cloud upload fallback to local file reader:", err);
+        try {
+          const extracted = await extractTargetsForMXFromFile(file, (stats) => {
+            setStatusText(stats.status || `Reading ${file.name} (${stats.percent}%)...`);
+          });
+          if (extracted.items.length === 0) {
+            showToast(`No email addresses or domain names found in ${file.name}.`);
+            return;
+          }
+
+          setUploadedFile(extracted);
+          setUploadedFolder(null);
+
+          const isLarge = file.size > 80 * 1024 || extracted.items.length > 400;
+          setIsLargeFileMode(isLarge);
+
+          if (isLarge) {
+            rawFileContent.current = extracted.items.join('\n');
+            setInputText(
+              `[LOADED: ${file.name}]\n` +
+              `Format: ${extracted.fileType.toUpperCase()} | Size: ${formatBytes(file.size)}\n` +
+              `Targets Found: ${extracted.totalUnique.toLocaleString()} (${extracted.emailsCount.toLocaleString()} emails, ${extracted.domainsCount.toLocaleString()} domains)\n\n` +
+              `Preview (first 10 items):\n${extracted.items.slice(0, 10).join('\n')}\n` +
+              `...plus ${(extracted.items.length - 10).toLocaleString()} more items.\n\n` +
+              `Ready to analyze MX records!`
+            );
+          } else {
+            rawFileContent.current = null;
+            setInputText(extracted.items.join('\n'));
+          }
+
+          showToast(`Loaded ${extracted.totalUnique.toLocaleString()} targets from ${file.name}`);
+        } catch (innerErr: any) {
+          showToast(innerErr?.message || `Failed to process ${file.name}`);
         }
-
-        showToast(`Loaded ${extracted.totalUnique.toLocaleString()} targets from ${file.name}`);
-      } catch (innerErr: any) {
-        showToast(innerErr?.message || `Failed to process ${file.name}`);
+      } else {
+        showToast(err?.message || `Failed to process ${file.name}`);
       }
     } finally {
       setIsReadingFile(false);
@@ -594,13 +627,22 @@ const MXSorter: React.FC<MXSorterProps> = ({
     }
   };
 
-  // Process all files within a selected or dropped folder
-  const processFolderFiles = async (filesList: File[], defaultFolderName?: string) => {
-    if (!filesList || filesList.length === 0) {
-      showToast("No files found in selected folder.");
-      return;
+  // Handle uploaded file (Excel .xlsx/.xls, CSV .csv/.cvs, TXT .txt)
+  const processUploadedFile = async (file: File) => {
+    const prefs = getLeadStoragePreferences();
+    if (prefs.askBeforeUpload) {
+      setPendingPrompt({ kind: 'file', file });
+    } else {
+      await executeFileUpload(file, true, prefs.autoClearDbOnNewRun);
     }
+  };
 
+  const executeFolderLoad = async (
+    filesList: File[],
+    defaultFolderName: string | undefined,
+    shouldUploadToServer: boolean,
+    clearPreviousDb: boolean
+  ) => {
     let inferredFolderName = defaultFolderName;
     if (!inferredFolderName) {
       const sampleWithRelPath = filesList.find(f => (f as any).webkitRelativePath);
@@ -613,7 +655,7 @@ const MXSorter: React.FC<MXSorterProps> = ({
     setIsScanningFolder(true);
     setStatusText(`Scanning folder "${folderName}" (${filesList.length} files)...`);
     setFolderScanProgress({ current: 0, total: filesList.length, emailsCount: 0, currentFileName: 'Initializing...' });
-    
+
     abortFolderScanRef.current = new AbortController();
 
     try {
@@ -639,18 +681,31 @@ const MXSorter: React.FC<MXSorterProps> = ({
       const isLarge = result.totalSize > 150 * 1024 || result.items.length > 500;
       setIsLargeFileMode(isLarge);
 
-      // Auto-upload folder targets to persistent server disk for instant server MX resolution
-      try {
-        setStatusText(`Auto-uploading ${result.items.length.toLocaleString()} targets to Cloud Server...`);
-        const cloudRecord = await uploadTextToCloudFiles(
-          combinedText,
-          'mx-sorter',
-          `${result.folderName.replace(/[^a-zA-Z0-9._-]/g, '_')}.txt`
-        );
-        setTempFileId(cloudRecord.id);
-        setTempFilename(cloudRecord.originalName);
-      } catch {
-        // Fallback to local memory if offline
+      if (shouldUploadToServer) {
+        try {
+          setStatusText(
+            clearPreviousDb
+              ? `Clearing old DB & uploading ${result.items.length.toLocaleString()} targets to Cloud Server...`
+              : `Uploading ${result.items.length.toLocaleString()} targets to Cloud Server...`
+          );
+          const cloudRecord = await uploadTextToCloudFiles(
+            combinedText,
+            'mx-sorter',
+            `${result.folderName.replace(/[^a-zA-Z0-9._-]/g, '_')}.txt`,
+            clearPreviousDb
+          );
+          setTempFileId(cloudRecord.id);
+          setTempFilename(cloudRecord.originalName);
+        } catch {
+          setTempFileId(null);
+          setTempFilename(null);
+        }
+      } else {
+        if (clearPreviousDb) {
+          await clearServerDatabase();
+        }
+        setTempFileId(null);
+        setTempFilename(null);
       }
 
       if (isLarge) {
@@ -658,19 +713,22 @@ const MXSorter: React.FC<MXSorterProps> = ({
         setInputText(
           `[LOADED FOLDER: ${result.folderName}]\n` +
           `Files Scanned: ${result.totalFiles.toLocaleString()} (${result.filesWithTargets.toLocaleString()} files with contacts)\n` +
-          `Total Size: ${formatBytes(result.totalSize)}\n` +
+          `Total Size: ${formatBytes(result.totalSize)} | Storage: ${shouldUploadToServer ? 'Saved to Server DB' : 'Local Memory Only'}\n` +
           `Extracted Targets: ${result.totalUnique.toLocaleString()} (${result.emailsCount.toLocaleString()} emails, ${result.domainsCount.toLocaleString()} domains)\n\n` +
           `Preview (first 10 items):\n${result.items.slice(0, 10).join('\n')}\n` +
           `...plus ${(result.items.length - 10).toLocaleString()} more items from folder.\n\n` +
-          `Ready to analyze MX records on server!`
+          `Ready to analyze MX records!`
         );
       } else {
         rawFileContent.current = null;
-        lastUploadedTextRef.current = combinedText.trim();
         setInputText(combinedText);
       }
 
-      showToast(`Extracted & uploaded ${result.emailsCount.toLocaleString()} emails from folder "${result.folderName}" to server!`);
+      showToast(
+        shouldUploadToServer
+          ? `Extracted & uploaded ${result.emailsCount.toLocaleString()} emails from folder "${result.folderName}" to server!`
+          : `Loaded ${result.emailsCount.toLocaleString()} emails from folder locally (not saved to DB).`
+      );
     } catch (err: any) {
       console.error("Error processing folder:", err);
       showToast(err?.message || `Failed to process folder "${folderName}".`);
@@ -682,8 +740,24 @@ const MXSorter: React.FC<MXSorterProps> = ({
     }
   };
 
+  // Process all files within a selected or dropped folder
+  const processFolderFiles = async (filesList: File[], defaultFolderName?: string) => {
+    if (!filesList || filesList.length === 0) {
+      showToast("No files found in selected folder.");
+      return;
+    }
+
+    const prefs = getLeadStoragePreferences();
+    if (prefs.askBeforeUpload) {
+      setPendingPrompt({ kind: 'folder', files: filesList, folderName: defaultFolderName });
+    } else {
+      await executeFolderLoad(filesList, defaultFolderName, true, prefs.autoClearDbOnNewRun);
+    }
+  };
+
   const handleFileInputChange = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
+    if (fileInputRef.current) fileInputRef.current.value = '';
     if (file) {
       await processUploadedFile(file);
     }
@@ -691,6 +765,7 @@ const MXSorter: React.FC<MXSorterProps> = ({
 
   const handleFolderInputChange = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const files = e.target.files ? (Array.from(e.target.files) as File[]) : [];
+    if (folderInputRef.current) folderInputRef.current.value = '';
     if (files.length > 0) {
       await processFolderFiles(files);
     }
@@ -833,7 +908,7 @@ const MXSorter: React.FC<MXSorterProps> = ({
     return 'Private / Custom Server';
   };
 
-  // Core MX Analysis Runner — Auto-uploads to server if needed & runs direct server-side disk MX processing
+  // Core MX Analysis Runner — Prompts before uploading if configured, supports ephemeral & DB clearing
   const processEmails = async () => {
     const contentToProcess = isLargeFileMode && rawFileContent.current
       ? rawFileContent.current
@@ -843,6 +918,25 @@ const MXSorter: React.FC<MXSorterProps> = ({
       showToast("Please enter emails or upload an Excel, CSV, or TXT file.");
       return;
     }
+
+    const persistentFileId = tempFileId && !tempFileId.startsWith('tmp_') ? tempFileId : null;
+    const prefs = getLeadStoragePreferences();
+    if (!persistentFileId && prefs.askBeforeUpload) {
+      setPendingPrompt({ kind: 'run' });
+      return;
+    }
+
+    await executeMxRun({
+      uploadFirst: !persistentFileId,
+      clearPreviousDb: prefs.autoClearDbOnNewRun,
+      ephemeral: false
+    });
+  };
+
+  const executeMxRun = async (runOpts: { uploadFirst: boolean; clearPreviousDb: boolean; ephemeral: boolean }) => {
+    const contentToProcess = isLargeFileMode && rawFileContent.current
+      ? rawFileContent.current
+      : inputText;
 
     // Primary ultra-fast Server Disk Processing Path
     try {
@@ -855,10 +949,26 @@ const MXSorter: React.FC<MXSorterProps> = ({
       setSearchQuery('');
       setViewMode('clean-consolidated');
       setProgress({ current: 0, total: 100 });
-      setStatusText("Auto-uploading & running high-speed MX analysis on server...");
+      setStatusText(
+        runOpts.ephemeral
+          ? "Running high-speed MX analysis on server (without saving lead to DB)..."
+          : "Uploading & running high-speed MX analysis on server..."
+      );
 
       const rawFallback = rawFileContent.current || (!isLargeFileMode ? contentToProcess : undefined);
-      const persistentFileId = tempFileId && !tempFileId.startsWith('tmp_') ? tempFileId : undefined;
+      let persistentFileId = tempFileId && !tempFileId.startsWith('tmp_') ? tempFileId : undefined;
+
+      if (runOpts.uploadFirst && !persistentFileId && rawFallback?.trim()) {
+        const record = await uploadTextToCloudFiles(
+          rawFallback,
+          'mx-sorter',
+          `mx_paste_${new Date().toISOString().slice(0, 10)}.txt`,
+          runOpts.clearPreviousDb
+        );
+        persistentFileId = record.id;
+        setTempFileId(record.id);
+        setTempFilename(record.originalName);
+      }
 
       const finishedTask = await runServerProcessUntilDone<{
         groups: MXGroup[];
@@ -874,13 +984,15 @@ const MXSorter: React.FC<MXSorterProps> = ({
           sourceTab: 'mx-sorter',
           options: {
             enableAutoClean,
-            cleanFilterConfig
+            cleanFilterConfig,
+            clearPreviousDb: runOpts.clearPreviousDb && !runOpts.uploadFirst,
+            ephemeral: runOpts.ephemeral
           }
         },
         {
           onTaskCreated: (task) => {
             activeTaskIdRef.current = task.id;
-            if (task.fileId && task.fileId !== tempFileId) {
+            if (task.fileId && task.fileId !== tempFileId && !runOpts.ephemeral) {
               setTempFileId(task.fileId);
               setTempFilename(task.filename);
             }
@@ -906,6 +1018,7 @@ const MXSorter: React.FC<MXSorterProps> = ({
       setCleanConsolidatedList(consolidated);
       setCleanStats(srvCleanStats);
       setExcludedItems(srvExcluded);
+      window.dispatchEvent(new CustomEvent('smile-storage-updated'));
 
       if (enableAutoClean && consolidated.length === 0 && srvExcluded.length > 0) {
         setViewMode('excluded');
@@ -1592,6 +1705,10 @@ const MXSorter: React.FC<MXSorterProps> = ({
         activeFileId={tempFileId}
         activeFileName={tempFilename}
         onSelectFile={handleSelectCloudFile}
+        onDatabaseCleared={() => {
+          setTempFileId(null);
+          setTempFilename(null);
+        }}
         showToast={showToast}
       />
 
@@ -2791,6 +2908,24 @@ const MXSorter: React.FC<MXSorterProps> = ({
         autoDownloaded={wasAutoDownloaded}
         onDownloadZip={handleExportZip}
         onOpenSecretVault={handleOpenSecretVaultSave}
+        uploadedFileId={tempFileId}
+        uploadedFileName={tempFilename}
+        onDeleteUploadedLead={async () => {
+          if (tempFileId && !tempFileId.startsWith('tmp_')) {
+            await deleteCloudFile(tempFileId);
+          } else if (tempFileId) {
+            await deleteCloudTempFile(tempFileId);
+          }
+          setTempFileId(null);
+          setTempFilename(null);
+          clearSessionCheckpoint('mx-sorter');
+        }}
+        onDatabaseCleared={() => {
+          setTempFileId(null);
+          setTempFilename(null);
+          clearSessionCheckpoint('mx-sorter');
+        }}
+        showToast={showToast}
       />
 
       {/* Secret Cloud Vault Modal */}
@@ -2812,6 +2947,51 @@ const MXSorter: React.FC<MXSorterProps> = ({
           } else if (Array.isArray(data)) {
             setInputText(data.join('\n'));
             showToast(`Loaded "${vaultName}" from Secret Cloud Vault into Input!`);
+          }
+        }}
+      />
+
+      <UploadLeadPromptModal
+        isOpen={pendingPrompt !== null}
+        onClose={() => setPendingPrompt(null)}
+        title={
+          pendingPrompt?.kind === 'file'
+            ? `Upload "${pendingPrompt.file.name}" Before Processing?`
+            : pendingPrompt?.kind === 'folder'
+            ? `Upload Folder (${pendingPrompt.files.length} files) Before Processing?`
+            : 'Upload Email Leads Before MX Sorting?'
+        }
+        itemDescription={
+          pendingPrompt?.kind === 'file'
+            ? `${pendingPrompt.file.name} (${(pendingPrompt.file.size / 1024).toFixed(1)} KB)`
+            : pendingPrompt?.kind === 'folder'
+            ? `${pendingPrompt.files.length} files in selected folder`
+            : 'Pasted target list ready for MX sorting'
+        }
+        uploadButtonLabel={pendingPrompt?.kind === 'run' ? 'Yes, Upload & Sort by MX' : 'Yes, Upload & Prepare'}
+        localButtonLabel={pendingPrompt?.kind === 'run' ? 'No, Sort Without Saving to DB' : 'Load Locally Only (No DB Save)'}
+        onConfirmUpload={async ({ clearPreviousDb }) => {
+          const current = pendingPrompt;
+          setPendingPrompt(null);
+          if (!current) return;
+          if (current.kind === 'file') {
+            await executeFileUpload(current.file, true, clearPreviousDb);
+          } else if (current.kind === 'folder') {
+            await executeFolderLoad(current.files, current.folderName, true, clearPreviousDb);
+          } else {
+            await executeMxRun({ uploadFirst: true, clearPreviousDb, ephemeral: false });
+          }
+        }}
+        onConfirmLocalOnly={async ({ clearPreviousDb }) => {
+          const current = pendingPrompt;
+          setPendingPrompt(null);
+          if (!current) return;
+          if (current.kind === 'file') {
+            await executeFileUpload(current.file, false, clearPreviousDb);
+          } else if (current.kind === 'folder') {
+            await executeFolderLoad(current.files, current.folderName, false, clearPreviousDb);
+          } else {
+            await executeMxRun({ uploadFirst: false, clearPreviousDb, ephemeral: true });
           }
         }}
       />

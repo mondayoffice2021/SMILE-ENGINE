@@ -40,8 +40,16 @@ import { uploadFileToCloudTemp, deleteCloudTempFile, fetchLinesFromCloudTemp } f
 import { CloudFileHubBar } from './CloudFileHubBar';
 import { SessionRecoveryBanner } from './SessionRecoveryBanner';
 import { saveSessionCheckpoint, clearSessionCheckpoint, type SessionCheckpoint } from '../services/checkpointClient';
-import { uploadToCloudFiles, uploadTextToCloudFiles, type CloudFileRecord } from '../services/cloudFilesClient';
+import {
+  uploadToCloudFiles,
+  uploadTextToCloudFiles,
+  deleteCloudFile,
+  clearServerDatabase,
+  type CloudFileRecord
+} from '../services/cloudFilesClient';
 import { runServerProcessUntilDone, pauseServerProcess, stopServerProcess } from '../services/serverProcessClient';
+import { getLeadStoragePreferences } from '../services/leadStoragePreferences';
+import { UploadLeadPromptModal } from './UploadLeadPromptModal';
 
 interface EmailSorterProps {
   showToast: (msg: string) => void;
@@ -117,31 +125,12 @@ const EmailSorter: React.FC<EmailSorterProps> = ({
   const [tempFileId, setTempFileId] = useState<string | null>(null);
   const [tempFilename, setTempFilename] = useState<string | null>(null);
   const activeTaskIdRef = useRef<string | null>(null);
-  const lastUploadedTextRef = useRef<string>('');
 
-  // Auto-upload pasted emails to persistent server disk so Country Sorting runs directly on server
-  useEffect(() => {
-    if (largeFileMode || isProcessing) return;
-    const trimmed = inputText.trim();
-    if (!trimmed || trimmed === lastUploadedTextRef.current || !trimmed.includes('@')) return;
-
-    const timer = setTimeout(async () => {
-      try {
-        lastUploadedTextRef.current = trimmed;
-        const record = await uploadTextToCloudFiles(
-          trimmed,
-          'country-sorter',
-          `country_paste_${new Date().toISOString().slice(0, 10)}.txt`
-        );
-        setTempFileId(record.id);
-        setTempFilename(record.originalName);
-      } catch {
-        // Fallback smoothly on Sort start
-      }
-    }, 700);
-
-    return () => clearTimeout(timer);
-  }, [inputText, largeFileMode, isProcessing]);
+  type CountryPendingPrompt =
+    | { kind: 'file'; file: File }
+    | { kind: 'folder'; files: File[] }
+    | { kind: 'run' };
+  const [pendingPrompt, setPendingPrompt] = useState<CountryPendingPrompt | null>(null);
 
   // Multi-Category Selection for Country Categories (Send all or remove unwanted)
   const [selectedCountryCategories, setSelectedCountryCategories] = useState<string[]>([]);
@@ -260,54 +249,86 @@ const EmailSorter: React.FC<EmailSorterProps> = ({
     }
   }, [initialEmails]);
 
-  const handleFolderChange = async (event: React.ChangeEvent<HTMLInputElement>) => {
-    const files = event.target.files;
-    if (files && files.length > 0) {
-      setIsProcessing(true);
-      setStatusText(`Scanning folder (${files.length} files)...`);
-      try {
-        const { emails, fileCount } = await extractEmailsFromFiles(files, (curr, total, name) => {
-          setStatusText(`Reading ${curr}/${total}: ${name}`);
-        });
+  const executeFolderLoad = async (files: File[], shouldUploadToServer: boolean, clearPreviousDb: boolean) => {
+    setIsProcessing(true);
+    setStatusText(`Scanning folder (${files.length} files)...`);
+    try {
+      const { emails, fileCount } = await extractEmailsFromFiles(files, (curr, total, name) => {
+        setStatusText(`Reading ${curr}/${total}: ${name}`);
+      });
 
-        if (emails.length === 0) {
-          showToast("No email addresses found across files in selected folder.");
-        } else {
-          const joinedEmails = emails.join('\n');
-          const isLarge = emails.length > 800;
-          setLargeFileMode(isLarge);
-
-          // Auto-upload extracted folder leads to persistent server disk
-          try {
-            setStatusText(`Auto-uploading ${emails.length.toLocaleString()} emails to Cloud Server...`);
-            const cloudRecord = await uploadTextToCloudFiles(
-              joinedEmails,
-              'country-sorter',
-              `folder_${fileCount}_files_${new Date().toISOString().slice(0, 10)}.txt`
-            );
-            setTempFileId(cloudRecord.id);
-            setTempFilename(cloudRecord.originalName);
-          } catch {
-            // Fallback to local memory
-          }
-
-          if (isLarge) {
-            rawFileContent.current = joinedEmails;
-            setInputText(`[FOLDER EXTRACTED & AUTO-UPLOADED]\nFiles Scanned: ${fileCount}\nTotal Unique Emails Found: ${emails.length.toLocaleString()}\n\nPreview (first 10 emails):\n${emails.slice(0, 10).join('\n')}\n...plus ${(emails.length - 10).toLocaleString()} more emails stored safely on server.\n\nReady to sort!`);
-          } else {
-            rawFileContent.current = null;
-            lastUploadedTextRef.current = joinedEmails.trim();
-            setInputText(joinedEmails);
-          }
-          showToast(`Extracted & uploaded ${emails.length.toLocaleString()} emails from ${fileCount} files to server!`);
-        }
-      } catch (err: any) {
-        showToast(err.message || "Error reading folder files.");
-      } finally {
-        setIsProcessing(false);
-        setStatusText("Idle");
-        if (folderInputRef.current) folderInputRef.current.value = '';
+      if (emails.length === 0) {
+        showToast("No email addresses found across files in selected folder.");
+        return;
       }
+
+      const joinedEmails = emails.join('\n');
+      const isLarge = emails.length > 800;
+      setLargeFileMode(isLarge);
+
+      if (shouldUploadToServer) {
+        try {
+          setStatusText(
+            clearPreviousDb
+              ? `Clearing old DB & uploading ${emails.length.toLocaleString()} emails to Cloud Server...`
+              : `Uploading ${emails.length.toLocaleString()} emails to Cloud Server...`
+          );
+          const cloudRecord = await uploadTextToCloudFiles(
+            joinedEmails,
+            'country-sorter',
+            `folder_${fileCount}_files_${new Date().toISOString().slice(0, 10)}.txt`,
+            clearPreviousDb
+          );
+          setTempFileId(cloudRecord.id);
+          setTempFilename(cloudRecord.originalName);
+        } catch {
+          setTempFileId(null);
+          setTempFilename(null);
+        }
+      } else {
+        if (clearPreviousDb) {
+          await clearServerDatabase();
+        }
+        setTempFileId(null);
+        setTempFilename(null);
+      }
+
+      if (isLarge) {
+        rawFileContent.current = joinedEmails;
+        setInputText(
+          `[FOLDER LOADED (${shouldUploadToServer ? 'Uploaded to Server DB' : 'Local Memory Only'})]\n` +
+          `Files Scanned: ${fileCount}\nTotal Unique Emails Found: ${emails.length.toLocaleString()}\n\n` +
+          `Preview (first 10 emails):\n${emails.slice(0, 10).join('\n')}\n` +
+          `...plus ${(emails.length - 10).toLocaleString()} more emails.\n\nReady to sort!`
+        );
+      } else {
+        rawFileContent.current = null;
+        setInputText(joinedEmails);
+      }
+      showToast(
+        shouldUploadToServer
+          ? `Extracted & uploaded ${emails.length.toLocaleString()} emails from ${fileCount} files to server!`
+          : `Loaded ${emails.length.toLocaleString()} emails locally (not saved to DB).`
+      );
+    } catch (err: any) {
+      showToast(err.message || "Error reading folder files.");
+    } finally {
+      setIsProcessing(false);
+      setStatusText("Idle");
+      if (folderInputRef.current) folderInputRef.current.value = '';
+    }
+  };
+
+  const handleFolderChange = async (event: React.ChangeEvent<HTMLInputElement>) => {
+    const files = event.target.files ? (Array.from(event.target.files) as File[]) : [];
+    if (folderInputRef.current) folderInputRef.current.value = '';
+    if (files.length === 0) return;
+
+    const prefs = getLeadStoragePreferences();
+    if (prefs.askBeforeUpload) {
+      setPendingPrompt({ kind: 'folder', files });
+    } else {
+      await executeFolderLoad(files, true, prefs.autoClearDbOnNewRun);
     }
   };
 
@@ -483,16 +504,17 @@ const EmailSorter: React.FC<EmailSorterProps> = ({
     }
   };
 
-  const handleFileChange = async (event: React.ChangeEvent<HTMLInputElement>) => {
-    const file = event.target.files?.[0];
-    if (file) {
-      setIsProcessing(true);
-      setStatusText(`Uploading ${file.name} to Cloud Server Repository...`);
-      try {
-        // Automatically upload to persistent Cloud File Hub so it's available in all tabs
-        const cloudRes = await uploadToCloudFiles(file, 'country-sorter', (pct) => {
-          setStatusText(`Uploading ${file.name} to Cloud Server Repository (${pct}%)...`);
-        });
+  const executeFileUpload = async (file: File, shouldUploadToServer: boolean, clearPreviousDb: boolean) => {
+    setIsProcessing(true);
+    setStatusText(shouldUploadToServer ? `Uploading ${file.name} to Cloud Server Repository...` : `Reading ${file.name} locally...`);
+    try {
+      if (shouldUploadToServer) {
+        const cloudRes = await uploadToCloudFiles(
+          file,
+          'country-sorter',
+          (pct) => setStatusText(`Uploading ${file.name} to Cloud Server Repository (${pct}%)...`),
+          clearPreviousDb
+        );
 
         setTempFileId(cloudRes.id);
         setTempFilename(cloudRes.originalName);
@@ -501,15 +523,49 @@ const EmailSorter: React.FC<EmailSorterProps> = ({
 
         setInputText(
           `[CLOUD FILE STORED: ${cloudRes.originalName}]\n` +
-          `Status: Auto-Saved on Cloud Server Repository (Shared Across All Tabs • Zero Browser RAM)\n` +
+          `Status: Saved on Cloud Server Repository (Shared Across All Tabs • Zero Browser RAM)\n` +
           `File Size: ${cloudRes.sizeFormatted} | Total Records: ${cloudRes.totalLines.toLocaleString()}\n\n` +
           `Preview (first 10 items):\n` +
           `${cloudRes.previewLines.slice(0, 10).join('\n')}\n` +
           `...plus ${(Math.max(0, cloudRes.totalLines - 10)).toLocaleString()} more lines ready for instant processing!\n\n` +
           `Ready to sort by country!`
         );
-        showToast(`Auto-uploaded ${cloudRes.originalName} (${cloudRes.sizeFormatted}, ${cloudRes.totalLines.toLocaleString()} records) to Cloud Server! Usable in all tabs.`);
-      } catch (err: any) {
+        showToast(`Uploaded ${cloudRes.originalName} (${cloudRes.sizeFormatted}, ${cloudRes.totalLines.toLocaleString()} records) to Cloud Server!`);
+        return;
+      }
+
+      if (clearPreviousDb) {
+        await clearServerDatabase();
+      }
+      setTempFileId(null);
+      setTempFilename(null);
+
+      const emails = await extractEmailsFromFile(file, {
+        onProgress: (stats) => setStatusText(`Reading ${file.name} (${stats.percent}%)...`)
+      });
+      if (emails.length === 0) {
+        showToast("No emails found in the file.");
+      } else {
+        const isLarge = file.size > 100 * 1024 || emails.length > 800;
+        setLargeFileMode(isLarge);
+        if (isLarge) {
+          rawFileContent.current = emails.join('\n');
+          setInputText(
+            `[LOCAL FILE LOADED: ${file.name}]\n` +
+            `Total emails: ${emails.length.toLocaleString()}\n` +
+            `Size: ${(file.size / 1024).toFixed(1)} KB (Not saved in DB)\n\n` +
+            `Preview (first 10 emails):\n${emails.slice(0, 10).join('\n')}\n` +
+            `...plus ${(emails.length - 10).toLocaleString()} more emails stored safely in memory.\n\n` +
+            `Ready to sort by country!`
+          );
+        } else {
+          rawFileContent.current = null;
+          setInputText(emails.join('\n'));
+        }
+        showToast(`${emails.length.toLocaleString()} emails loaded locally (not saved to DB).`);
+      }
+    } catch (err: any) {
+      if (shouldUploadToServer) {
         console.warn("Cloud upload fallback to local reader:", err);
         try {
           const emails = await extractEmailsFromFile(file, {
@@ -539,11 +595,26 @@ const EmailSorter: React.FC<EmailSorterProps> = ({
         } catch (innerErr: any) {
           showToast(innerErr.message || "Error loading file.");
         }
-      } finally {
-        setIsProcessing(false);
-        setStatusText("Idle");
-        if (fileInputRef.current) fileInputRef.current.value = '';
+      } else {
+        showToast(err?.message || "Error loading file.");
       }
+    } finally {
+      setIsProcessing(false);
+      setStatusText("Idle");
+      if (fileInputRef.current) fileInputRef.current.value = '';
+    }
+  };
+
+  const handleFileChange = async (event: React.ChangeEvent<HTMLInputElement>) => {
+    const file = event.target.files?.[0];
+    if (fileInputRef.current) fileInputRef.current.value = '';
+    if (!file) return;
+
+    const prefs = getLeadStoragePreferences();
+    if (prefs.askBeforeUpload) {
+      setPendingPrompt({ kind: 'file', file });
+    } else {
+      await executeFileUpload(file, true, prefs.autoClearDbOnNewRun);
     }
   };
 
@@ -788,17 +859,50 @@ const EmailSorter: React.FC<EmailSorterProps> = ({
       return;
     }
 
+    const persistentFileId = tempFileId && !tempFileId.startsWith('tmp_') ? tempFileId : null;
+    const prefs = getLeadStoragePreferences();
+    if (!persistentFileId && prefs.askBeforeUpload) {
+      setPendingPrompt({ kind: 'run' });
+      return;
+    }
+
+    await executeCountryRun({
+      uploadFirst: !persistentFileId,
+      clearPreviousDb: prefs.autoClearDbOnNewRun,
+      ephemeral: false
+    });
+  };
+
+  const executeCountryRun = async (runOpts: { uploadFirst: boolean; clearPreviousDb: boolean; ephemeral: boolean }) => {
+    const contentToProcess = largeFileMode && rawFileContent.current ? rawFileContent.current : inputText;
+
     controlRef.current = { shouldStop: false, isPaused: false };
     setIsPaused(false);
     setIsProcessing(true);
     setSortedResults([]);
     setProgress({ current: 0, total: 100 });
-    setStatusText('Auto-uploading & running high-speed Country Sorter on server...');
+    setStatusText(
+      runOpts.ephemeral
+        ? 'Running high-speed Country Sorter on server (without saving lead to DB)...'
+        : 'Uploading & running high-speed Country Sorter on server...'
+    );
 
     // Primary ultra-fast Server Disk Processing Path
     try {
-      const persistentFileId = tempFileId && !tempFileId.startsWith('tmp_') ? tempFileId : undefined;
+      let persistentFileId = tempFileId && !tempFileId.startsWith('tmp_') ? tempFileId : undefined;
       const rawFallback = rawFileContent.current || (!largeFileMode ? contentToProcess : undefined);
+
+      if (runOpts.uploadFirst && !persistentFileId && rawFallback?.trim()) {
+        const record = await uploadTextToCloudFiles(
+          rawFallback,
+          'country-sorter',
+          `country_paste_${new Date().toISOString().slice(0, 10)}.txt`,
+          runOpts.clearPreviousDb
+        );
+        persistentFileId = record.id;
+        setTempFileId(record.id);
+        setTempFilename(record.originalName);
+      }
 
       const finishedTask = await runServerProcessUntilDone<{
         sortedResults: SortedGroup[];
@@ -815,13 +919,15 @@ const EmailSorter: React.FC<EmailSorterProps> = ({
             enableBusinessFilter,
             filterOptions,
             useOfflineMode,
-            enableDeepResolution
+            enableDeepResolution,
+            clearPreviousDb: runOpts.clearPreviousDb && !runOpts.uploadFirst,
+            ephemeral: runOpts.ephemeral
           }
         },
         {
           onTaskCreated: (task) => {
             activeTaskIdRef.current = task.id;
-            if (task.fileId && task.fileId !== tempFileId) {
+            if (task.fileId && task.fileId !== tempFileId && !runOpts.ephemeral) {
               setTempFileId(task.fileId);
               setTempFilename(task.filename);
             }
@@ -845,6 +951,7 @@ const EmailSorter: React.FC<EmailSorterProps> = ({
       setSortedResults(srvSorted);
       setDomainAuditMap(srvAudit);
       setFilterSummary(srvFilter);
+      window.dispatchEvent(new CustomEvent('smile-storage-updated'));
 
       if (srvSorted.length === 0 && srvFilter && srvFilter.excludedEmails.length > 0) {
         setResultsActiveTab('unwanted');
@@ -1299,6 +1406,10 @@ const EmailSorter: React.FC<EmailSorterProps> = ({
         activeFileId={tempFileId}
         activeFileName={tempFilename}
         onSelectFile={handleSelectCloudFile}
+        onDatabaseCleared={() => {
+          setTempFileId(null);
+          setTempFilename(null);
+        }}
         showToast={showToast}
       />
 
@@ -2589,6 +2700,24 @@ const EmailSorter: React.FC<EmailSorterProps> = ({
         autoDownloaded={wasAutoDownloaded}
         onDownloadZip={handleExportZip}
         onOpenSecretVault={handleOpenSecretVaultSave}
+        uploadedFileId={tempFileId}
+        uploadedFileName={tempFilename}
+        onDeleteUploadedLead={async () => {
+          if (tempFileId && !tempFileId.startsWith('tmp_')) {
+            await deleteCloudFile(tempFileId);
+          } else if (tempFileId) {
+            await deleteCloudTempFile(tempFileId);
+          }
+          setTempFileId(null);
+          setTempFilename(null);
+          clearSessionCheckpoint('country-sorter');
+        }}
+        onDatabaseCleared={() => {
+          setTempFileId(null);
+          setTempFilename(null);
+          clearSessionCheckpoint('country-sorter');
+        }}
+        showToast={showToast}
       />
 
       {/* Secret Cloud Vault Modal */}
@@ -2610,6 +2739,51 @@ const EmailSorter: React.FC<EmailSorterProps> = ({
           } else if (Array.isArray(data)) {
             setInputText(data.join('\n'));
             showToast(`Loaded "${vaultName}" from Secret Cloud Vault into Input!`);
+          }
+        }}
+      />
+
+      <UploadLeadPromptModal
+        isOpen={pendingPrompt !== null}
+        onClose={() => setPendingPrompt(null)}
+        title={
+          pendingPrompt?.kind === 'file'
+            ? `Upload "${pendingPrompt.file.name}" Before Processing?`
+            : pendingPrompt?.kind === 'folder'
+            ? `Upload Folder (${pendingPrompt.files.length} files) Before Processing?`
+            : 'Upload Email Leads Before Country Sorting?'
+        }
+        itemDescription={
+          pendingPrompt?.kind === 'file'
+            ? `${pendingPrompt.file.name} (${(pendingPrompt.file.size / 1024).toFixed(1)} KB)`
+            : pendingPrompt?.kind === 'folder'
+            ? `${pendingPrompt.files.length} files in selected folder`
+            : 'Pasted lead list ready for country sorting'
+        }
+        uploadButtonLabel={pendingPrompt?.kind === 'run' ? 'Yes, Upload & Sort by Country' : 'Yes, Upload & Prepare'}
+        localButtonLabel={pendingPrompt?.kind === 'run' ? 'No, Sort Without Saving to DB' : 'Load Locally Only (No DB Save)'}
+        onConfirmUpload={async ({ clearPreviousDb }) => {
+          const current = pendingPrompt;
+          setPendingPrompt(null);
+          if (!current) return;
+          if (current.kind === 'file') {
+            await executeFileUpload(current.file, true, clearPreviousDb);
+          } else if (current.kind === 'folder') {
+            await executeFolderLoad(current.files, true, clearPreviousDb);
+          } else {
+            await executeCountryRun({ uploadFirst: true, clearPreviousDb, ephemeral: false });
+          }
+        }}
+        onConfirmLocalOnly={async ({ clearPreviousDb }) => {
+          const current = pendingPrompt;
+          setPendingPrompt(null);
+          if (!current) return;
+          if (current.kind === 'file') {
+            await executeFileUpload(current.file, false, clearPreviousDb);
+          } else if (current.kind === 'folder') {
+            await executeFolderLoad(current.files, false, clearPreviousDb);
+          } else {
+            await executeCountryRun({ uploadFirst: false, clearPreviousDb, ephemeral: true });
           }
         }}
       />
