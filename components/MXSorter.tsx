@@ -31,6 +31,11 @@ import {
   type CleanFilterConfig,
   type CleanAndDeduplicateResult
 } from '../services/businessEmailFilter';
+import {
+  detectMxProvider,
+  getParentDomainIfSubdomain,
+  isGenericSelfHostedProvider
+} from '../services/mxProviderClassifier';
 import { CloudDbActionBar } from './CloudDbActionBar';
 import { serverApi, type UserProfile, type ServerLead } from '../services/serverApiClient';
 import { AutoDownloadBar } from './AutoDownloadBar';
@@ -48,9 +53,14 @@ import {
   clearServerDatabase,
   type CloudFileRecord
 } from '../services/cloudFilesClient';
-import { runServerProcessUntilDone, pauseServerProcess, stopServerProcess } from '../services/serverProcessClient';
-import { getLeadStoragePreferences } from '../services/leadStoragePreferences';
+import { runServerProcessUntilDone, pauseServerProcess, stopServerProcess, type LiveFeedEntry } from '../services/serverProcessClient';
+import {
+  getLeadStoragePreferences,
+  runPostProcessCloudCleanup,
+  runPostDownloadCloudCleanup
+} from '../services/leadStoragePreferences';
 import { UploadLeadPromptModal } from './UploadLeadPromptModal';
+import { LiveProcessFeedBanner } from './LiveProcessFeedBanner';
 
 interface MXSorterProps {
   showToast: (msg: string) => void;
@@ -67,33 +77,28 @@ interface MXGroup {
   emails: string[];
 }
 
-// Enterprise & Global MX Pattern Matching
-const MX_PATTERNS: { [key: string]: string[] } = {
-  'Google Workspace': ['google.com', 'googlemail.com', 'aspmx.l.google.com', 'l.google.com'],
-  'Microsoft 365': ['outlook.com', 'protection.outlook.com', 'hotmail.com', 'microsoft.com', 'office365.com', 'mail.protection.outlook.com'],
-  'Zoho Mail': ['zoho.com', 'zoho.eu', 'zoho.in'],
-  'Mimecast': ['mimecast.com'],
-  'Proofpoint': ['pphosted.com', 'ppe-hosted.com', 'proofpoint.com'],
-  'GoDaddy': ['secureserver.net'],
-  'Namecheap / PrivateEmail': ['registrar-servers.com', 'oxcs.net', 'privateemail.com'],
-  'Fastmail': ['fastmail.com', 'messagingengine.com'],
-  'ProtonMail': ['protonmail.ch', 'proton.me'],
-  'Yandex': ['yandex.net', 'yandex.com', 'yandex.ru'],
-  'Amazon SES / WorkMail': ['amazonses.com', 'awsapps.com'],
-  'Rackspace': ['emailsrvr.com'],
-  'OVHcloud': ['ovh.net', 'ovh.com', 'ovh.ca'],
-  'Mailgun': ['mailgun.org', 'mailgun.com'],
-  'SendGrid': ['sendgrid.net'],
-  'Brevo / Sendinblue': ['sendinblue.com', 'brevo.com'],
-  'Cisco IronPort': ['iphmx.com', 'ironport.com'],
-  'Barracuda': ['barracudanetworks.com', 'ess.barracuda.com'],
-  'Apple iCloud': ['icloud.com', 'apple.com']
-};
+type ProviderColorStyle = { bg: string; border: string; text: string; badge: string };
 
-const PROVIDER_COLORS: { [key: string]: { bg: string; border: string; text: string; badge: string } } = {
+const PROVIDER_COLORS: { [key: string]: ProviderColorStyle } = {
   'Google Workspace': { bg: 'bg-emerald-950/30', border: 'border-emerald-500/40', text: 'text-emerald-300', badge: 'bg-emerald-900/60 text-emerald-300 border-emerald-600/50' },
   'Microsoft 365': { bg: 'bg-blue-950/30', border: 'border-blue-500/40', text: 'text-blue-300', badge: 'bg-blue-900/60 text-blue-300 border-blue-600/50' },
+  'Microsoft Exchange / OWA': { bg: 'bg-sky-950/30', border: 'border-sky-500/40', text: 'text-sky-300', badge: 'bg-sky-900/60 text-sky-300 border-sky-600/50' },
   'Zoho Mail': { bg: 'bg-amber-950/30', border: 'border-amber-500/40', text: 'text-amber-300', badge: 'bg-amber-900/60 text-amber-300 border-amber-600/50' },
+  'Loopia': { bg: 'bg-red-950/30', border: 'border-red-500/40', text: 'text-red-300', badge: 'bg-red-900/60 text-red-300 border-red-600/50' },
+  'Loopia (Roundcube Webmail)': { bg: 'bg-red-950/30', border: 'border-red-500/40', text: 'text-red-300', badge: 'bg-red-900/60 text-red-300 border-red-600/50' },
+  'Roundcube Webmail': { bg: 'bg-cyan-950/30', border: 'border-cyan-500/40', text: 'text-cyan-300', badge: 'bg-cyan-900/60 text-cyan-300 border-cyan-600/50' },
+  'cPanel Webmail': { bg: 'bg-orange-950/30', border: 'border-orange-500/40', text: 'text-orange-300', badge: 'bg-orange-900/60 text-orange-300 border-orange-600/50' },
+  'cPanel / WHM': { bg: 'bg-orange-950/30', border: 'border-orange-500/40', text: 'text-orange-300', badge: 'bg-orange-900/60 text-orange-300 border-orange-600/50' },
+  'One.com': { bg: 'bg-lime-950/30', border: 'border-lime-500/40', text: 'text-lime-300', badge: 'bg-lime-900/60 text-lime-300 border-lime-600/50' },
+  'IONOS (1&1)': { bg: 'bg-blue-950/30', border: 'border-blue-400/40', text: 'text-blue-200', badge: 'bg-blue-900/60 text-blue-200 border-blue-500/50' },
+  'Strato': { bg: 'bg-amber-950/30', border: 'border-amber-500/40', text: 'text-amber-300', badge: 'bg-amber-900/60 text-amber-300 border-amber-600/50' },
+  'Hetzner': { bg: 'bg-rose-950/30', border: 'border-rose-500/40', text: 'text-rose-300', badge: 'bg-rose-900/60 text-rose-300 border-rose-600/50' },
+  'OVHcloud': { bg: 'bg-sky-950/30', border: 'border-sky-500/40', text: 'text-sky-300', badge: 'bg-sky-900/60 text-sky-300 border-sky-600/50' },
+  'Aruba.it': { bg: 'bg-fuchsia-950/30', border: 'border-fuchsia-500/40', text: 'text-fuchsia-300', badge: 'bg-fuchsia-900/60 text-fuchsia-300 border-fuchsia-600/50' },
+  'Hostinger': { bg: 'bg-purple-950/30', border: 'border-purple-500/40', text: 'text-purple-300', badge: 'bg-purple-900/60 text-purple-300 border-purple-600/50' },
+  'SiteGround': { bg: 'bg-teal-950/30', border: 'border-teal-500/40', text: 'text-teal-300', badge: 'bg-teal-900/60 text-teal-300 border-teal-600/50' },
+  'Cloudflare Email Routing': { bg: 'bg-orange-950/30', border: 'border-orange-500/40', text: 'text-orange-300', badge: 'bg-orange-900/60 text-orange-300 border-orange-600/50' },
+  'Zimbra': { bg: 'bg-sky-950/30', border: 'border-sky-500/40', text: 'text-sky-300', badge: 'bg-sky-900/60 text-sky-300 border-sky-600/50' },
   'Mimecast': { bg: 'bg-purple-950/30', border: 'border-purple-500/40', text: 'text-purple-300', badge: 'bg-purple-900/60 text-purple-300 border-purple-600/50' },
   'Proofpoint': { bg: 'bg-indigo-950/30', border: 'border-indigo-500/40', text: 'text-indigo-300', badge: 'bg-indigo-900/60 text-indigo-300 border-indigo-600/50' },
   'GoDaddy': { bg: 'bg-teal-950/30', border: 'border-teal-500/40', text: 'text-teal-300', badge: 'bg-teal-900/60 text-teal-300 border-teal-600/50' },
@@ -102,15 +107,40 @@ const PROVIDER_COLORS: { [key: string]: { bg: string; border: string; text: stri
   'ProtonMail': { bg: 'bg-violet-950/30', border: 'border-violet-500/40', text: 'text-violet-300', badge: 'bg-violet-900/60 text-violet-300 border-violet-600/50' },
   'Yandex': { bg: 'bg-red-950/30', border: 'border-red-500/40', text: 'text-red-300', badge: 'bg-red-900/60 text-red-300 border-red-600/50' },
   'Amazon SES / WorkMail': { bg: 'bg-yellow-950/30', border: 'border-yellow-500/40', text: 'text-yellow-300', badge: 'bg-yellow-900/60 text-yellow-300 border-yellow-600/50' },
-  'Rackspace': { bg: 'bg-rose-950/30', border: 'border-rose-500/40', text: 'text-rose-300', badge: 'bg-rose-900/60 text-rose-300 border-rose-600/50' }
+  'Rackspace': { bg: 'bg-rose-950/30', border: 'border-rose-500/40', text: 'text-rose-300', badge: 'bg-rose-900/60 text-rose-300 border-rose-600/50' },
+  'No MX Record / Inactive': { bg: 'bg-rose-950/20', border: 'border-rose-800/50', text: 'text-rose-400', badge: 'bg-rose-950/70 text-rose-300 border-rose-700/50' },
+  'Private / Self-Hosted Server': { bg: 'bg-gray-800/40', border: 'border-gray-700', text: 'text-gray-300', badge: 'bg-gray-800 text-gray-300 border-gray-700' },
+  'Private / Custom Server': { bg: 'bg-gray-800/40', border: 'border-gray-700', text: 'text-gray-300', badge: 'bg-gray-800 text-gray-300 border-gray-700' },
 };
 
-const DEFAULT_COLOR = {
+const DYNAMIC_COLOR_PALETTE: ProviderColorStyle[] = [
+  { bg: 'bg-sky-950/25', border: 'border-sky-600/40', text: 'text-sky-300', badge: 'bg-sky-900/50 text-sky-300 border-sky-600/40' },
+  { bg: 'bg-teal-950/25', border: 'border-teal-600/40', text: 'text-teal-300', badge: 'bg-teal-900/50 text-teal-300 border-teal-600/40' },
+  { bg: 'bg-indigo-950/25', border: 'border-indigo-600/40', text: 'text-indigo-300', badge: 'bg-indigo-900/50 text-indigo-300 border-indigo-600/40' },
+  { bg: 'bg-fuchsia-950/25', border: 'border-fuchsia-600/40', text: 'text-fuchsia-300', badge: 'bg-fuchsia-900/50 text-fuchsia-300 border-fuchsia-600/40' },
+  { bg: 'bg-lime-950/25', border: 'border-lime-600/40', text: 'text-lime-300', badge: 'bg-lime-900/50 text-lime-300 border-lime-600/40' },
+  { bg: 'bg-amber-950/25', border: 'border-amber-600/40', text: 'text-amber-300', badge: 'bg-amber-900/50 text-amber-300 border-amber-600/40' },
+  { bg: 'bg-violet-950/25', border: 'border-violet-600/40', text: 'text-violet-300', badge: 'bg-violet-900/50 text-violet-300 border-violet-600/40' },
+  { bg: 'bg-cyan-950/25', border: 'border-cyan-600/40', text: 'text-cyan-300', badge: 'bg-cyan-900/50 text-cyan-300 border-cyan-600/40' },
+];
+
+const DEFAULT_COLOR: ProviderColorStyle = {
   bg: 'bg-gray-800/40',
   border: 'border-gray-700',
   text: 'text-gray-300',
   badge: 'bg-gray-800 text-gray-300 border-gray-700'
 };
+
+function getProviderColor(provider: string): ProviderColorStyle {
+  if (!provider) return DEFAULT_COLOR;
+  const exact = PROVIDER_COLORS[provider];
+  if (exact) return exact;
+  let hash = 0;
+  for (let i = 0; i < provider.length; i++) {
+    hash = (hash * 31 + provider.charCodeAt(i)) >>> 0;
+  }
+  return DYNAMIC_COLOR_PALETTE[hash % DYNAMIC_COLOR_PALETTE.length];
+}
 
 const MXSorter: React.FC<MXSorterProps> = ({
   showToast,
@@ -128,6 +158,7 @@ const MXSorter: React.FC<MXSorterProps> = ({
 
   // Clean Filter & Deduplication State (User requested: remove public email, banks, junk users webmaster/user etc, leave info/sales/order, remove .gov/.edu, remove duplicates, one clean results after separations)
   const [enableAutoClean, setEnableAutoClean] = useState<boolean>(true);
+  const [enableWebmailProbe, setEnableWebmailProbe] = useState<boolean>(true);
   const [cleanFilterConfig, setCleanFilterConfig] = useState<CleanFilterConfig>({
     ...DEFAULT_CLEAN_FILTER_CONFIG
   });
@@ -136,6 +167,14 @@ const MXSorter: React.FC<MXSorterProps> = ({
   const [excludedItems, setExcludedItems] = useState<{ item: string; reason: string; category: string }[]>([]);
   const [cleanConsolidatedList, setCleanConsolidatedList] = useState<{ target: string; domain: string; provider: string; type: 'email' | 'domain' }[]>([]);
   const [viewMode, setViewMode] = useState<'clean-consolidated' | 'categorized' | 'excluded'>('clean-consolidated');
+  const [liveFeed, setLiveFeed] = useState<LiveFeedEntry[]>([]);
+  const [liveMetrics, setLiveMetrics] = useState<{ progress: number; ratePerSec: number; etaSeconds: number | null; isPartialPreview: boolean }>({
+    progress: 0,
+    ratePerSec: 0,
+    etaSeconds: null,
+    isPartialPreview: false
+  });
+  const lastLiveRevRef = useRef<number>(0);
 
   // File & Folder Upload State
   const [isReadingFile, setIsReadingFile] = useState(false);
@@ -173,20 +212,71 @@ const MXSorter: React.FC<MXSorterProps> = ({
   const [selectedComposeProvider, setSelectedComposeProvider] = useState<string>('all');
   const [selectedComposeCategories, setSelectedComposeCategories] = useState<string[]>([]);
   const [searchQuery, setSearchQuery] = useState<string>('');
+  const [categoryPillQuery, setCategoryPillQuery] = useState<string>('');
+  const [showAllComposePills, setShowAllComposePills] = useState<boolean>(false);
+  const [showAllFilterPills, setShowAllFilterPills] = useState<boolean>(false);
+  const [visibleCleanRows, setVisibleCleanRows] = useState<number>(200);
+  const [visibleCategoryCards, setVisibleCategoryCards] = useState<number>(40);
+  const [visibleExcludedRows, setVisibleExcludedRows] = useState<number>(200);
+  const [isExportingZip, setIsExportingZip] = useState<boolean>(false);
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
 
-  // Automatically keep selectedComposeCategories in sync with results: default to all selected
+  // Reset pagination caps whenever filters change
   useEffect(() => {
-    if (results.length > 0) {
-      setSelectedComposeCategories(prev => {
-        if (prev.length === 0) {
-          return results.map(r => r.provider);
-        }
-        // Retain existing valid user selections or fallback to all
-        const valid = prev.filter(p => results.some(r => r.provider === p));
-        return valid.length > 0 ? valid : results.map(r => r.provider);
-      });
+    setVisibleCleanRows(200);
+    setVisibleCategoryCards(40);
+    setVisibleExcludedRows(200);
+  }, [selectedCategory, searchQuery, viewMode]);
+
+  // Precomputed O(1) lookup set of selected compose categories
+  const selectedComposeSet = useMemo(
+    () => new Set(selectedComposeCategories),
+    [selectedComposeCategories]
+  );
+
+  // Precomputed O(1) counts per MX provider (avoids scanning 76k rows x 800 providers per render!)
+  const providerMetaMap = useMemo(() => {
+    const map = new Map<string, { emailCount: number; cleanCount: number }>();
+    for (const g of results) {
+      let emailCount = 0;
+      for (let i = 0; i < g.emails.length; i++) {
+        if (g.emails[i].includes('@')) emailCount++;
+      }
+      map.set(g.provider, { emailCount, cleanCount: 0 });
     }
+    for (let i = 0; i < cleanConsolidatedList.length; i++) {
+      const p = cleanConsolidatedList[i].provider;
+      const entry = map.get(p);
+      if (entry) {
+        entry.cleanCount++;
+      } else {
+        map.set(p, { emailCount: cleanConsolidatedList[i].target.includes('@') ? 1 : 0, cleanCount: 1 });
+      }
+    }
+    return map;
+  }, [results, cleanConsolidatedList]);
+
+  // Automatically keep selectedComposeCategories in sync with results (O(M) using Set)
+  useEffect(() => {
+    if (results.length === 0) {
+      setSelectedComposeCategories(prev => (prev.length === 0 ? prev : []));
+      return;
+    }
+    const resultProviderSet = new Set(results.map(r => r.provider));
+    setSelectedComposeCategories(prev => {
+      if (prev.length === 0) {
+        return results.map(r => r.provider);
+      }
+      // If user previously had all valid categories or during streaming new ones appeared, keep valid ones
+      const valid = prev.filter(p => resultProviderSet.has(p));
+      if (valid.length === 0) {
+        return results.map(r => r.provider);
+      }
+      if (valid.length === prev.length && prev.length === results.length) {
+        return prev;
+      }
+      return valid;
+    });
   }, [results]);
 
   const handleToggleCategory = (provider: string) => {
@@ -207,31 +297,40 @@ const MXSorter: React.FC<MXSorterProps> = ({
     setSelectedComposeCategories([]);
   };
 
-  // Compile items from all selected categories
+  // Compile items from all selected categories in O(1) when all selected, or O(N) via Set.has
   const selectedCategoriesItems = useMemo(() => {
-    if (selectedComposeCategories.length === 0) return [];
+    if (selectedComposeSet.size === 0) return [];
     if (cleanConsolidatedList.length > 0) {
-      return cleanConsolidatedList.filter(item => selectedComposeCategories.includes(item.provider));
-    } else {
-      const list: { target: string; domain: string; provider: string; type: 'email' | 'domain' }[] = [];
-      results
-        .filter(g => selectedComposeCategories.includes(g.provider))
-        .forEach(g => {
-          g.emails.forEach(target => {
-            list.push({
-              target,
-              domain: target.includes('@') ? target.split('@')[1] : target,
-              provider: g.provider,
-              type: target.includes('@') ? 'email' : 'domain'
-            });
-          });
-        });
-      return list;
+      if (results.length > 0 && selectedComposeSet.size === results.length) {
+        return cleanConsolidatedList;
+      }
+      return cleanConsolidatedList.filter(item => selectedComposeSet.has(item.provider));
     }
-  }, [cleanConsolidatedList, results, selectedComposeCategories]);
+    const list: { target: string; domain: string; provider: string; type: 'email' | 'domain' }[] = [];
+    for (const g of results) {
+      if (!selectedComposeSet.has(g.provider)) continue;
+      for (let i = 0; i < g.emails.length; i++) {
+        const target = g.emails[i];
+        const at = target.indexOf('@');
+        list.push({
+          target,
+          domain: at !== -1 ? target.slice(at + 1) : target,
+          provider: g.provider,
+          type: at !== -1 ? 'email' : 'domain'
+        });
+      }
+    }
+    return list;
+  }, [cleanConsolidatedList, results, selectedComposeSet]);
 
   const selectedEmailsCount = useMemo(() => {
-    return selectedCategoriesItems.filter(item => item.target.includes('@')).length;
+    let count = 0;
+    for (let i = 0; i < selectedCategoriesItems.length; i++) {
+      if (selectedCategoriesItems[i].type === 'email' || selectedCategoriesItems[i].target.includes('@')) {
+        count++;
+      }
+    }
+    return count;
   }, [selectedCategoriesItems]);
 
   // Auto-populate when initialTargets from another tab are passed
@@ -467,14 +566,17 @@ const MXSorter: React.FC<MXSorterProps> = ({
   };
 
   const handleResumeCheckpoint = (cp: SessionCheckpoint) => {
-    if (cp.processedResults && Array.isArray(cp.processedResults)) {
-      setResults(cp.processedResults);
-      // Rebuild consolidated list
+    const groups: MXGroup[] = Array.isArray(cp.processedResults)
+      ? cp.processedResults.filter((g: any) => g && typeof g.provider === 'string' && Array.isArray(g.emails))
+      : [];
+    if (groups.length > 0) {
+      setResults(groups);
       const consolidated: { target: string; domain: string; provider: string; type: 'email' | 'domain' }[] = [];
-      cp.processedResults.forEach((g: any) => {
+      groups.forEach((g) => {
         (g.emails || []).forEach((t: string) => {
+          if (typeof t !== 'string') return;
           const isEmail = t.includes('@');
-          const d = isEmail ? t.split('@')[1] : t;
+          const d = isEmail ? (t.split('@')[1] || '') : t;
           consolidated.push({
             target: t,
             domain: d,
@@ -490,9 +592,11 @@ const MXSorter: React.FC<MXSorterProps> = ({
     }
     if (cp.tempFileId) {
       setTempFileId(cp.tempFileId);
-      setTempFilename(cp.sourceName);
+      setTempFilename(cp.sourceName || cp.title || 'Restored Targets');
     }
-    showToast(`Restored ${cp.processedCount.toLocaleString()} targets from auto-save checkpoint!`);
+    clearSessionCheckpoint('mx-sorter');
+    setCheckpointRefreshKey(prev => prev + 1);
+    showToast(`Restored ${(cp.processedCount || 0).toLocaleString()} targets from auto-save checkpoint!`);
   };
 
   const handleDownloadPartialCheckpointZip = async (cp: SessionCheckpoint) => {
@@ -549,6 +653,28 @@ const MXSorter: React.FC<MXSorterProps> = ({
       }
       setTempFileId(null);
       setTempFilename(null);
+      const isPlainTextFile = /\.(txt|csv|tsv|log|json)$/i.test(file.name);
+
+      if (isPlainTextFile && file.size > 15 * 1024 * 1024) {
+        setUploadedFile({
+          items: [],
+          emailsCount: 0,
+          domainsCount: 0,
+          totalUnique: 0,
+          fileType: file.name.endsWith('.csv') ? 'csv' : 'txt',
+          rawFile: file
+        } as any);
+        setUploadedFolder(null);
+        setIsLargeFileMode(true);
+        rawFileContent.current = null;
+        setInputText(
+          `[LOCAL FILE READY: ${file.name}]\n` +
+          `Size: ${formatBytes(file.size)} (Not saved in Cloud DB)\n\n` +
+          `Click "Analyze & Group by MX" to stream directly on server!`
+        );
+        showToast(`Loaded ${file.name} (${formatBytes(file.size)}) ready for ephemeral server MX sorting.`);
+        return;
+      }
 
       const extracted = await extractTargetsForMXFromFile(file, (stats) => {
         setStatusText(stats.status || `Reading ${file.name} (${stats.percent}%)...`);
@@ -630,10 +756,14 @@ const MXSorter: React.FC<MXSorterProps> = ({
   // Handle uploaded file (Excel .xlsx/.xls, CSV .csv/.cvs, TXT .txt)
   const processUploadedFile = async (file: File) => {
     const prefs = getLeadStoragePreferences();
-    if (prefs.askBeforeUpload) {
-      setPendingPrompt({ kind: 'file', file });
+    if (prefs.saveToCloud) {
+      if (prefs.askBeforeUpload) {
+        setPendingPrompt({ kind: 'file', file });
+      } else {
+        await executeFileUpload(file, true, prefs.autoClearDbOnNewRun);
+      }
     } else {
-      await executeFileUpload(file, true, prefs.autoClearDbOnNewRun);
+      await executeFileUpload(file, false, false);
     }
   };
 
@@ -748,10 +878,14 @@ const MXSorter: React.FC<MXSorterProps> = ({
     }
 
     const prefs = getLeadStoragePreferences();
-    if (prefs.askBeforeUpload) {
-      setPendingPrompt({ kind: 'folder', files: filesList, folderName: defaultFolderName });
+    if (prefs.saveToCloud) {
+      if (prefs.askBeforeUpload) {
+        setPendingPrompt({ kind: 'folder', files: filesList, folderName: defaultFolderName });
+      } else {
+        await executeFolderLoad(filesList, defaultFolderName, true, prefs.autoClearDbOnNewRun);
+      }
     } else {
-      await executeFolderLoad(filesList, defaultFolderName, true, prefs.autoClearDbOnNewRun);
+      await executeFolderLoad(filesList, defaultFolderName, false, false);
     }
   };
 
@@ -872,64 +1006,89 @@ const MXSorter: React.FC<MXSorterProps> = ({
           records = cfRes.data.Answer.map((ans: any) => (ans.data || '').toLowerCase());
         }
       }
-      
+      // 3. Subdomain parent domain MX fallback (e.g. webmail.loopia.se -> loopia.se)
       if (records.length === 0) {
-        domainCache.current.set(domain, 'Private / Custom Server');
-        return 'Private / Custom Server';
-      }
-
-      let detectedProvider = 'Private / Custom Server';
-
-      for (const [provider, patterns] of Object.entries(MX_PATTERNS)) {
-        if (records.some(rec => patterns.some(p => rec.includes(p)))) {
-          detectedProvider = provider;
-          break;
+        const parentDomain = getParentDomainIfSubdomain(cleanDomain);
+        if (parentDomain) {
+          const pRes = await safeFetchJson<any>(`https://dns.google/resolve?name=${encodeURIComponent(parentDomain)}&type=MX`);
+          if (pRes.data && Array.isArray(pRes.data.Answer) && pRes.data.Answer.length > 0) {
+            records = pRes.data.Answer.map((ans: any) => (ans.data || '').toLowerCase());
+          }
         }
       }
+
+      const detectedProvider = detectMxProvider(records, cleanDomain, {
+        hasMx: records.length > 0
+      });
 
       domainCache.current.set(domain, detectedProvider);
       return detectedProvider;
     } catch {
-      return 'Private / Custom Server';
+      return detectMxProvider([], domain, { hasMx: false });
     }
   };
 
-  // Map MX hostnames to known provider label
-  const mapMxRecordsToProvider = (mxRecords?: string[], serverProvider?: string): string => {
-    if (serverProvider && serverProvider !== 'Private / Custom Server') {
-      return serverProvider;
-    }
-    if (!mxRecords || mxRecords.length === 0) return 'Private / Custom Server';
-    for (const [provider, patterns] of Object.entries(MX_PATTERNS)) {
-      if (mxRecords.some(rec => patterns.some(p => rec.includes(p)))) {
-        return provider;
+  // Map MX hostnames to known provider label (130+ providers + dynamic third-party host grouping + webmail probe)
+  const mapMxRecordsToProvider = (
+    mxRecords?: string[],
+    serverProvider?: string,
+    domain?: string,
+    hasMx?: boolean,
+    webmailHint?: string,
+    rawInput?: string
+  ): string => {
+    if (rawInput) {
+      const rawClassified = detectMxProvider(mxRecords, domain, { hasMx, webmailHint, rawInput });
+      if (!isGenericSelfHostedProvider(rawClassified) && rawClassified !== 'No MX Record / Inactive') {
+        return rawClassified;
       }
     }
-    return 'Private / Custom Server';
+    if (serverProvider && !isGenericSelfHostedProvider(serverProvider) && serverProvider !== 'No MX Record / Inactive') {
+      return serverProvider;
+    }
+    return detectMxProvider(mxRecords, domain, { hasMx, webmailHint, rawInput });
   };
 
-  // Core MX Analysis Runner — Prompts before uploading if configured, supports ephemeral & DB clearing
+  // Core MX Analysis Runner — Only saves/prompts if Save to Cloud is enabled
   const processEmails = async () => {
     const contentToProcess = isLargeFileMode && rawFileContent.current
       ? rawFileContent.current
       : inputText;
 
-    if (!contentToProcess.trim() && !(tempFileId && !tempFileId.startsWith('tmp_'))) {
+    const rawAttachedFile = (uploadedFile as any)?.rawFile as File | undefined;
+
+    if (!contentToProcess.trim() && !rawAttachedFile && !(tempFileId && !tempFileId.startsWith('tmp_'))) {
       showToast("Please enter emails or upload an Excel, CSV, or TXT file.");
       return;
     }
 
     const persistentFileId = tempFileId && !tempFileId.startsWith('tmp_') ? tempFileId : null;
     const prefs = getLeadStoragePreferences();
-    if (!persistentFileId && prefs.askBeforeUpload) {
-      setPendingPrompt({ kind: 'run' });
+    if (!persistentFileId) {
+      if (prefs.saveToCloud) {
+        if (prefs.askBeforeUpload) {
+          setPendingPrompt({ kind: 'run' });
+          return;
+        }
+        await executeMxRun({
+          uploadFirst: true,
+          clearPreviousDb: prefs.autoClearDbOnNewRun,
+          ephemeral: false
+        });
+      } else {
+        await executeMxRun({
+          uploadFirst: false,
+          clearPreviousDb: false,
+          ephemeral: true
+        });
+      }
       return;
     }
 
     await executeMxRun({
-      uploadFirst: !persistentFileId,
+      uploadFirst: false,
       clearPreviousDb: prefs.autoClearDbOnNewRun,
-      ephemeral: false
+      ephemeral: !prefs.saveToCloud
     });
   };
 
@@ -951,14 +1110,20 @@ const MXSorter: React.FC<MXSorterProps> = ({
       setProgress({ current: 0, total: 100 });
       setStatusText(
         runOpts.ephemeral
-          ? "Running high-speed MX analysis on server (without saving lead to DB)..."
+          ? "Running high-speed MX analysis on server (not saved in cloud)..."
           : "Uploading & running high-speed MX analysis on server..."
       );
 
       const rawFallback = rawFileContent.current || (!isLargeFileMode ? contentToProcess : undefined);
+      const rawAttachedFile = (uploadedFile as any)?.rawFile as File | undefined;
       let persistentFileId = tempFileId && !tempFileId.startsWith('tmp_') ? tempFileId : undefined;
 
-      if (runOpts.uploadFirst && !persistentFileId && rawFallback?.trim()) {
+      if (runOpts.uploadFirst && !persistentFileId && rawAttachedFile) {
+        const record = await uploadToCloudFiles(rawAttachedFile, 'mx-sorter', undefined, runOpts.clearPreviousDb);
+        persistentFileId = record.id;
+        setTempFileId(record.id);
+        setTempFilename(record.originalName);
+      } else if (runOpts.uploadFirst && !persistentFileId && rawFallback?.trim()) {
         const record = await uploadTextToCloudFiles(
           rawFallback,
           'mx-sorter',
@@ -979,12 +1144,14 @@ const MXSorter: React.FC<MXSorterProps> = ({
         {
           mode: 'mx-sort',
           fileId: persistentFileId,
-          rawText: !persistentFileId ? rawFallback : undefined,
+          file: !persistentFileId && runOpts.ephemeral ? rawAttachedFile : undefined,
+          rawText: !persistentFileId && !(runOpts.ephemeral && rawAttachedFile) ? rawFallback : undefined,
           filename: tempFilename || uploadedFile?.name || `mx_targets_${new Date().toISOString().slice(0, 10)}.txt`,
           sourceTab: 'mx-sorter',
           options: {
             enableAutoClean,
             cleanFilterConfig,
+            detectWebmail: enableWebmailProbe,
             clearPreviousDb: runOpts.clearPreviousDb && !runOpts.uploadFirst,
             ephemeral: runOpts.ephemeral
           }
@@ -992,6 +1159,13 @@ const MXSorter: React.FC<MXSorterProps> = ({
         {
           onTaskCreated: (task) => {
             activeTaskIdRef.current = task.id;
+            setResults([]);
+            setCleanConsolidatedList([]);
+            setCleanStats(null);
+            setExcludedItems([]);
+            setLiveFeed([]);
+            setLiveMetrics({ progress: 0, ratePerSec: 0, etaSeconds: null, isPartialPreview: false });
+            lastLiveRevRef.current = 0;
             if (task.fileId && task.fileId !== tempFileId && !runOpts.ephemeral) {
               setTempFileId(task.fileId);
               setTempFilename(task.filename);
@@ -1002,6 +1176,32 @@ const MXSorter: React.FC<MXSorterProps> = ({
             setIsPaused(task.isPaused);
             if (task.totalItems > 0) {
               setProgress({ current: task.processedItems, total: task.totalItems });
+            }
+            if (Array.isArray(task.liveFeed)) {
+              setLiveFeed(task.liveFeed);
+            }
+            setLiveMetrics({
+              progress: task.progress || 0,
+              ratePerSec: task.ratePerSec || 0,
+              etaSeconds: task.etaSeconds ?? null,
+              isPartialPreview: Boolean(task.isPartialPreview)
+            });
+            const incoming = task.liveResult;
+            const rev = task.rev || 0;
+            if (incoming && (rev === 0 || rev !== lastLiveRevRef.current)) {
+              lastLiveRevRef.current = rev;
+              if (Array.isArray(incoming.groups)) {
+                setResults(incoming.groups);
+              }
+              if (Array.isArray(incoming.cleanConsolidatedList)) {
+                setCleanConsolidatedList(incoming.cleanConsolidatedList);
+              }
+              if (incoming.cleanStats !== undefined) {
+                setCleanStats(incoming.cleanStats);
+              }
+              if (Array.isArray(incoming.excludedItems)) {
+                setExcludedItems(incoming.excludedItems);
+              }
             }
           }
         }
@@ -1018,7 +1218,6 @@ const MXSorter: React.FC<MXSorterProps> = ({
       setCleanConsolidatedList(consolidated);
       setCleanStats(srvCleanStats);
       setExcludedItems(srvExcluded);
-      window.dispatchEvent(new CustomEvent('smile-storage-updated'));
 
       if (enableAutoClean && consolidated.length === 0 && srvExcluded.length > 0) {
         setViewMode('excluded');
@@ -1026,6 +1225,11 @@ const MXSorter: React.FC<MXSorterProps> = ({
         setIsProcessing(false);
         setProgress(null);
         setStatusText('Idle');
+        await runPostProcessCloudCleanup({
+          fileId: persistentFileId,
+          onCleared: () => { setTempFileId(null); setTempFilename(null); }
+        });
+        window.dispatchEvent(new CustomEvent('smile-storage-updated'));
         return;
       }
 
@@ -1033,6 +1237,7 @@ const MXSorter: React.FC<MXSorterProps> = ({
         setIsProcessing(false);
         setStatusText('Stopped');
         showToast("MX analysis stopped by user. Partial results preserved.");
+        window.dispatchEvent(new CustomEvent('smile-storage-updated'));
         return;
       }
 
@@ -1045,7 +1250,7 @@ const MXSorter: React.FC<MXSorterProps> = ({
       showToast(`Categorized ${consolidated.length.toLocaleString()} clean B2B targets across ${groups.length} MX providers at server speed.`);
 
       if (autoDownloadZip && groups.length > 0) {
-        handleExportZip();
+        void handleExportZip(undefined, { groupsOverride: groups });
         setWasAutoDownloaded(true);
       } else {
         setWasAutoDownloaded(false);
@@ -1053,6 +1258,11 @@ const MXSorter: React.FC<MXSorterProps> = ({
       if (groups.length > 0) {
         setShowFinishModal(true);
       }
+      await runPostProcessCloudCleanup({
+        fileId: persistentFileId,
+        onCleared: () => { setTempFileId(null); setTempFilename(null); }
+      });
+      window.dispatchEvent(new CustomEvent('smile-storage-updated'));
       return;
     } catch (serverErr: any) {
       activeTaskIdRef.current = null;
@@ -1158,6 +1368,7 @@ const MXSorter: React.FC<MXSorterProps> = ({
 
     // O(N) grouping using Map<string, Set<string>>
     const domainMap = new Map<string, Set<string>>();
+    const domainRawHintMap = new Map<string, string>();
 
     for (let i = 0; i < targetItemsToProcess.length; i++) {
       const item = targetItemsToProcess[i];
@@ -1169,7 +1380,7 @@ const MXSorter: React.FC<MXSorterProps> = ({
         domain = item.slice(atIdx + 1).toLowerCase().trim();
         target = item.toLowerCase().trim();
       } else {
-        let cleaned = item.replace(/^(?:https?:\/\/)?(?:www\.)?/i, '').split('/')[0].split('?')[0].split('#')[0].toLowerCase().trim();
+        let cleaned = item.replace(/^(?:https?:\/\/)?(?:www\.)?/i, '').split('/')[0].split('?')[0].split('#')[0].split(':')[0].toLowerCase().trim();
         cleaned = cleaned.replace(/^[^a-z0-9]+|[^a-z0-9]+$/gi, '');
         if (cleaned.includes('.')) {
           domain = cleaned;
@@ -1184,6 +1395,9 @@ const MXSorter: React.FC<MXSorterProps> = ({
           domainMap.set(domain, set);
         }
         set.add(target);
+        if (!domainRawHintMap.has(domain) && (item.includes('/') || item.includes(':2096') || /roundcube|loopia|cpanel|zimbra|horde|sogo|snappymail|rainloop|squirrelmail|\/owa/i.test(item))) {
+          domainRawHintMap.set(domain, item);
+        }
       }
     }
 
@@ -1242,17 +1456,24 @@ const MXSorter: React.FC<MXSorterProps> = ({
       }
 
       if (uncached.length > 0) {
-        const mxResults = await checkDomainsMxBatch(uncached);
+        const mxResults = await checkDomainsMxBatch(uncached, { detectWebmail: enableWebmailProbe });
         for (const domain of uncached) {
           const mxInfo = mxResults[domain];
-          const provider = mapMxRecordsToProvider(mxInfo?.mxRecords, mxInfo?.provider);
+          const provider = mapMxRecordsToProvider(
+            mxInfo?.mxRecords,
+            mxInfo?.provider,
+            domain,
+            mxInfo?.hasMx,
+            mxInfo?.webmail,
+            domainRawHintMap.get(domain)
+          );
           domainCache.current.set(domain, provider);
         }
       }
 
       // Accumulate resolved targets into O(1) provider sets + incremental consolidated list
       for (const domain of batch) {
-        const provider = domainCache.current.get(domain) || 'Private / Custom Server';
+        const provider = domainCache.current.get(domain) || 'Private / Self-Hosted Server';
         const targets = domainMap.get(domain)!;
         let provSet = providerMap.get(provider);
         if (!provSet) {
@@ -1338,8 +1559,8 @@ const MXSorter: React.FC<MXSorterProps> = ({
       showToast(`Categorized ${totalTargetsResolved.toLocaleString()} clean targets across ${providerMap.size} MX providers.`);
 
       // Auto-Download ZIP if enabled
-      if (autoDownloadZip) {
-        handleExportZip();
+      if (autoDownloadZip && latestGroups.length > 0) {
+        void handleExportZip(undefined, { groupsOverride: latestGroups });
         setWasAutoDownloaded(true);
       } else {
         setWasAutoDownloaded(false);
@@ -1352,19 +1573,42 @@ const MXSorter: React.FC<MXSorterProps> = ({
         setTempFileId(null);
         setTempFilename(null);
       }
+      await runPostProcessCloudCleanup({
+        fileId: tempFileId,
+        onCleared: () => { setTempFileId(null); setTempFilename(null); }
+      });
     }
   };
 
   // Helper: Trigger file download in browser
-  const triggerBrowserDownload = (blob: Blob, filename: string) => {
+  const triggerBrowserDownload = (blob: Blob, filename: string, skipCleanup = false) => {
     const url = URL.createObjectURL(blob);
     const link = document.createElement('a');
     link.href = url;
     link.download = filename;
+    link.rel = 'noopener noreferrer';
+    link.style.display = 'none';
     document.body.appendChild(link);
     link.click();
-    document.body.removeChild(link);
-    URL.revokeObjectURL(url);
+    setTimeout(() => {
+      try {
+        if (link.parentNode) link.parentNode.removeChild(link);
+      } catch {}
+    }, 500);
+    setTimeout(() => {
+      try {
+        URL.revokeObjectURL(url);
+      } catch {}
+    }, 60_000);
+    if (!skipCleanup) {
+      void runPostDownloadCloudCleanup({
+        onCleared: () => {
+          setTempFileId(null);
+          setTempFilename(null);
+        },
+        showToast
+      });
+    }
   };
 
   // Export Clean Master List (TXT)
@@ -1438,6 +1682,7 @@ const MXSorter: React.FC<MXSorterProps> = ({
 
     XLSX.writeFile(wb, `Clean_Contacts_${dateStr}.xlsx`);
     showToast(`Exported ${cleanConsolidatedList.length} clean contacts to Excel (.xlsx)!`);
+    void runPostDownloadCloudCleanup({ onCleared: () => { setTempFileId(null); setTempFilename(null); }, showToast });
   };
 
   // Export Excluded Audit Log (CSV)
@@ -1467,23 +1712,76 @@ const MXSorter: React.FC<MXSorterProps> = ({
     }
   };
 
-  // Export 1: ZIP of .txt files per category
-  const handleExportZip = async () => {
-    if (results.length === 0) return;
-    const zip = new JSZip();
-    const dateStr = new Date().toISOString().split('T')[0];
-    const folder = zip.folder(`MX_Categories_${dateStr}`);
-    if (!folder) return;
+  // Export 1: Non-blocking ZIP of .txt files per category (instant STORE for large sets so browser never freezes)
+  const handleExportZip = async (
+    onProgress?: (pct: number) => void,
+    options?: { groupsOverride?: MXGroup[]; skipCleanup?: boolean }
+  ) => {
+    const targetGroups = options?.groupsOverride ?? results;
+    if (targetGroups.length === 0 || isExportingZip) return;
 
-    results.forEach(group => {
-      const safeName = group.provider.replace(/[^a-z0-9]/gi, '_');
-      const header = `# MX CATEGORY: ${group.provider}\n# Total Targets: ${group.emails.length}\n# Exported: ${new Date().toISOString()}\n\n`;
-      folder.file(`${safeName}.txt`, header + group.emails.join('\n'));
-    });
+    setIsExportingZip(true);
+    try {
+      const zip = new JSZip();
+      const dateStr = new Date().toISOString().split('T')[0];
+      const exportedAt = new Date().toISOString();
+      const folder = zip.folder(`MX_Categories_${dateStr}`);
+      if (!folder) return;
 
-    const blob = await zip.generateAsync({ type: "blob" });
-    triggerBrowserDownload(blob, `MX_Categories_${dateStr}.zip`);
-    showToast("Downloaded all categories as ZIP!");
+      const used = new Set<string>();
+      let totalTargets = 0;
+
+      for (let i = 0; i < targetGroups.length; i++) {
+        const group = targetGroups[i];
+        const base =
+          group.provider
+            .replace(/[^a-z0-9_-]/gi, '_')
+            .replace(/_+/g, '_')
+            .replace(/^_|_$/g, '') || 'Provider';
+        let filename = `${base}.txt`;
+        let n = 2;
+        while (used.has(filename.toLowerCase())) {
+          filename = `${base}_${n++}.txt`;
+        }
+        used.add(filename.toLowerCase());
+        const header = `# MX CATEGORY: ${group.provider}\n# Total Targets: ${group.emails.length}\n# Exported: ${exportedAt}\n\n`;
+        folder.file(filename, header + group.emails.join('\n'));
+        totalTargets += group.emails.length;
+
+        // Yield periodically so hundreds of provider files never freeze the UI
+        if (i > 0 && i % 80 === 0) {
+          onProgress?.(Math.min(25, Math.round((i / targetGroups.length) * 25)));
+          await new Promise<void>(r => setTimeout(r, 0));
+        }
+      }
+
+      const useFastStore = targetGroups.length > 150 || totalTargets > 20_000;
+      let lastPct = -1;
+
+      const blob = await zip.generateAsync(
+        {
+          type: 'blob',
+          mimeType: 'application/zip',
+          streamFiles: true,
+          compression: useFastStore ? 'STORE' : 'DEFLATE',
+          ...(useFastStore ? {} : { compressionOptions: { level: 3 } })
+        },
+        (meta) => {
+          if (!onProgress) return;
+          const pct = Math.min(99, 25 + Math.round((meta.percent || 0) * 0.74));
+          if (pct !== lastPct) {
+            lastPct = pct;
+            onProgress(pct);
+          }
+        }
+      );
+
+      onProgress?.(100);
+      triggerBrowserDownload(blob, `MX_Categories_${dateStr}.zip`, Boolean(options?.skipCleanup));
+      showToast(`Downloaded ${targetGroups.length.toLocaleString()} MX categories (${totalTargets.toLocaleString()} targets) as ZIP!`);
+    } finally {
+      setIsExportingZip(false);
+    }
   };
 
   // Export 2: Excel (.xlsx) spreadsheet with category sheets & metadata
@@ -1521,6 +1819,7 @@ const MXSorter: React.FC<MXSorterProps> = ({
 
     XLSX.writeFile(wb, `MX_Categories_${dateStr}.xlsx`);
     showToast("Exported MX Categories to Excel (.xlsx)!");
+    void runPostDownloadCloudCleanup({ onCleared: () => { setTempFileId(null); setTempFilename(null); }, showToast });
   };
 
   // Export 3: Clean CSV
@@ -1622,7 +1921,49 @@ const MXSorter: React.FC<MXSorterProps> = ({
       .filter(g => g.emails.length > 0);
   }, [results, selectedCategory, searchQuery]);
 
-  const itemsToUploadToCloudDb = useMemo(() => {
+  const filteredCleanEmailCount = useMemo(() => {
+    let count = 0;
+    for (let i = 0; i < filteredCleanList.length; i++) {
+      const c = filteredCleanList[i];
+      if (c.type === 'email' || c.target.includes('@')) count++;
+    }
+    return count;
+  }, [filteredCleanList]);
+
+  const filteredComposeGroups = useMemo(() => {
+    const q = categoryPillQuery.trim().toLowerCase();
+    if (!q) return results;
+    return results.filter(g => g.provider.toLowerCase().includes(q));
+  }, [results, categoryPillQuery]);
+
+  const visibleComposeGroups = useMemo(() => {
+    if (showAllComposePills || categoryPillQuery.trim()) {
+      return filteredComposeGroups.slice(0, showAllComposePills ? filteredComposeGroups.length : 80);
+    }
+    return filteredComposeGroups.slice(0, 40);
+  }, [filteredComposeGroups, showAllComposePills, categoryPillQuery]);
+
+  const visibleFilterGroups = useMemo(() => {
+    if (showAllFilterPills || results.length <= 50) return results;
+    const top = results.slice(0, 50);
+    if (selectedCategory !== 'all' && !top.some(g => g.provider === selectedCategory)) {
+      const active = results.find(g => g.provider === selectedCategory);
+      if (active) return [active, ...top];
+    }
+    return top;
+  }, [results, showAllFilterPills, selectedCategory]);
+
+  // Lightweight count + lazy builder so we never allocate 76k objects on every render
+  const cloudDbItemCount = useMemo(() => {
+    if (totalResultsCount > 0) return totalResultsCount;
+    if (uploadedFolder) return uploadedFolder.totalUnique;
+    if (uploadedFile) return uploadedFile.totalUnique;
+    if (isLargeFileMode) return rawFileContent.current ? rawFileContent.current.split('\n').length : 0;
+    if (!inputText.trim()) return 0;
+    return inputText.split(/[\s,;]+/).filter(e => e.includes('@') || e.includes('.')).length;
+  }, [totalResultsCount, uploadedFolder, uploadedFile, isLargeFileMode, inputText]);
+
+  const buildItemsForCloudDb = () => {
     if (results.length > 0) {
       return results.flatMap(g => g.emails.map(e => {
         const domain = e.includes('@') ? e.split('@')[1] : e;
@@ -1643,7 +1984,7 @@ const MXSorter: React.FC<MXSorterProps> = ({
       email: e.includes('@') ? e : `contact@${e}`,
       sourceUrl: e.includes('@') ? `https://${e.split('@')[1]}` : `https://${e}`
     }));
-  }, [results, inputText, isLargeFileMode]);
+  };
 
   const handleLoadLeadsFromCloudDb = (leads: ServerLead[], emails: string[]) => {
     if (emails.length > 0) {
@@ -1689,7 +2030,8 @@ const MXSorter: React.FC<MXSorterProps> = ({
       <CloudDbActionBar
         tabName="MX Mailserver Sorter"
         sourceTag="MX Sorted Contacts"
-        items={itemsToUploadToCloudDb}
+        itemCountOverride={cloudDbItemCount}
+        getItems={buildItemsForCloudDb}
         currentUser={currentUser}
         showToast={showToast}
         onOpenAuth={onOpenAuth}
@@ -1726,14 +2068,14 @@ const MXSorter: React.FC<MXSorterProps> = ({
       <AutoDownloadBar
         autoDownloadZip={autoDownloadZip}
         onToggleAutoDownload={handleToggleAutoDownload}
-        onDownloadAllZip={handleExportZip}
+        onDownloadAllZip={() => handleExportZip()}
         onOpenSecretVaultSave={handleOpenSecretVaultSave}
         onOpenSecretVaultBrowse={handleOpenSecretVaultBrowse}
         isTempCloudActive={Boolean(tempFileId)}
         tempFilename={tempFilename || undefined}
-        totalItemsCount={results.reduce((acc, g) => acc + g.emails.length, 0)}
+        totalItemsCount={totalResultsCount}
         categoryLabel="MX Categories"
-        isProcessing={isProcessing}
+        isProcessing={isProcessing || isExportingZip}
       />
 
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-8 h-full">
@@ -1746,7 +2088,7 @@ const MXSorter: React.FC<MXSorterProps> = ({
               MX Provider Sorter
             </h2>
             <p className="text-gray-400 text-xs mt-1.5 leading-relaxed">
-              Identify host servers (Google Workspace, Microsoft 365, Zoho, etc.) for business emails and domains via live DNS MX lookup.
+              Sort 130+ mail hosts (Google, Microsoft 365, Loopia, One.com, IONOS, OVH, Zoho, hosting &amp; webmail platforms like Roundcube, cPanel, Zimbra) plus auto-grouping for any external MX server.
             </p>
           </div>
 
@@ -2098,6 +2440,26 @@ const MXSorter: React.FC<MXSorterProps> = ({
             )}
           </div>
 
+          {/* WEBMAIL SOFTWARE FINGERPRINTING TOGGLE */}
+          <div className="mb-3 bg-gray-900/70 border border-gray-700/80 rounded-xl px-3 py-2.5">
+            <label className="flex items-start gap-2.5 cursor-pointer text-xs text-gray-300 hover:text-white">
+              <input
+                type="checkbox"
+                checked={enableWebmailProbe}
+                onChange={(e) => {
+                  setEnableWebmailProbe(e.target.checked);
+                  domainCache.current.clear();
+                }}
+                disabled={isProcessing}
+                className="mt-0.5 rounded border-gray-600 text-cyan-500 focus:ring-cyan-500 w-3.5 h-3.5 bg-gray-800 shrink-0"
+              />
+              <span>
+                <span className="font-semibold text-cyan-300 block">Detect Webmail Software (Roundcube, cPanel, Zimbra, OWA)</span>
+                <span className="text-[11px] text-gray-400">Probes <span className="font-mono">webmail.*</span> / <span className="font-mono">mail.*</span> on self-hosted domains to identify Roundcube, cPanel, Horde, SOGo, Plesk &amp; Loopia redirects.</span>
+              </span>
+            </label>
+          </div>
+
           {/* ACTION BUTTONS & PROCESSING CONTROLS */}
           <div className="flex gap-2">
             {isProcessing ? (
@@ -2323,6 +2685,16 @@ const MXSorter: React.FC<MXSorterProps> = ({
                         <GlobeAltIcon className="w-3.5 h-3.5 mr-1 text-purple-400" />
                         <span>To Country Sort</span>
                       </button>
+
+                      <button
+                        type="button"
+                        onClick={() => handleTransferSelectedToTab('batch-sorter')}
+                        disabled={selectedCategoriesItems.length === 0}
+                        className="flex items-center px-3 py-1.5 bg-cyan-950/70 hover:bg-cyan-800 disabled:opacity-40 text-cyan-300 hover:text-white rounded-lg text-xs font-bold transition border border-cyan-600/50"
+                        title="Split & format selected MX categories into sized batch groups"
+                      >
+                        <span>To Batch Group</span>
+                      </button>
                     </>
                   )}
 
@@ -2348,49 +2720,83 @@ const MXSorter: React.FC<MXSorterProps> = ({
                 </div>
               </div>
 
-              {/* INTERACTIVE CATEGORY PILLS WITH INLINE REMOVAL & RE-ADDING */}
-              <div className="flex flex-wrap items-center gap-1.5 pt-1 border-t border-blue-900/40">
-                <span className="text-[11px] text-gray-400 shrink-0 mr-1 font-medium">Categories:</span>
-                {results.map(g => {
-                  const count = g.emails.filter(e => e.includes('@')).length;
-                  const isSelected = selectedComposeCategories.includes(g.provider);
-                  return (
-                    <div
-                      key={g.provider}
-                      className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-lg text-xs font-semibold transition-all ${
-                        isSelected
-                          ? 'bg-blue-600/90 text-white border border-blue-400 shadow-sm'
-                          : 'bg-gray-900/80 text-gray-400 hover:text-gray-200 border border-dashed border-gray-700'
-                      }`}
-                    >
-                      <button
-                        type="button"
-                        onClick={() => handleToggleCategory(g.provider)}
-                        className="flex items-center gap-1.5 text-left focus:outline-none"
-                        title={isSelected ? `Click to deselect ${g.provider}` : `Click to include ${g.provider}`}
+              {/* INTERACTIVE CATEGORY PILLS WITH SEARCH & PAGINATION (prevents DOM freeze with 800+ providers) */}
+              <div className="pt-1.5 border-t border-blue-900/40 space-y-2">
+                {results.length > 30 && (
+                  <div className="flex items-center justify-between gap-2 flex-wrap">
+                    <input
+                      type="text"
+                      value={categoryPillQuery}
+                      onChange={(e) => setCategoryPillQuery(e.target.value)}
+                      placeholder={`Filter ${results.length.toLocaleString()} MX providers...`}
+                      className="px-2.5 py-1 text-[11px] bg-gray-900/90 border border-blue-800/60 rounded-lg text-gray-200 placeholder-gray-500 focus:outline-none focus:ring-1 focus:ring-blue-500 w-60"
+                    />
+                    <span className="text-[11px] text-gray-400">
+                      Showing <strong className="text-blue-200">{visibleComposeGroups.length.toLocaleString()}</strong> of <strong className="text-white">{filteredComposeGroups.length.toLocaleString()}</strong> providers
+                    </span>
+                  </div>
+                )}
+                <div className="flex flex-wrap items-center gap-1.5 max-h-36 overflow-y-auto custom-scrollbar pr-1">
+                  <span className="text-[11px] text-gray-400 shrink-0 mr-1 font-medium">Categories:</span>
+                  {visibleComposeGroups.map(g => {
+                    const count = providerMetaMap.get(g.provider)?.emailCount ?? g.emails.length;
+                    const isSelected = selectedComposeSet.has(g.provider);
+                    return (
+                      <div
+                        key={g.provider}
+                        className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-lg text-xs font-semibold transition-colors ${
+                          isSelected
+                            ? 'bg-blue-600/90 text-white border border-blue-400 shadow-sm'
+                            : 'bg-gray-900/80 text-gray-400 hover:text-gray-200 border border-dashed border-gray-700'
+                        }`}
                       >
-                        <span>{isSelected ? '✓' : '+'}</span>
-                        <span>{g.provider}</span>
-                        <span className={`text-[10px] px-1.5 py-0.2 rounded-full font-mono ${isSelected ? 'bg-blue-800 text-blue-200' : 'bg-gray-800 text-gray-400'}`}>
-                          {count.toLocaleString()}
-                        </span>
-                      </button>
-                      {isSelected && (
                         <button
                           type="button"
-                          onClick={(e) => {
-                            e.stopPropagation();
-                            handleRemoveCategory(g.provider);
-                          }}
-                          className="hover:bg-blue-700/80 rounded p-0.5 text-blue-200 hover:text-white transition ml-0.5 leading-none"
-                          title={`Remove ${g.provider} from send queue`}
+                          onClick={() => handleToggleCategory(g.provider)}
+                          className="flex items-center gap-1.5 text-left focus:outline-none"
+                          title={isSelected ? `Click to deselect ${g.provider}` : `Click to include ${g.provider}`}
                         >
-                          ✕
+                          <span>{isSelected ? '✓' : '+'}</span>
+                          <span>{g.provider}</span>
+                          <span className={`text-[10px] px-1.5 py-0.2 rounded-full font-mono ${isSelected ? 'bg-blue-800 text-blue-200' : 'bg-gray-800 text-gray-400'}`}>
+                            {count.toLocaleString()}
+                          </span>
                         </button>
-                      )}
-                    </div>
-                  );
-                })}
+                        {isSelected && (
+                          <button
+                            type="button"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              handleRemoveCategory(g.provider);
+                            }}
+                            className="hover:bg-blue-700/80 rounded p-0.5 text-blue-200 hover:text-white transition ml-0.5 leading-none"
+                            title={`Remove ${g.provider} from send queue`}
+                          >
+                            ✕
+                          </button>
+                        )}
+                      </div>
+                    );
+                  })}
+                  {!showAllComposePills && filteredComposeGroups.length > visibleComposeGroups.length && (
+                    <button
+                      type="button"
+                      onClick={() => setShowAllComposePills(true)}
+                      className="px-2.5 py-1 rounded-lg text-xs font-semibold bg-slate-800 hover:bg-slate-700 text-blue-300 border border-blue-500/40 transition"
+                    >
+                      +{(filteredComposeGroups.length - visibleComposeGroups.length).toLocaleString()} more providers
+                    </button>
+                  )}
+                  {showAllComposePills && results.length > 40 && (
+                    <button
+                      type="button"
+                      onClick={() => setShowAllComposePills(false)}
+                      className="px-2.5 py-1 rounded-lg text-xs font-semibold bg-slate-800 hover:bg-slate-700 text-gray-300 border border-gray-600 transition"
+                    >
+                      Show top 40
+                    </button>
+                  )}
+                </div>
               </div>
             </div>
           )}
@@ -2429,7 +2835,7 @@ const MXSorter: React.FC<MXSorterProps> = ({
                     title="Send clean business leads directly to Email Compose"
                   >
                     <Send className="w-3.5 h-3.5 mr-1.5 text-blue-200" />
-                    Send to Compose ({filteredCleanList.filter(c => c.type === 'email' || c.target.includes('@')).length})
+                    Send to Compose ({filteredCleanEmailCount.toLocaleString()})
                   </button>
                 )}
                 <button
@@ -2512,12 +2918,13 @@ const MXSorter: React.FC<MXSorterProps> = ({
                 </button>
                 <button
                   type="button"
-                  onClick={handleExportZip}
-                  className="flex items-center px-3 py-1.5 bg-blue-700 hover:bg-blue-600 text-white rounded-lg text-xs font-bold transition shadow"
+                  onClick={() => handleExportZip()}
+                  disabled={isExportingZip}
+                  className="flex items-center px-3 py-1.5 bg-blue-700 hover:bg-blue-600 disabled:opacity-50 text-white rounded-lg text-xs font-bold transition shadow"
                   title="Download individual category TXT files in ZIP"
                 >
                   <FolderOpenIcon className="w-3.5 h-3.5 mr-1.5" />
-                  ZIP
+                  {isExportingZip ? 'Zipping...' : 'ZIP'}
                 </button>
                 <button
                   type="button"
@@ -2550,6 +2957,21 @@ const MXSorter: React.FC<MXSorterProps> = ({
 
           {/* MAIN RESULTS DISPLAY AREA */}
           <div className="flex-grow overflow-y-auto p-4 custom-scrollbar bg-gray-900/20">
+            {isProcessing && (
+              <LiveProcessFeedBanner
+                title="MX Provider Stream"
+                statusText={statusText}
+                isPaused={isPaused}
+                processed={progress?.current || 0}
+                total={progress?.total || 0}
+                progress={liveMetrics.progress}
+                ratePerSec={liveMetrics.ratePerSec}
+                etaSeconds={liveMetrics.etaSeconds}
+                liveFeed={liveFeed}
+                isPartialPreview={liveMetrics.isPartialPreview}
+                unitLabel="domains"
+              />
+            )}
             {results.length === 0 && cleanConsolidatedList.length === 0 && excludedItems.length === 0 && !isProcessing ? (
               <div className="flex flex-col items-center justify-center h-full text-gray-500 py-12">
                 <ArrowPathIcon className="w-14 h-14 mb-4 opacity-20 text-blue-400" />
@@ -2613,7 +3035,7 @@ const MXSorter: React.FC<MXSorterProps> = ({
                   </div>
                 )}
 
-                {/* CATEGORY FILTER PILLS FOR CLEAN LIST */}
+                {/* CATEGORY FILTER PILLS FOR CLEAN LIST (O(1) counts + capped DOM) */}
                 <div className="flex items-center gap-1.5 overflow-x-auto custom-scrollbar max-w-full pb-1">
                   <button
                     type="button"
@@ -2624,9 +3046,9 @@ const MXSorter: React.FC<MXSorterProps> = ({
                         : 'bg-gray-800 text-gray-300 hover:bg-gray-700 hover:text-white'
                     }`}
                   >
-                    All Providers ({cleanConsolidatedList.length})
+                    All Providers ({cleanConsolidatedList.length.toLocaleString()})
                   </button>
-                  {results.map(group => (
+                  {visibleFilterGroups.map(group => (
                     <button
                       key={group.provider}
                       type="button"
@@ -2639,13 +3061,22 @@ const MXSorter: React.FC<MXSorterProps> = ({
                     >
                       <span>{group.provider}</span>
                       <span className="text-[10px] opacity-75">
-                        ({cleanConsolidatedList.filter(c => c.provider === group.provider).length})
+                        ({(providerMetaMap.get(group.provider)?.cleanCount ?? group.emails.length).toLocaleString()})
                       </span>
                     </button>
                   ))}
+                  {!showAllFilterPills && results.length > 50 && (
+                    <button
+                      type="button"
+                      onClick={() => setShowAllFilterPills(true)}
+                      className="text-xs px-2.5 py-1 rounded-full font-semibold whitespace-nowrap bg-slate-800 hover:bg-slate-700 text-emerald-300 border border-emerald-500/40"
+                    >
+                      +{(results.length - 50).toLocaleString()} more
+                    </button>
+                  )}
                 </div>
 
-                {/* CLEAN CONTACTS TABLE */}
+                {/* CLEAN CONTACTS TABLE (PAGINATED FOR INSTANT RENDERING OF 100K+ ITEMS) */}
                 {filteredCleanList.length === 0 ? (
                   <div className="flex flex-col items-center justify-center p-8 text-gray-500">
                     <p className="text-xs text-gray-400">No clean contacts match your filter.</p>
@@ -2659,13 +3090,13 @@ const MXSorter: React.FC<MXSorterProps> = ({
                       <div className="col-span-1 text-right">Action</div>
                     </div>
                     <div className="divide-y divide-gray-800/80 max-h-[52vh] overflow-y-auto custom-scrollbar font-mono text-xs text-gray-300">
-                      {filteredCleanList.map((item, idx) => {
-                        const color = PROVIDER_COLORS[item.provider] || DEFAULT_COLOR;
+                      {filteredCleanList.slice(0, visibleCleanRows).map((item, idx) => {
+                        const color = getProviderColor(item.provider);
                         const isCopied = copiedKey === item.target;
                         return (
-                          <div key={idx} className="grid grid-cols-12 px-4 py-2 hover:bg-gray-800/50 items-center transition">
+                          <div key={`${item.target}-${idx}`} className="grid grid-cols-12 px-4 py-2 hover:bg-gray-800/50 items-center transition">
                             <div className="col-span-5 flex items-center gap-2 truncate font-medium text-emerald-300 select-all" title={item.target}>
-                              <span className="text-[10px] text-gray-500 font-mono w-6 text-right shrink-0">{idx + 1}.</span>
+                              <span className="text-[10px] text-gray-500 font-mono w-10 text-right shrink-0">{(idx + 1).toLocaleString()}.</span>
                               <span className="truncate">{item.target}</span>
                             </div>
                             <div className="col-span-3 text-gray-400 truncate" title={item.domain}>
@@ -2709,6 +3140,22 @@ const MXSorter: React.FC<MXSorterProps> = ({
                           </div>
                         );
                       })}
+                      {filteredCleanList.length > visibleCleanRows && (
+                        <div className="p-3 bg-gray-900/90 flex items-center justify-between gap-3 flex-wrap font-sans">
+                          <span className="text-xs text-gray-400">
+                            Showing <strong className="text-white">{visibleCleanRows.toLocaleString()}</strong> of{' '}
+                            <strong className="text-emerald-400">{filteredCleanList.length.toLocaleString()}</strong> contacts (all{' '}
+                            {filteredCleanList.length.toLocaleString()} included in exports &amp; ZIP)
+                          </span>
+                          <button
+                            type="button"
+                            onClick={() => setVisibleCleanRows(prev => prev + 500)}
+                            className="px-3 py-1 rounded-lg bg-emerald-700 hover:bg-emerald-600 text-white text-xs font-semibold transition"
+                          >
+                            Load +500 More
+                          </button>
+                        </div>
+                      )}
                     </div>
                   </div>
                 )}
@@ -2729,7 +3176,7 @@ const MXSorter: React.FC<MXSorterProps> = ({
                   >
                     All ({totalResultsCount.toLocaleString()})
                   </button>
-                  {results.map(group => (
+                  {visibleFilterGroups.map(group => (
                     <button
                       key={group.provider}
                       type="button"
@@ -2741,9 +3188,18 @@ const MXSorter: React.FC<MXSorterProps> = ({
                       }`}
                     >
                       <span>{group.provider}</span>
-                      <span className="text-[10px] opacity-75">({group.emails.length})</span>
+                      <span className="text-[10px] opacity-75">({group.emails.length.toLocaleString()})</span>
                     </button>
                   ))}
+                  {!showAllFilterPills && results.length > 50 && (
+                    <button
+                      type="button"
+                      onClick={() => setShowAllFilterPills(true)}
+                      className="text-xs px-2.5 py-1 rounded-full font-semibold whitespace-nowrap bg-slate-800 hover:bg-slate-700 text-blue-300 border border-blue-500/40"
+                    >
+                      +{(results.length - 50).toLocaleString()} more
+                    </button>
+                  )}
                 </div>
 
                 {filteredResults.length === 0 ? (
@@ -2751,102 +3207,136 @@ const MXSorter: React.FC<MXSorterProps> = ({
                     <p className="text-sm text-gray-400">No targets matched your search query.</p>
                   </div>
                 ) : (
-                  <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-                    {filteredResults.map((group) => {
-                      const color = PROVIDER_COLORS[group.provider] || DEFAULT_COLOR;
-                      const isCopied = copiedKey === group.provider;
+                  <>
+                    <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+                      {filteredResults.slice(0, visibleCategoryCards).map((group) => {
+                        const color = getProviderColor(group.provider);
+                        const isCopied = copiedKey === group.provider;
+                        const isIncluded = selectedComposeSet.has(group.provider);
+                        const previewEmails = group.emails.slice(0, 150);
 
-                      return (
-                        <div
-                          key={group.provider}
-                          className={`${color.bg} border ${color.border} rounded-xl p-4 flex flex-col shadow-lg transition-all hover:border-blue-500/50`}
-                        >
-                          {/* CATEGORY CARD HEADER */}
-                          <div className="flex justify-between items-start mb-2.5 pb-2 border-b border-gray-700/50">
-                            <div>
-                              <div className="flex items-center gap-2">
-                                <label className="inline-flex items-center gap-1.5 cursor-pointer">
-                                  <input
-                                    type="checkbox"
-                                    checked={selectedComposeCategories.includes(group.provider)}
-                                    onChange={() => handleToggleCategory(group.provider)}
-                                    className="rounded border-gray-600 bg-gray-900 text-blue-500 focus:ring-0 w-3.5 h-3.5"
-                                  />
-                                  <span className={`text-sm font-bold ${color.text}`}>
-                                    {group.provider}
+                        return (
+                          <div
+                            key={group.provider}
+                            className={`${color.bg} border ${color.border} rounded-xl p-4 flex flex-col shadow-lg transition-colors hover:border-blue-500/50`}
+                          >
+                            {/* CATEGORY CARD HEADER */}
+                            <div className="flex justify-between items-start mb-2.5 pb-2 border-b border-gray-700/50">
+                              <div>
+                                <div className="flex items-center gap-2">
+                                  <label className="inline-flex items-center gap-1.5 cursor-pointer">
+                                    <input
+                                      type="checkbox"
+                                      checked={isIncluded}
+                                      onChange={() => handleToggleCategory(group.provider)}
+                                      className="rounded border-gray-600 bg-gray-900 text-blue-500 focus:ring-0 w-3.5 h-3.5"
+                                    />
+                                    <span className={`text-sm font-bold ${color.text}`}>
+                                      {group.provider}
+                                    </span>
+                                  </label>
+                                  <span className={`text-[11px] px-2 py-0.5 rounded-full font-mono font-bold ${color.badge}`}>
+                                    {group.emails.length.toLocaleString()}
                                   </span>
-                                </label>
-                                <span className={`text-[11px] px-2 py-0.5 rounded-full font-mono font-bold ${color.badge}`}>
-                                  {group.emails.length.toLocaleString()}
+                                </div>
+                                <span className="text-[10px] text-gray-400">
+                                  {((group.emails.length / Math.max(1, totalResultsCount)) * 100).toFixed(1)}% of targets • {isIncluded ? '✓ Included in queue' : 'Removed from queue'}
                                 </span>
                               </div>
-                              <span className="text-[10px] text-gray-400">
-                                {((group.emails.length / totalResultsCount) * 100).toFixed(1)}% of targets • {selectedComposeCategories.includes(group.provider) ? '✓ Included in queue' : 'Removed from queue'}
-                              </span>
-                            </div>
 
-                            {/* CARD ACTION BUTTONS */}
-                            <div className="flex items-center gap-1.5 flex-wrap">
-                              {onSendToEmailSender && (
-                                <button
-                                  type="button"
-                                  onClick={() => handleSendToCompose(group.emails, group.provider)}
-                                  className="flex items-center gap-1 px-2 py-1 rounded bg-blue-600 hover:bg-blue-500 text-white transition text-xs font-bold shadow-sm"
-                                  title={`Send ${group.provider} leads to Email Compose`}
-                                >
-                                  <Send className="w-3 h-3" />
-                                  <span>Compose</span>
-                                </button>
-                              )}
-                              {onNavigateTab && (
-                                <button
-                                  type="button"
-                                  onClick={() => handleTransferToTab('validator', group.emails, group.provider)}
-                                  className="px-1.5 py-1 rounded bg-gray-800 hover:bg-emerald-950/70 text-emerald-300 hover:text-white transition text-xs font-semibold border border-gray-700 hover:border-emerald-600/50"
-                                  title={`Send ${group.provider} leads to Email Validator`}
-                                >
-                                  Validate
-                                </button>
-                              )}
-                              <button
-                                type="button"
-                                onClick={() => handleCopyCategory(group)}
-                                className="p-1.5 rounded bg-gray-800/80 hover:bg-gray-700 text-gray-300 hover:text-white transition text-xs border border-gray-700"
-                                title={`Copy ${group.provider} targets`}
-                              >
-                                {isCopied ? (
-                                  <CheckIcon className="w-3.5 h-3.5 text-green-400" />
-                                ) : (
-                                  <ClipboardIcon className="w-3.5 h-3.5" />
+                              {/* CARD ACTION BUTTONS */}
+                              <div className="flex items-center gap-1.5 flex-wrap">
+                                {onSendToEmailSender && (
+                                  <button
+                                    type="button"
+                                    onClick={() => handleSendToCompose(group.emails, group.provider)}
+                                    className="flex items-center gap-1 px-2 py-1 rounded bg-blue-600 hover:bg-blue-500 text-white transition text-xs font-bold shadow-sm"
+                                    title={`Send ${group.provider} leads to Email Compose`}
+                                  >
+                                    <Send className="w-3 h-3" />
+                                    <span>Compose</span>
+                                  </button>
                                 )}
-                              </button>
-                              <button
-                                type="button"
-                                onClick={() => handleExportCategoryTxt(group)}
-                                className="p-1.5 rounded bg-gray-800/80 hover:bg-gray-700 text-gray-300 hover:text-white transition text-xs border border-gray-700"
-                                title={`Download ${group.provider} as TXT`}
-                              >
-                                <FolderOpenIcon className="w-3.5 h-3.5 text-blue-400" />
-                              </button>
+                                {onNavigateTab && (
+                                  <>
+                                    <button
+                                      type="button"
+                                      onClick={() => handleTransferToTab('validator', group.emails, group.provider)}
+                                      className="px-1.5 py-1 rounded bg-gray-800 hover:bg-emerald-950/70 text-emerald-300 hover:text-white transition text-xs font-semibold border border-gray-700 hover:border-emerald-600/50"
+                                      title={`Send ${group.provider} leads to Email Validator`}
+                                    >
+                                      Validate
+                                    </button>
+                                    <button
+                                      type="button"
+                                      onClick={() => handleTransferToTab('batch-sorter', group.emails, group.provider)}
+                                      className="px-1.5 py-1 rounded bg-gray-800 hover:bg-cyan-950/70 text-cyan-300 hover:text-white transition text-xs font-semibold border border-gray-700 hover:border-cyan-600/50"
+                                      title={`Group & split ${group.provider} leads by batch size or delimiter`}
+                                    >
+                                      Group
+                                    </button>
+                                  </>
+                                )}
+                                <button
+                                  type="button"
+                                  onClick={() => handleCopyCategory(group)}
+                                  className="p-1.5 rounded bg-gray-800/80 hover:bg-gray-700 text-gray-300 hover:text-white transition text-xs border border-gray-700"
+                                  title={`Copy ${group.provider} targets`}
+                                >
+                                  {isCopied ? (
+                                    <CheckIcon className="w-3.5 h-3.5 text-green-400" />
+                                  ) : (
+                                    <ClipboardIcon className="w-3.5 h-3.5" />
+                                  )}
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => handleExportCategoryTxt(group)}
+                                  className="p-1.5 rounded bg-gray-800/80 hover:bg-gray-700 text-gray-300 hover:text-white transition text-xs border border-gray-700"
+                                  title={`Download ${group.provider} as TXT`}
+                                >
+                                  <FolderOpenIcon className="w-3.5 h-3.5 text-blue-400" />
+                                </button>
+                              </div>
+                            </div>
+
+                            {/* SCROLLABLE TARGETS LIST (PREVIEW CAPPED AT 150 FOR SPEED; ALL INCLUDED IN EXPORT) */}
+                            <div className="flex-grow h-40 overflow-y-auto font-mono text-[11px] text-gray-300 bg-gray-950/70 p-2.5 rounded-lg border border-gray-800 custom-scrollbar space-y-1">
+                              {previewEmails.map((item, idx) => (
+                                <div
+                                  key={idx}
+                                  className="truncate hover:text-white hover:bg-gray-800/50 px-1 py-0.5 rounded transition select-all"
+                                  title={item}
+                                >
+                                  {item}
+                                </div>
+                              ))}
+                              {group.emails.length > previewEmails.length && (
+                                <div className="text-[10px] text-center text-gray-400 italic py-1.5 border-t border-gray-800/80 mt-1 font-sans">
+                                  +{(group.emails.length - previewEmails.length).toLocaleString()} more targets (all included in Copy / Download / ZIP)
+                                </div>
+                              )}
                             </div>
                           </div>
-
-                          {/* SCROLLABLE TARGETS LIST */}
-                          <div className="flex-grow h-40 overflow-y-auto font-mono text-[11px] text-gray-300 bg-gray-950/70 p-2.5 rounded-lg border border-gray-800 custom-scrollbar space-y-1">
-                            {group.emails.map((item, idx) => (
-                              <div
-                                key={idx}
-                                className="truncate hover:text-white hover:bg-gray-800/50 px-1 py-0.5 rounded transition select-all"
-                                title={item}
-                              >
-                                {item}
-                              </div>
-                            ))}
-                          </div>
-                        </div>
-                      );
-                    })}
-                  </div>
+                        );
+                      })}
+                    </div>
+                    {filteredResults.length > visibleCategoryCards && (
+                      <div className="p-3 bg-gray-900/80 border border-gray-800 rounded-xl flex items-center justify-between gap-3 flex-wrap">
+                        <span className="text-xs text-gray-400">
+                          Showing <strong className="text-white">{visibleCategoryCards.toLocaleString()}</strong> of{' '}
+                          <strong className="text-blue-300">{filteredResults.length.toLocaleString()}</strong> MX provider categories (all included in ZIP export)
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() => setVisibleCategoryCards(prev => prev + 40)}
+                          className="px-3.5 py-1.5 rounded-lg bg-blue-700 hover:bg-blue-600 text-white text-xs font-semibold transition"
+                        >
+                          Load +40 Categories
+                        </button>
+                      </div>
+                    )}
+                  </>
                 )}
               </div>
             ) : (
@@ -2873,10 +3363,10 @@ const MXSorter: React.FC<MXSorterProps> = ({
                       <div className="col-span-4">Reason</div>
                     </div>
                     <div className="divide-y divide-gray-800/80 max-h-[55vh] overflow-y-auto custom-scrollbar font-mono text-xs text-gray-300">
-                      {filteredExcludedItems.map((item, idx) => (
+                      {filteredExcludedItems.slice(0, visibleExcludedRows).map((item, idx) => (
                         <div key={idx} className="grid grid-cols-12 px-4 py-2 hover:bg-gray-800/40 items-center transition">
                           <div className="col-span-5 truncate text-red-300 select-all" title={item.item}>
-                            <span className="text-[10px] text-gray-500 w-6 inline-block">{idx + 1}.</span>
+                            <span className="text-[10px] text-gray-500 w-10 inline-block">{(idx + 1).toLocaleString()}.</span>
                             {item.item}
                           </div>
                           <div className="col-span-3">
@@ -2889,6 +3379,21 @@ const MXSorter: React.FC<MXSorterProps> = ({
                           </div>
                         </div>
                       ))}
+                      {filteredExcludedItems.length > visibleExcludedRows && (
+                        <div className="p-3 bg-gray-900/90 flex items-center justify-between gap-3 flex-wrap font-sans">
+                          <span className="text-xs text-gray-400">
+                            Showing <strong className="text-white">{visibleExcludedRows.toLocaleString()}</strong> of{' '}
+                            <strong className="text-purple-300">{filteredExcludedItems.length.toLocaleString()}</strong> excluded items (all included in CSV download)
+                          </span>
+                          <button
+                            type="button"
+                            onClick={() => setVisibleExcludedRows(prev => prev + 500)}
+                            className="px-3 py-1 rounded-lg bg-purple-700 hover:bg-purple-600 text-white text-xs font-semibold transition"
+                          >
+                            Load +500 More
+                          </button>
+                        </div>
+                      )}
                     </div>
                   </div>
                 )}
@@ -2903,10 +3408,10 @@ const MXSorter: React.FC<MXSorterProps> = ({
         isOpen={showFinishModal}
         onClose={() => setShowFinishModal(false)}
         title="MX Provider Sorter"
-        totalItems={results.reduce((acc, g) => acc + g.emails.length, 0)}
+        totalItems={totalResultsCount}
         categoriesCount={results.length}
         autoDownloaded={wasAutoDownloaded}
-        onDownloadZip={handleExportZip}
+        onDownloadZip={(onProgress) => handleExportZip(onProgress, { skipCleanup: true })}
         onOpenSecretVault={handleOpenSecretVaultSave}
         uploadedFileId={tempFileId}
         uploadedFileName={tempFilename}

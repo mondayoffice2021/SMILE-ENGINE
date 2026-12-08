@@ -288,7 +288,7 @@ class JsonTable<T extends { id?: string; key?: string }> {
   private flush(): void {
     try {
       const items = Array.from(this.inMemory.values());
-      const tempPath = `${this.filePath}.${Date.now()}.tmp`;
+      const tempPath = `${this.filePath}.${process.pid}.${crypto.randomUUID().slice(0, 6)}.tmp`;
       fs.writeFileSync(tempPath, JSON.stringify(items, null, 2), 'utf-8');
       fs.renameSync(tempPath, this.filePath);
     } catch (err) {
@@ -1742,7 +1742,7 @@ export const dbMaintenance = {
         if ((excludeDiskPath && full === excludeDiskPath) || (keepTempDiskPath && full === keepTempDiskPath)) {
           continue;
         }
-        try { fs.unlinkSync(full); } catch {}
+        try { fs.rmSync(full, { recursive: true, force: true }); } catch {}
       }
     }
 

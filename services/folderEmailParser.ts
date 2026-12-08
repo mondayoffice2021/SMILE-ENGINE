@@ -1,6 +1,7 @@
 import { extractEmailsFromText } from './dorkHelper';
 import type { ExtractedEmail } from '../types';
 import * as XLSX from 'xlsx';
+import { preprocessRawEmailText, cleanEmailToken } from './emailSanitizer';
 
 /**
  * Reusable Folder & File Email Parsing Engine
@@ -20,12 +21,13 @@ const EXCLUDED_EXTENSIONS = /\.(png|jpg|jpeg|gif|webp|svg|ico|bmp|tiff|css|js|ma
  */
 export function extractEmailsFromRawText(text: string): string[] {
   if (!text) return [];
-  const matches = text.match(EMAIL_REGEX) || [];
+  const prepared = preprocessRawEmailText(text);
+  const matches = prepared.match(EMAIL_REGEX) || [];
   const emailSet = new Set<string>();
 
   for (const match of matches) {
-    const clean = match.toLowerCase().trim();
-    if (!EXCLUDED_EXTENSIONS.test(clean) && clean.includes('.') && clean.length > 5 && clean.length < 120) {
+    const clean = cleanEmailToken(match);
+    if (clean && !EXCLUDED_EXTENSIONS.test(clean) && clean.includes('.') && clean.length > 5 && clean.length < 120) {
       emailSet.add(clean);
     }
   }

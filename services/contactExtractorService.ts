@@ -1,5 +1,7 @@
 import * as XLSX from 'xlsx';
 import { safeFetchJson } from './safeFetch';
+import { detectMxProvider, getParentDomainIfSubdomain } from './mxProviderClassifier';
+import { preprocessRawEmailText, cleanEmailToken } from './emailSanitizer';
 
 export type ContactType = 'email' | 'phone' | 'webmail' | 'website';
 export type MXStatus = 'unchecked' | 'checking' | 'valid' | 'invalid';
@@ -35,29 +37,6 @@ export interface ContactExtractionFilterOptions {
   countryHint?: string;
   autoCheckMX?: boolean;
 }
-
-// Enterprise & Global MX Pattern Definitions
-const MX_PROVIDER_PATTERNS: [string, string[]][] = [
-  ['Google Workspace', ['google.com', 'googlemail.com', 'aspmx.l.google.com', 'l.google.com']],
-  ['Microsoft 365', ['outlook.com', 'protection.outlook.com', 'hotmail.com', 'microsoft.com', 'office365.com', 'mail.protection.outlook.com']],
-  ['Zoho Mail', ['zoho.com', 'zoho.eu', 'zoho.in']],
-  ['Mimecast', ['mimecast.com']],
-  ['Proofpoint', ['pphosted.com', 'ppe-hosted.com', 'proofpoint.com']],
-  ['ProtonMail', ['protonmail.ch', 'proton.me']],
-  ['Fastmail', ['fastmail.com', 'messagingengine.com']],
-  ['GoDaddy', ['secureserver.net']],
-  ['Namecheap / PrivateEmail', ['registrar-servers.com', 'privateemail.com', 'oxcs.net']],
-  ['Amazon SES / WorkMail', ['amazonses.com', 'awsapps.com']],
-  ['OVHcloud', ['ovh.net', 'ovh.com', 'ovh.ca']],
-  ['Rackspace', ['emailsrvr.com']],
-  ['Yandex', ['yandex.net', 'yandex.com', 'yandex.ru']],
-  ['Mailgun', ['mailgun.org', 'mailgun.com']],
-  ['SendGrid', ['sendgrid.net']],
-  ['Brevo / Sendinblue', ['sendinblue.com', 'brevo.com']],
-  ['Cisco IronPort', ['iphmx.com', 'ironport.com']],
-  ['Barracuda', ['barracudanetworks.com', 'ess.barracuda.com']],
-  ['Apple iCloud', ['icloud.com', 'apple.com']]
-];
 
 /**
  * Check MX DNS records for a given domain via DNS-over-HTTPS (Google & Cloudflare fallback)
@@ -103,18 +82,27 @@ export const checkDomainMX = async (
       }
     }
 
+    // 3. Subdomain parent domain fallback (e.g. webmail.loopia.se -> loopia.se)
+    if (!data || !Array.isArray(data.Answer) || data.Answer.length === 0) {
+      const parentDomain = getParentDomainIfSubdomain(cleanDomain);
+      if (parentDomain) {
+        try {
+          const pRes = await safeFetchJson<any>(`https://dns.google/resolve?name=${encodeURIComponent(parentDomain)}&type=MX`);
+          if (pRes.ok && pRes.data && Array.isArray(pRes.data.Answer) && pRes.data.Answer.length > 0) {
+            data = pRes.data;
+          }
+        } catch {
+          // Ignore parent fallback error
+        }
+      }
+    }
+
     if (data && Array.isArray(data.Answer) && data.Answer.length > 0) {
       const servers: string[] = data.Answer
         .map((ans: any) => (ans.data || '').toLowerCase())
         .filter(Boolean);
 
-      let detectedProvider = 'Custom / Private MX';
-      for (const [provider, patterns] of MX_PROVIDER_PATTERNS) {
-        if (servers.some(srv => patterns.some(pat => srv.includes(pat)))) {
-          detectedProvider = provider;
-          break;
-        }
-      }
+      const detectedProvider = detectMxProvider(servers, cleanDomain, { hasMx: true });
 
       const result: MXCheckResult = {
         hasMx: true,
@@ -167,18 +155,17 @@ export const extractEmailsFromText = (text: string, source = 'Text'): ExtractedC
   if (!text) return [];
 
   const emailRegex = /[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}/g;
-  const matches = text.match(emailRegex) || [];
+  const prepared = preprocessRawEmailText(text);
+  const matches = prepared.match(emailRegex) || [];
 
   const junkExtensions = ['.png', '.jpg', '.jpeg', '.gif', '.svg', '.webp', '.bmp', '.ico', '.css', '.js'];
   const results: ExtractedContactItem[] = [];
   const seen = new Set<string>();
 
   for (const raw of matches) {
-    let clean = raw.trim().toLowerCase();
-    // remove trailing dots or punctuation
-    clean = clean.replace(/[.,;:)>\]"']+$/, '');
+    const clean = cleanEmailToken(raw);
 
-    if (clean.length < 5 || !clean.includes('@') || !clean.includes('.')) continue;
+    if (!clean || clean.length < 5 || !clean.includes('@') || !clean.includes('.')) continue;
 
     const parts = clean.split('@');
     if (parts.length !== 2) continue;

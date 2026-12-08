@@ -229,8 +229,7 @@ export async function runDeepLeadCrawler(
   reportProgress('Initializing', 1, 'Connecting to Live Multi-Engine Lead Stream...');
 
   try {
-    const storedApiKey = typeof window !== 'undefined' ? (localStorage.getItem('gemini_api_key') || '') : '';
-    const streamUrl = `/api/leads-stream?keywords=${encodeURIComponent(keywords)}&country=${encodeURIComponent(country)}&targetGoal=${targetGoal}&speedMode=${speedMode}&emailPrefix=${encodeURIComponent(emailPrefix)}&avoidDuplicateCompanies=${avoidDuplicateCompanies}&maxSearchPages=${maxSearchPages}${storedApiKey ? `&apiKey=${encodeURIComponent(storedApiKey)}` : ''}`;
+    const streamUrl = `/api/leads-stream?keywords=${encodeURIComponent(keywords)}&country=${encodeURIComponent(country)}&targetGoal=${targetGoal}&speedMode=${speedMode}&emailPrefix=${encodeURIComponent(emailPrefix)}&avoidDuplicateCompanies=${avoidDuplicateCompanies}&maxSearchPages=${maxSearchPages}`;
 
     const response = await fetch(streamUrl, {
       method: 'GET',

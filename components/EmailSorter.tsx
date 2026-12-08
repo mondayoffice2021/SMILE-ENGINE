@@ -47,9 +47,14 @@ import {
   clearServerDatabase,
   type CloudFileRecord
 } from '../services/cloudFilesClient';
-import { runServerProcessUntilDone, pauseServerProcess, stopServerProcess } from '../services/serverProcessClient';
-import { getLeadStoragePreferences } from '../services/leadStoragePreferences';
+import { runServerProcessUntilDone, pauseServerProcess, stopServerProcess, type LiveFeedEntry } from '../services/serverProcessClient';
+import {
+  getLeadStoragePreferences,
+  runPostProcessCloudCleanup,
+  runPostDownloadCloudCleanup
+} from '../services/leadStoragePreferences';
 import { UploadLeadPromptModal } from './UploadLeadPromptModal';
+import { LiveProcessFeedBanner } from './LiveProcessFeedBanner';
 
 interface EmailSorterProps {
   showToast: (msg: string) => void;
@@ -84,6 +89,14 @@ const EmailSorter: React.FC<EmailSorterProps> = ({
   useActiveWakeLock(isProcessing, 'Country Sorter: Sorting & Filtering');
   const [progress, setProgress] = useState<{ current: number; total: number } | null>(null);
   const [statusText, setStatusText] = useState<string>('Initializing...');
+  const [liveFeed, setLiveFeed] = useState<LiveFeedEntry[]>([]);
+  const [liveMetrics, setLiveMetrics] = useState<{ progress: number; ratePerSec: number; etaSeconds: number | null; isPartialPreview: boolean }>({
+    progress: 0,
+    ratePerSec: 0,
+    etaSeconds: null,
+    isPartialPreview: false
+  });
+  const lastLiveRevRef = useRef<number>(0);
   const [largeFileMode, setLargeFileMode] = useState(false);
   const [useOfflineMode, setUseOfflineMode] = useState(false);
   
@@ -109,6 +122,7 @@ const EmailSorter: React.FC<EmailSorterProps> = ({
   const fileInputRef = useRef<HTMLInputElement>(null);
   const folderInputRef = useRef<HTMLInputElement>(null);
   const rawFileContent = useRef<string | null>(null);
+  const pendingRawFileRef = useRef<File | null>(null);
   const controlRef = useRef({ shouldStop: false, isPaused: false });
 
   // Auto-Download ZIP & Secret Cloud Vault States
@@ -250,6 +264,7 @@ const EmailSorter: React.FC<EmailSorterProps> = ({
   }, [initialEmails]);
 
   const executeFolderLoad = async (files: File[], shouldUploadToServer: boolean, clearPreviousDb: boolean) => {
+    pendingRawFileRef.current = null;
     setIsProcessing(true);
     setStatusText(`Scanning folder (${files.length} files)...`);
     try {
@@ -325,10 +340,14 @@ const EmailSorter: React.FC<EmailSorterProps> = ({
     if (files.length === 0) return;
 
     const prefs = getLeadStoragePreferences();
-    if (prefs.askBeforeUpload) {
-      setPendingPrompt({ kind: 'folder', files });
+    if (prefs.saveToCloud) {
+      if (prefs.askBeforeUpload) {
+        setPendingPrompt({ kind: 'folder', files });
+      } else {
+        await executeFolderLoad(files, true, prefs.autoClearDbOnNewRun);
+      }
     } else {
-      await executeFolderLoad(files, true, prefs.autoClearDbOnNewRun);
+      await executeFolderLoad(files, false, false);
     }
   };
 
@@ -366,6 +385,7 @@ const EmailSorter: React.FC<EmailSorterProps> = ({
     setTempFilename(cloudFile.originalName);
     setLargeFileMode(true);
     rawFileContent.current = null;
+    pendingRawFileRef.current = null;
     setInputText(
       `[SHARED CLOUD FILE: ${cloudFile.originalName}]\n` +
       `Status: Loaded from Cloud File Repository (Zero Browser RAM Used)\n` +
@@ -465,25 +485,39 @@ const EmailSorter: React.FC<EmailSorterProps> = ({
   };
 
   const handleResumeCheckpoint = async (cp: SessionCheckpoint) => {
-    if (cp.processedResults && Array.isArray(cp.processedResults)) {
-      setSortedResults(cp.processedResults);
+    const validResults: SortedGroup[] = Array.isArray(cp.processedResults)
+      ? cp.processedResults.filter((g: any) => g && typeof g.country === 'string' && Array.isArray(g.emails))
+      : [];
+    if (validResults.length > 0) {
+      setSortedResults(validResults);
     }
-    if (cp.auditEvidence && Array.isArray(cp.auditEvidence)) {
-      setDomainAuditMap(new Map(cp.auditEvidence));
+
+    const validAuditEntries: [string, CountryResolutionItem][] = Array.isArray(cp.auditEvidence)
+      ? cp.auditEvidence.filter(
+          (entry: any): entry is [string, CountryResolutionItem] =>
+            Array.isArray(entry) && entry.length === 2 && typeof entry[0] === 'string' && Boolean(entry[1])
+        )
+      : [];
+    if (validAuditEntries.length > 0) {
+      setDomainAuditMap(new Map(validAuditEntries));
     }
+
     if (cp.filterSummary) {
       setFilterSummary(cp.filterSummary);
     }
     if (cp.tempFileId) {
       setTempFileId(cp.tempFileId);
-      setTempFilename(cp.sourceName);
+      setTempFilename(cp.sourceName || cp.title || 'Restored Leads');
     }
-    showToast(`Restored ${cp.processedCount.toLocaleString()} processed leads from auto-save checkpoint!`);
-    
-    // Automatically trigger remaining resolution if remaining domains exist
-    if (cp.remainingItems && cp.remainingItems.length > 0) {
-      showToast(`Continuing sorting for ${cp.remainingItems.length} remaining domains...`);
-      resumeDomainResolution(cp.remainingItems, cp.processedResults || [], cp.auditEvidence || []);
+    showToast(`Restored ${(cp.processedCount || 0).toLocaleString()} processed leads from auto-save checkpoint!`);
+
+    const remaining = Array.isArray(cp.remainingItems) ? cp.remainingItems.filter(Boolean) : [];
+    if (remaining.length > 0) {
+      showToast(`Continuing sorting for ${remaining.length.toLocaleString()} remaining domains...`);
+      await resumeDomainResolution(remaining, validResults, validAuditEntries);
+    } else {
+      clearSessionCheckpoint('country-sorter');
+      setCheckpointRefreshKey(prev => prev + 1);
     }
   };
 
@@ -539,6 +573,20 @@ const EmailSorter: React.FC<EmailSorterProps> = ({
       }
       setTempFileId(null);
       setTempFilename(null);
+      const isPlainTextFile = /\.(txt|csv|tsv|log|json)$/i.test(file.name);
+      pendingRawFileRef.current = isPlainTextFile ? file : null;
+
+      if (isPlainTextFile && file.size > 15 * 1024 * 1024) {
+        rawFileContent.current = null;
+        setLargeFileMode(true);
+        setInputText(
+          `[LOCAL FILE READY: ${file.name}]\n` +
+          `Size: ${(file.size / 1024 / 1024).toFixed(2)} MB (Not saved in Cloud DB)\n\n` +
+          `Click "Filter & Sort Emails" to stream directly on server!`
+        );
+        showToast(`Loaded ${file.name} (${(file.size / 1024 / 1024).toFixed(1)} MB) ready for ephemeral server sorting.`);
+        return;
+      }
 
       const emails = await extractEmailsFromFile(file, {
         onProgress: (stats) => setStatusText(`Reading ${file.name} (${stats.percent}%)...`)
@@ -611,10 +659,14 @@ const EmailSorter: React.FC<EmailSorterProps> = ({
     if (!file) return;
 
     const prefs = getLeadStoragePreferences();
-    if (prefs.askBeforeUpload) {
-      setPendingPrompt({ kind: 'file', file });
+    if (prefs.saveToCloud) {
+      if (prefs.askBeforeUpload) {
+        setPendingPrompt({ kind: 'file', file });
+      } else {
+        await executeFileUpload(file, true, prefs.autoClearDbOnNewRun);
+      }
     } else {
-      await executeFileUpload(file, true, prefs.autoClearDbOnNewRun);
+      await executeFileUpload(file, false, false);
     }
   };
 
@@ -623,11 +675,27 @@ const EmailSorter: React.FC<EmailSorterProps> = ({
     const url = URL.createObjectURL(blob);
     link.setAttribute('href', url);
     link.setAttribute('download', filename);
-    link.style.visibility = 'hidden';
+    link.setAttribute('rel', 'noopener noreferrer');
+    link.style.display = 'none';
     document.body.appendChild(link);
     link.click();
-    document.body.removeChild(link);
-    URL.revokeObjectURL(url);
+    setTimeout(() => {
+      try {
+        if (link.parentNode) link.parentNode.removeChild(link);
+      } catch {}
+    }, 500);
+    setTimeout(() => {
+      try {
+        URL.revokeObjectURL(url);
+      } catch {}
+    }, 60_000);
+    void runPostDownloadCloudCleanup({
+      onCleared: () => {
+        setTempFileId(null);
+        setTempFilename(null);
+      },
+      showToast
+    });
   };
 
   const handleExportGroup = (group: SortedGroup) => {
@@ -654,9 +722,15 @@ const EmailSorter: React.FC<EmailSorterProps> = ({
             return;
         }
 
+        const usedNames = new Set<string>();
         sortedResults.forEach(group => {
-            const safeCountry = group.country.replace(/[^a-z0-9]/gi, '_');
-            const filename = `${safeCountry}_${dateStr}.txt`;
+            const safeCountry = group.country.replace(/[^a-z0-9_-]/gi, '_').replace(/_+/g, '_').replace(/^_|_$/g, '') || 'Country';
+            let filename = `${safeCountry}_${dateStr}.txt`;
+            let n = 2;
+            while (usedNames.has(filename.toLowerCase())) {
+              filename = `${safeCountry}_${n++}_${dateStr}.txt`;
+            }
+            usedNames.add(filename.toLowerCase());
             const content = group.emails.join('\n');
             folder.file(filename, content);
         });
@@ -695,7 +769,12 @@ const EmailSorter: React.FC<EmailSorterProps> = ({
             folder.file(`_SEPARATED_UNWANTED_EMAILS_${dateStr}.txt`, excludedContent);
         }
 
-        const content = await zip.generateAsync({ type: "blob" });
+        const content = await zip.generateAsync({
+          type: "blob",
+          mimeType: "application/zip",
+          compression: "DEFLATE",
+          compressionOptions: { level: 6 }
+        });
         downloadBlob(content, `${folderName}.zip`);
         showToast("Downloaded all files as ZIP (clean business emails + separated unwanted emails + audit report).");
 
@@ -815,6 +894,7 @@ const EmailSorter: React.FC<EmailSorterProps> = ({
           setLargeFileMode(false);
           rawFileContent.current = null;
       }
+      pendingRawFileRef.current = null;
       setTempFileId(null);
       setTempFilename(null);
       setInputText(e.target.value);
@@ -854,22 +934,38 @@ const EmailSorter: React.FC<EmailSorterProps> = ({
   const processEmails = async () => {
     const contentToProcess = largeFileMode && rawFileContent.current ? rawFileContent.current : inputText;
 
-    if (!contentToProcess.trim() && !(tempFileId && !tempFileId.startsWith('tmp_'))) {
+    if (!contentToProcess.trim() && !pendingRawFileRef.current && !(tempFileId && !tempFileId.startsWith('tmp_'))) {
       showToast("Please enter emails to sort.");
       return;
     }
 
     const persistentFileId = tempFileId && !tempFileId.startsWith('tmp_') ? tempFileId : null;
     const prefs = getLeadStoragePreferences();
-    if (!persistentFileId && prefs.askBeforeUpload) {
-      setPendingPrompt({ kind: 'run' });
+    if (!persistentFileId) {
+      if (prefs.saveToCloud) {
+        if (prefs.askBeforeUpload) {
+          setPendingPrompt({ kind: 'run' });
+          return;
+        }
+        await executeCountryRun({
+          uploadFirst: true,
+          clearPreviousDb: prefs.autoClearDbOnNewRun,
+          ephemeral: false
+        });
+      } else {
+        await executeCountryRun({
+          uploadFirst: false,
+          clearPreviousDb: false,
+          ephemeral: true
+        });
+      }
       return;
     }
 
     await executeCountryRun({
-      uploadFirst: !persistentFileId,
+      uploadFirst: false,
       clearPreviousDb: prefs.autoClearDbOnNewRun,
-      ephemeral: false
+      ephemeral: !prefs.saveToCloud
     });
   };
 
@@ -880,10 +976,15 @@ const EmailSorter: React.FC<EmailSorterProps> = ({
     setIsPaused(false);
     setIsProcessing(true);
     setSortedResults([]);
-    setProgress({ current: 0, total: 100 });
+    setDomainAuditMap(new Map());
+    setFilterSummary(null);
+    setLiveFeed([]);
+    setLiveMetrics({ progress: 0, ratePerSec: 0, etaSeconds: null, isPartialPreview: false });
+    lastLiveRevRef.current = 0;
+    setProgress({ current: 0, total: 0 });
     setStatusText(
       runOpts.ephemeral
-        ? 'Running high-speed Country Sorter on server (without saving lead to DB)...'
+        ? 'Running high-speed Country Sorter on server (not saved in cloud)...'
         : 'Uploading & running high-speed Country Sorter on server...'
     );
 
@@ -891,8 +992,14 @@ const EmailSorter: React.FC<EmailSorterProps> = ({
     try {
       let persistentFileId = tempFileId && !tempFileId.startsWith('tmp_') ? tempFileId : undefined;
       const rawFallback = rawFileContent.current || (!largeFileMode ? contentToProcess : undefined);
+      const rawFile = pendingRawFileRef.current;
 
-      if (runOpts.uploadFirst && !persistentFileId && rawFallback?.trim()) {
+      if (runOpts.uploadFirst && !persistentFileId && rawFile) {
+        const record = await uploadToCloudFiles(rawFile, 'country-sorter', undefined, runOpts.clearPreviousDb);
+        persistentFileId = record.id;
+        setTempFileId(record.id);
+        setTempFilename(record.originalName);
+      } else if (runOpts.uploadFirst && !persistentFileId && rawFallback?.trim()) {
         const record = await uploadTextToCloudFiles(
           rawFallback,
           'country-sorter',
@@ -912,7 +1019,8 @@ const EmailSorter: React.FC<EmailSorterProps> = ({
         {
           mode: 'country-sort',
           fileId: persistentFileId,
-          rawText: !persistentFileId ? rawFallback : undefined,
+          file: !persistentFileId && runOpts.ephemeral ? rawFile : undefined,
+          rawText: !persistentFileId && !(runOpts.ephemeral && rawFile) ? rawFallback : undefined,
           filename: tempFilename || `country_leads_${new Date().toISOString().slice(0, 10)}.txt`,
           sourceTab: 'country-sorter',
           options: {
@@ -938,6 +1046,29 @@ const EmailSorter: React.FC<EmailSorterProps> = ({
             if (task.totalItems > 0) {
               setProgress({ current: task.processedItems, total: task.totalItems });
             }
+            if (Array.isArray(task.liveFeed)) {
+              setLiveFeed(task.liveFeed);
+            }
+            setLiveMetrics({
+              progress: task.progress || 0,
+              ratePerSec: task.ratePerSec || 0,
+              etaSeconds: task.etaSeconds ?? null,
+              isPartialPreview: Boolean(task.isPartialPreview)
+            });
+            const incoming = task.liveResult;
+            const rev = task.rev || 0;
+            if (incoming && (rev === 0 || rev !== lastLiveRevRef.current)) {
+              lastLiveRevRef.current = rev;
+              if (Array.isArray(incoming.sortedResults)) {
+                setSortedResults(incoming.sortedResults);
+              }
+              if (Array.isArray(incoming.auditEntries)) {
+                setDomainAuditMap(new Map<string, CountryResolutionItem>(incoming.auditEntries));
+              }
+              if (incoming.filterSummary !== undefined) {
+                setFilterSummary(incoming.filterSummary);
+              }
+            }
           }
         }
       );
@@ -951,7 +1082,6 @@ const EmailSorter: React.FC<EmailSorterProps> = ({
       setSortedResults(srvSorted);
       setDomainAuditMap(srvAudit);
       setFilterSummary(srvFilter);
-      window.dispatchEvent(new CustomEvent('smile-storage-updated'));
 
       if (srvSorted.length === 0 && srvFilter && srvFilter.excludedEmails.length > 0) {
         setResultsActiveTab('unwanted');
@@ -959,6 +1089,11 @@ const EmailSorter: React.FC<EmailSorterProps> = ({
         setStatusText('All inputs separated as unwanted');
         setIsProcessing(false);
         setProgress(null);
+        await runPostProcessCloudCleanup({
+          fileId: persistentFileId,
+          onCleared: () => { setTempFileId(null); setTempFilename(null); }
+        });
+        window.dispatchEvent(new CustomEvent('smile-storage-updated'));
         return;
       }
 
@@ -983,6 +1118,12 @@ const EmailSorter: React.FC<EmailSorterProps> = ({
           setShowFinishModal(true);
         }
       }
+
+      await runPostProcessCloudCleanup({
+        fileId: persistentFileId,
+        onCleared: () => { setTempFileId(null); setTempFilename(null); }
+      });
+      window.dispatchEvent(new CustomEvent('smile-storage-updated'));
 
       setIsProcessing(false);
       setIsPaused(false);
@@ -1284,6 +1425,10 @@ const EmailSorter: React.FC<EmailSorterProps> = ({
           setTempFileId(null);
           setTempFilename(null);
         }
+        await runPostProcessCloudCleanup({
+          fileId: tempFileId,
+          onCleared: () => { setTempFileId(null); setTempFilename(null); }
+        });
       }
 
     } catch (error: any) {
@@ -1951,6 +2096,15 @@ const EmailSorter: React.FC<EmailSorterProps> = ({
                               <ShieldCheckIcon className="w-3.5 h-3.5 mr-1 text-emerald-400" />
                               <span>To Validator</span>
                             </button>
+                            <button
+                              type="button"
+                              onClick={() => handleTransferSelectedCountriesToTab('batch-sorter')}
+                              disabled={selectedCountryGroups.length === 0}
+                              className="flex items-center px-2.5 py-1.5 bg-cyan-950/70 hover:bg-cyan-800 disabled:opacity-40 text-cyan-200 border border-cyan-600/50 rounded-lg text-xs font-bold transition shadow-sm"
+                              title="Split & format selected categories into sized batch groups"
+                            >
+                              <span>To Batch Group</span>
+                            </button>
                           </>
                         )}
 
@@ -2015,10 +2169,30 @@ const EmailSorter: React.FC<EmailSorterProps> = ({
 
                 {/* Country Breakdown Cards Grid */}
                 <div className="flex-grow overflow-y-auto p-4 custom-scrollbar space-y-4 bg-gray-900/20">
+                   {isProcessing && (
+                      <LiveProcessFeedBanner
+                        title="Country Sorter Stream"
+                        statusText={statusText}
+                        isPaused={isPaused}
+                        processed={progress?.current || 0}
+                        total={progress?.total || 0}
+                        progress={liveMetrics.progress}
+                        ratePerSec={liveMetrics.ratePerSec}
+                        etaSeconds={liveMetrics.etaSeconds}
+                        liveFeed={liveFeed}
+                        isPartialPreview={liveMetrics.isPartialPreview}
+                        unitLabel="domains"
+                      />
+                   )}
                    {sortedResults.length === 0 && !isProcessing ? (
                       <div className="flex flex-col items-center justify-center h-full text-gray-500 opacity-60">
                          <ArrowPathIcon className="w-12 h-12 mb-3" />
                          <p className="text-sm">Enter emails and click 'Start Sorting' to organize clean business leads by country</p>
+                      </div>
+                   ) : sortedResults.length === 0 && isProcessing ? (
+                      <div className="flex flex-col items-center justify-center py-10 text-gray-400">
+                         <ArrowPathIcon className="w-8 h-8 mb-2 animate-spin text-blue-400" />
+                         <p className="text-xs">Country cards will appear here live as domains resolve...</p>
                       </div>
                    ) : (
                       <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
@@ -2098,6 +2272,17 @@ const EmailSorter: React.FC<EmailSorterProps> = ({
                                            title={`Transfer ${group.country} leads to Email Validator`}
                                          >
                                            Val
+                                         </button>
+                                         <button
+                                           type="button"
+                                           onClick={() => {
+                                             onNavigateTab('batch-sorter', group.emails);
+                                             showToast(`Moved ${group.country} leads to Batch Sorter & Grouper!`);
+                                           }}
+                                           className="px-1.5 py-1 text-xs font-semibold bg-gray-800 hover:bg-cyan-900/60 text-cyan-300 rounded border border-gray-700 transition"
+                                           title={`Split & group ${group.country} leads by batch size or delimiter`}
+                                         >
+                                           Group
                                          </button>
                                        </>
                                      )}

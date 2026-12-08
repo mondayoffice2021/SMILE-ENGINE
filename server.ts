@@ -2,6 +2,9 @@ import express from "express";
 import path from "path";
 import net from "net";
 import dns from "dns";
+try {
+  dns.setDefaultResultOrder("ipv4first");
+} catch {}
 import crypto from "crypto";
 import { promisify } from "util";
 import nodemailer from "nodemailer";
@@ -12,7 +15,6 @@ import {
   searchExecutiveLeadership,
   crawlWebsiteForLeads,
   deepCrawlCompanyWebsites,
-  fetchLeadsViaGemini,
   cleanEmail,
   extractEmailsFromHtml,
   cleanCompanyName,
@@ -30,6 +32,7 @@ import { registerAdminRoutes } from "./server/admin";
 import { registerVaultAndTempRoutes } from "./server/vaultAndTempRoutes";
 import { registerCompanyDiscoveryRoutes } from "./server/companyDiscoveryRoutes";
 import { registerServerProcessRoutes } from "./server/serverProcessor";
+import { registerBatchSortRoutes } from "./server/batchSortRoutes";
 import { resolveMxCached, validateSmtp, runWithConcurrency, isPort25Blocked } from "./server/networkEngine";
 
 // Network MX & SMTP validation helpers live in ./server/networkEngine.ts
@@ -71,6 +74,7 @@ async function startServer() {
   registerVaultAndTempRoutes(app);
   registerCompanyDiscoveryRoutes(app);
   registerServerProcessRoutes(app);
+  registerBatchSortRoutes(app);
 
   // API Routes
   app.get("/api/health", (req, res) => {
@@ -1672,8 +1676,6 @@ async function startServer() {
       res.write(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`);
     };
 
-    const userApiKey = String(req.query.apiKey || req.headers['x-gemini-api-key'] || '').trim();
-    const effectiveApiKey = userApiKey || process.env.GEMINI_API_KEY;
 
     // Delays based on requested search speed mode
     const siteDelay = speedMode === "accurate" ? 1400 : speedMode === "balanced" ? 600 : 200;
@@ -1759,45 +1761,7 @@ async function startServer() {
       sendEvent("lead", leadItem);
     };
 
-    // 1. PHASE 1: Real-Time B2B Enterprise AI Intelligence Discovery Booster
-    if (effectiveApiKey) {
-      sendEvent("progress", {
-        status: `[AI Intelligence Engine]: Discovering authenticated ${keywords} companies in ${country}...`,
-        currentCount: totalDiscovered,
-        targetGoal,
-        crawledUrls: crawledSitesCount,
-        speedLeadsPerMin: 0
-      });
-
-      try {
-        const aiLeads = await fetchLeadsViaGemini(keywords, country, 30, effectiveApiKey);
-        if (Array.isArray(aiLeads) && aiLeads.length > 0) {
-          for (const aiLead of aiLeads) {
-            if (isAborted || totalDiscovered >= targetGoal) break;
-            await processAndStreamLead(aiLead, "Gemini AI", 1);
-          }
-
-          // Deep spider the websites discovered by AI for phone numbers, contact persons, and roles
-          const topAiSites = aiLeads.slice(0, 10);
-          for (const s of topAiSites) {
-            if (isAborted || totalDiscovered >= targetGoal) break;
-            if (s.sourceUrl) {
-              crawledSitesCount++;
-              try {
-                const deepContacts = await crawlWebsiteForLeads(s.sourceUrl, s.companyName, country, { deepCrawl: true, engine: "Deep Spider", page: 1 });
-                for (const dc of deepContacts) {
-                  await processAndStreamLead(dc, "Deep Spider", 1);
-                }
-              } catch {}
-            }
-          }
-        }
-      } catch (err: any) {
-        console.warn("[handleLeadsStream] AI booster notice:", err?.message);
-      }
-    }
-
-    // 2. PHASE 2: Multi-Engine Web Crawler (Google, Bing, Yahoo, DuckDuckGo)
+    // Multi-Engine Web Crawler (Google, Bing, Yahoo, DuckDuckGo)
     const ENGINES = ["google", "bing", "yahoo", "duckduckgo"];
     let currentEngineIdx = 0;
 
@@ -2112,9 +2076,9 @@ async function startServer() {
     });
   });
 
-  // High-Speed Batch Domain DNS MX Verification Endpoint (100 concurrent workers + TTL cache)
+  // High-Speed Batch Domain DNS MX Verification Endpoint (100 concurrent workers + TTL cache + optional webmail fingerprint)
   app.post("/api/verify-mx-batch", async (req, res) => {
-    const { domains, checkA = false } = req.body || {};
+    const { domains, checkA = false, detectWebmail = false } = req.body || {};
     if (!Array.isArray(domains) || domains.length === 0) {
       return res.status(400).json({ error: "Domains array required" });
     }
@@ -2124,14 +2088,16 @@ async function startServer() {
       new Set(
         domains
           .filter((d: any) => typeof d === "string")
-          .map((d: string) => d.toLowerCase().replace(/^(?:https?:\/\/)?(?:www\.)?/, "").split("/")[0].trim())
+          .map((d: string) => d.toLowerCase().replace(/^(?:https?:\/\/)?(?:www\.)?/, "").split("/")[0].split("?")[0].split("#")[0].split(":")[0].trim())
           .filter((d: string) => d && d.includes(".") && !d.includes(" "))
       )
     );
 
-    const results: Record<string, { isLive: boolean; hasMx: boolean; hasA?: boolean; mxHost?: string; mxRecords?: string[]; provider?: string; error?: string }> = {};
-    await runWithConcurrency(uniqueDomains, 100, async (domain) => {
-      const entry = await resolveMxCached(domain, Boolean(checkA));
+    const probeWebmail = Boolean(detectWebmail);
+    const concurrency = probeWebmail ? 60 : 100;
+    const results: Record<string, { isLive: boolean; hasMx: boolean; hasA?: boolean; mxHost?: string; mxRecords?: string[]; provider?: string; webmail?: string; error?: string }> = {};
+    await runWithConcurrency(uniqueDomains, concurrency, async (domain) => {
+      const entry = await resolveMxCached(domain, Boolean(checkA), probeWebmail);
       results[domain] = {
         isLive: entry.isLive,
         hasMx: entry.hasMx,
@@ -2139,6 +2105,7 @@ async function startServer() {
         mxHost: entry.mxHost,
         mxRecords: entry.mxRecords,
         provider: entry.provider,
+        webmail: entry.webmail || undefined,
         error: entry.error,
       };
     });
@@ -2149,19 +2116,16 @@ async function startServer() {
     });
   });
 
-  // Live Domain Website & Google Search Intelligence Endpoint
+  // Live Domain Website & Search Intelligence Endpoint (Native, No AI API)
   app.post("/api/domain-intelligence", async (req, res) => {
-    const { domains, apiKey } = req.body;
+    const { domains } = req.body;
     if (!Array.isArray(domains) || domains.length === 0) {
       return res.status(400).json({ error: "Domains array required" });
     }
 
-    const headerKey = req.headers['x-gemini-api-key'] as string;
-    const effectiveKey = (typeof apiKey === 'string' && apiKey.trim()) || (headerKey && headerKey.trim()) || process.env.GEMINI_API_KEY;
-
     try {
-      console.log(`[Domain Intelligence API] Request for ${domains.length} domains (Key provided: ${Boolean(effectiveKey)})`);
-      const results = await enrichDomainsIntelligence(domains, effectiveKey);
+      console.log(`[Domain Intelligence API] Request for ${domains.length} domains (live web crawler + taxonomy)`);
+      const results = await enrichDomainsIntelligence(domains);
       res.json({ results });
     } catch (err: any) {
       console.error("[Domain Intelligence API] Error:", err?.message || err);
@@ -2169,19 +2133,16 @@ async function startServer() {
     }
   });
 
-  // Deep Country Resolution Endpoint (Website Contact & Multi-Engine Search)
+  // Deep Country Resolution Endpoint (Website Contact & Multi-Engine Search, No AI API)
   app.post("/api/deep-country-resolve", async (req, res) => {
-    const { domains, apiKey } = req.body;
+    const { domains } = req.body;
     if (!Array.isArray(domains) || domains.length === 0) {
       return res.status(400).json({ error: "Domains array required" });
     }
 
-    const headerKey = req.headers['x-gemini-api-key'] as string;
-    const effectiveKey = (typeof apiKey === 'string' && apiKey.trim()) || (headerKey && headerKey.trim()) || process.env.GEMINI_API_KEY;
-
     try {
       console.log(`[Deep Country API] Resolving ${domains.length} domains (30x parallel contact scraping + Search engines)...`);
-      const results = await resolveBatchDomainsDeeply(domains, effectiveKey, 30);
+      const results = await resolveBatchDomainsDeeply(domains, undefined, 30);
       res.json({ results });
     } catch (err: any) {
       console.error("[Deep Country API] Error:", err?.message || err);
@@ -2223,23 +2184,19 @@ async function startServer() {
     }
   });
 
-  // Automated Country-Specific Email Translation Engine Endpoint
+  // Automated Country-Specific Email Translation Engine Endpoint (Keyless, No AI API)
   app.post("/api/translate-email", async (req, res) => {
-    const { subject = '', body = '', targetLanguage, targetCountry, apiKey } = req.body || {};
+    const { subject = '', body = '', targetLanguage, targetCountry } = req.body || {};
     if (!targetLanguage || (!subject && !body)) {
       return res.status(400).json({ error: "targetLanguage and at least subject or body are required" });
     }
-
-    const headerKey = req.headers['x-gemini-api-key'] as string;
-    const effectiveKey = (typeof apiKey === 'string' && apiKey.trim()) || (headerKey && headerKey.trim()) || process.env.GEMINI_API_KEY;
 
     try {
       const result = await translateEmailContent({
         subject,
         body,
         targetLanguage,
-        targetCountry,
-        apiKey: effectiveKey
+        targetCountry
       });
       res.json(result);
     } catch (err: any) {

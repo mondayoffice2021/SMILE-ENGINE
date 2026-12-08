@@ -12,7 +12,8 @@ import { FolderExtractor } from './components/FolderExtractor';
 import { BulkUrlOpener } from './components/BulkUrlOpener';
 import { FileTextContactExtractor } from './components/FileTextContactExtractor';
 import { CompanyEmailDiscovery } from './components/CompanyEmailDiscovery';
-import { findAndExtractEmails, suggestKeywords, generateDeepSearchPlan, analyzeCompanyFromEmail, setGlobalApiKey } from './services/geminiService';
+import { BatchSorterExporter } from './components/BatchSorterExporter';
+import { findAndExtractEmails, suggestKeywords, generateDeepSearchPlan, analyzeCompanyFromEmail } from './services/geminiService';
 import { buildDorkQuery, getCountryCcTLD, getSearchEngineUrl, SEARCH_ENGINES_LIST, EMAIL_PREFIX_OPTIONS, extractEmailsFromText } from './services/dorkHelper';
 import { filterDuplicateCompanies } from './services/duplicateChecker';
 import { extractLeadsFromFiles } from './services/folderEmailParser';
@@ -208,26 +209,6 @@ const App: React.FC = () => {
   const stopSearchRef = useRef(false);
 
   const [toast, setToast] = useState<{ message: string; visible: boolean }>({ message: '', visible: false });
-
-  // Init API Key from storage
-  useEffect(() => {
-    const storedKey = localStorage.getItem('gemini_api_key');
-    if (storedKey) {
-      setGlobalApiKey(storedKey);
-    }
-  }, []);
-
-  const handleSaveApiKey = (key: string) => {
-    if (key) {
-      localStorage.setItem('gemini_api_key', key);
-      setGlobalApiKey(key);
-      showToast("API Key updated successfully.");
-    } else {
-      localStorage.removeItem('gemini_api_key');
-      setGlobalApiKey('');
-      showToast("API Key cleared. Using default if available.");
-    }
-  };
 
   const showToast = (message: string) => {
     setToast({ message, visible: true });
@@ -689,6 +670,7 @@ const App: React.FC = () => {
   const [mxSorterInitialTargets, setMxSorterInitialTargets] = useState<string[]>([]);
   const [countrySorterInitialEmails, setCountrySorterInitialEmails] = useState<string[]>([]);
   const [analyzerInitialEmails, setAnalyzerInitialEmails] = useState<string[]>([]);
+  const [batchSorterInitialEmails, setBatchSorterInitialEmails] = useState<string[]>([]);
 
   const handleNavigateWithPayload = useCallback((targetTab: TabKey, payload?: { emails?: string[]; leads?: ExtractedEmail[] }) => {
     if (payload?.leads && payload.leads.length > 0) {
@@ -721,6 +703,8 @@ const App: React.FC = () => {
         setCountrySorterInitialEmails(uniqueEmails);
       } else if (targetTab === 'analyzer') {
         setAnalyzerInitialEmails(uniqueEmails);
+      } else if (targetTab === 'batch-sorter') {
+        setBatchSorterInitialEmails(uniqueEmails);
       }
     }
     setActiveTab(targetTab);
@@ -1414,7 +1398,6 @@ const App: React.FC = () => {
       <SettingsModal 
         isOpen={isSettingsOpen} 
         onClose={() => setIsSettingsOpen(false)} 
-        onSave={handleSaveApiKey} 
       />
 
       <AuthModal
@@ -1759,6 +1742,14 @@ const App: React.FC = () => {
                   currentUser={currentUser}
                   onOpenAuth={() => setIsAuthModalOpen(true)}
                   onNavigateToServerJobs={() => setActiveTab('server-jobs')}
+                />
+              </div>
+
+              {/* TAB 8B: Batch Sorter & Size/Delimiter Grouper */}
+              <div className={activeTab === 'batch-sorter' ? 'block' : 'hidden'}>
+                <BatchSorterExporter
+                  showToast={showToast}
+                  initialEmails={batchSorterInitialEmails}
                 />
               </div>
 

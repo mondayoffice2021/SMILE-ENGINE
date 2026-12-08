@@ -35,6 +35,10 @@ import { MasterTaxonomyViewer } from './MasterTaxonomyViewer';
 import { matchMasterCategory, getAllCategories } from '../constants/masterProductTaxonomy';
 import { CloudDbActionBar } from './CloudDbActionBar';
 import type { UserProfile } from '../services/serverApiClient';
+import { extractNormalizedEmailsFromText } from '../services/emailSanitizer';
+import { triggerBlobDownload } from '../services/browserDownload';
+import { LiveProcessFeedBanner } from './LiveProcessFeedBanner';
+import type { LiveFeedEntry } from '../services/serverProcessClient';
 
 interface EmailAnalyzerProps {
   showToast: (msg: string) => void;
@@ -63,6 +67,11 @@ const EmailAnalyzer: React.FC<EmailAnalyzerProps> = ({
   const [isPaused, setIsPaused] = useState(false);
   const [progress, setProgress] = useState<{ current: number; total: number } | null>(null);
   const [statusText, setStatusText] = useState<string>('Idle');
+  const [liveFeed, setLiveFeed] = useState<LiveFeedEntry[]>([]);
+  const [liveRate, setLiveRate] = useState<number>(0);
+  const [liveEta, setLiveEta] = useState<number | null>(null);
+  const [repairedCount, setRepairedCount] = useState<number>(0);
+  const feedSeqRef = useRef<number>(0);
   const [ignoredCount, setIgnoredCount] = useState<number>(0);
   const [largeFileMode, setLargeFileMode] = useState(false);
   const [useOfflineMode, setUseOfflineMode] = useState(false);
@@ -118,8 +127,7 @@ const EmailAnalyzer: React.FC<EmailAnalyzerProps> = ({
     setRefreshingDomain(companyToRefresh.domain);
     showToast(`Querying Google & live website for ${companyToRefresh.companyName}...`);
     try {
-      const apiKey = localStorage.getItem('gemini_api_key') || '';
-      const freshResults = await fetchDomainIntelligence([companyToRefresh.domain], apiKey);
+      const freshResults = await fetchDomainIntelligence([companyToRefresh.domain]);
       if (freshResults.length > 0) {
         const updated: CompanyIntel = {
           ...freshResults[0],
@@ -272,15 +280,7 @@ const EmailAnalyzer: React.FC<EmailAnalyzerProps> = ({
   };
 
   const downloadBlob = (blob: Blob, filename: string) => {
-    const link = document.createElement('a');
-    const url = URL.createObjectURL(blob);
-    link.setAttribute('href', url);
-    link.setAttribute('download', filename);
-    link.style.visibility = 'hidden';
-    document.body.appendChild(link);
-    link.click();
-    document.body.removeChild(link);
-    URL.revokeObjectURL(url);
+    triggerBlobDownload(blob, filename);
   };
 
   const handleStop = () => {
@@ -604,17 +604,58 @@ const EmailAnalyzer: React.FC<EmailAnalyzerProps> = ({
     setIsProcessing(true);
     setCompanies([]);
     setIgnoredCount(0);
-    setStatusText('Extracting corporate domains...');
+    setLiveFeed([]);
+    setLiveRate(0);
+    setLiveEta(null);
+    setRepairedCount(0);
+    feedSeqRef.current = 0;
+    setStatusText('Extracting, repairing (U003 / <>) & grouping corporate domains...');
+
+    const pushAnalyzerFeed = (item: string, label: string, detail?: string, tone: LiveFeedEntry['tone'] = 'good') => {
+      feedSeqRef.current += 1;
+      const entry: LiveFeedEntry = { seq: feedSeqRef.current, item, label, detail, tone, ts: Date.now() };
+      setLiveFeed(prev => [entry, ...prev].slice(0, 30));
+    };
+
+    const buildOfflineCompany = (domain: string, emails: string[]): CompanyIntel => {
+      const industry = classifyIndustryOffline(domain) || 'General Business';
+      const matchedTax = matchMasterCategory(domain);
+      const root = domain.replace(/\.[a-z]{2,}(\.[a-z]{2,})?$/i, '').replace(/^www\./, '');
+      const companyName = root
+        .split(/[-_]+/)
+        .filter(Boolean)
+        .map(w => w.charAt(0).toUpperCase() + w.slice(1))
+        .join(' ') || domain;
+      return {
+        domain,
+        companyName,
+        industry: matchedTax?.category.parentIndustry || industry,
+        productCategory: matchedTax?.category.name || `${industry} Solutions`,
+        subCategory: matchedTax ? matchedTax.category.relatedKeywords.slice(0, 3).join(', ') : `${industry} Solutions`,
+        primaryProducts: matchedTax ? matchedTax.category.productKeywords.slice(0, 4) : undefined,
+        overview: `${companyName} is an active enterprise operating on domain ${domain}.${matchedTax ? ` Specializes in ${matchedTax.category.name} (${matchedTax.category.relatedKeywords.slice(0, 3).join(', ')}).` : ''}`,
+        businessModel: 'B2B',
+        headquarters: classifyCountryOffline(domain) || 'Global',
+        websiteUrl: `https://${domain}`,
+        websiteStatus: 'online',
+        confidenceScore: matchedTax ? 90 : 72,
+        isAiEnhanced: false,
+        emails
+      };
+    };
 
     try {
-      // 1. Parse & filter public webmail
-      const rawEmails = contentToProcess.split(/[\s,;]+/).map(e => e.trim().toLowerCase()).filter(e => e.includes('@'));
+      // 1. Parse, normalize U003 / <> symbols & filter public webmail
+      const { emails: rawEmails, repairedCount: fixedCnt } = extractNormalizedEmailsFromText(contentToProcess);
+      setRepairedCount(fixedCnt);
       const uniqueEmails = new Set<string>();
       let publicCount = 0;
 
       rawEmails.forEach(email => {
-        const domain = email.split('@')[1]?.toLowerCase().trim();
-        if (!domain) return;
+        const atIdx = email.indexOf('@');
+        if (atIdx <= 0) return;
+        const domain = email.slice(atIdx + 1).toLowerCase().trim().replace(/^www\./, '');
+        if (!domain || !domain.includes('.')) return;
         if (removePublicEmails && isPublicDomain(domain)) {
           publicCount++;
         } else {
@@ -633,7 +674,7 @@ const EmailAnalyzer: React.FC<EmailAnalyzerProps> = ({
       // 2. Group emails by domain
       const domainToEmailsMap = new Map<string, string[]>();
       uniqueEmails.forEach(email => {
-        const domain = email.split('@')[1].toLowerCase().trim();
+        const domain = email.slice(email.indexOf('@') + 1).toLowerCase().trim().replace(/^www\./, '');
         if (!domainToEmailsMap.has(domain)) {
           domainToEmailsMap.set(domain, []);
         }
@@ -642,91 +683,114 @@ const EmailAnalyzer: React.FC<EmailAnalyzerProps> = ({
 
       const uniqueDomains = Array.from(domainToEmailsMap.keys());
       const totalDomains = uniqueDomains.length;
+      const startedAt = Date.now();
+      setProgress({ current: 0, total: totalDomains });
 
-      // MODE 1: Fast Offline Keyword Classification
+      // MODE 1: Fast Offline Keyword Classification (chunked for responsive live UI on large lists)
       if (useOfflineMode) {
-        setStatusText('Instant keyword categorization & master taxonomy matching...');
-        const localCompanies: CompanyIntel[] = uniqueDomains.map(domain => {
-          const industry = classifyIndustryOffline(domain) || 'General Business';
-          const matchedTax = matchMasterCategory(domain);
-          const root = domain.replace(/\.[a-z]{2,}(\.[a-z]{2,})?$/i, '').replace(/^www\./, '');
-          const companyName = root.charAt(0).toUpperCase() + root.slice(1);
-          return {
-            domain,
-            companyName,
-            industry: matchedTax?.category.parentIndustry || industry,
-            productCategory: matchedTax?.category.name || `${industry} Solutions`,
-            subCategory: matchedTax ? matchedTax.category.relatedKeywords.slice(0, 3).join(', ') : `${industry} Solutions`,
-            primaryProducts: matchedTax ? matchedTax.category.productKeywords.slice(0, 4) : undefined,
-            overview: `${companyName} is an active enterprise operating on domain ${domain}.${matchedTax ? ` Specializes in ${matchedTax.category.name} (${matchedTax.category.relatedKeywords.slice(0, 3).join(', ')}).` : ''}`,
-            businessModel: 'B2B',
-            headquarters: classifyCountryOffline(domain) || 'Global',
-            websiteUrl: `https://${domain}`,
-            websiteStatus: 'online',
-            confidenceScore: matchedTax ? 92 : 75,
-            isAiEnhanced: false,
-            emails: domainToEmailsMap.get(domain) || []
-          };
-        });
+        setStatusText(`Instant product taxonomy matching across ${totalDomains.toLocaleString()} domains...`);
+        const localCompanies: CompanyIntel[] = [];
+        const CHUNK = 250;
+        for (let i = 0; i < totalDomains; i += CHUNK) {
+          if (controlRef.current.shouldStop) break;
+          const slice = uniqueDomains.slice(i, i + CHUNK);
+          for (const domain of slice) {
+            const comp = buildOfflineCompany(domain, domainToEmailsMap.get(domain) || []);
+            localCompanies.push(comp);
+          }
+          const done = Math.min(i + CHUNK, totalDomains);
+          const elapsed = Math.max(0.05, (Date.now() - startedAt) / 1000);
+          const rate = Math.round((done / elapsed) * 10) / 10;
+          setLiveRate(rate);
+          setLiveEta(rate > 0 ? Math.round((totalDomains - done) / rate) : 0);
+          setProgress({ current: done, total: totalDomains });
+          const sample = localCompanies[localCompanies.length - 1];
+          if (sample) {
+            pushAnalyzerFeed(sample.domain, sample.productCategory || sample.industry, `${sample.emails.length} addr • ${sample.headquarters}`, 'good');
+          }
+          setCompanies([...localCompanies]);
+          if (done < totalDomains) await new Promise<void>(r => setTimeout(r, 0));
+        }
 
-        setCompanies(localCompanies);
-        showToast(`Instant classification completed for ${localCompanies.length} companies!`);
+        const repairNote = fixedCnt > 0 ? ` (${fixedCnt} repaired from U003/<>)` : '';
+        showToast(`Instant classification completed for ${localCompanies.length.toLocaleString()} companies${repairNote}!`);
         setIsProcessing(false);
         setStatusText('Idle');
         return;
       }
 
-      // MODE 2: High-Accuracy Deep Web & Meta Intelligence (Batched)
-      const BATCH_SIZE = 12;
+      // MODE 2: High-Accuracy Deep Web & Meta Intelligence (Live micro-batches of 4 for fast streaming updates)
+      const BATCH_SIZE = 4;
       const accumulatedCompanies: CompanyIntel[] = [];
 
       for (let i = 0; i < totalDomains; i += BATCH_SIZE) {
         if (controlRef.current.shouldStop) break;
 
         while (controlRef.current.isPaused) {
-          await new Promise(resolve => setTimeout(resolve, 300));
+          await new Promise(resolve => setTimeout(resolve, 250));
           if (controlRef.current.shouldStop) break;
         }
         if (controlRef.current.shouldStop) break;
 
         const batchDomains = uniqueDomains.slice(i, i + BATCH_SIZE);
-        const currentDomainIndex = Math.min(i + BATCH_SIZE, totalDomains);
-        setProgress({ current: currentDomainIndex, total: totalDomains });
-        setStatusText(`Extracting live website & Google search intelligence for ${batchDomains.slice(0, 3).join(', ')}...`);
+        setStatusText(`Live crawling & classifying ${batchDomains.join(', ')} (${Math.min(i + BATCH_SIZE, totalDomains)}/${totalDomains})...`);
 
         try {
-          const apiKey = localStorage.getItem('gemini_api_key') || '';
-          const enrichedBatch = await fetchDomainIntelligence(batchDomains, apiKey);
+          const enrichedBatch = await fetchDomainIntelligence(batchDomains);
 
-          // Attach emails to enriched company objects
-          const enrichedWithEmails: CompanyIntel[] = enrichedBatch.map(item => ({
-            ...item,
-            emails: domainToEmailsMap.get(item.domain) || []
-          }));
+          const returnedMap = new Map<string, CompanyIntel>();
+          for (const item of enrichedBatch) {
+            const normDom = (item.domain || '').toLowerCase().trim().replace(/^(?:https?:\/\/)?(?:www\.)?/, '').split('/')[0];
+            if (!normDom) continue;
+            const emailsForDom = domainToEmailsMap.get(normDom) || [];
+            if (emailsForDom.length === 0) continue;
+            const matchedTax = matchMasterCategory(`${normDom} ${item.productCategory || ''} ${item.subCategory || ''} ${(item.primaryProducts || []).join(' ')} ${item.overview || ''}`);
+            const resolvedProductCat = item.productCategory || matchedTax?.category.name || item.subCategory || `${item.industry || 'General'} Solutions`;
+            returnedMap.set(normDom, {
+              ...item,
+              domain: normDom,
+              productCategory: resolvedProductCat,
+              industry: item.industry || matchedTax?.category.parentIndustry || 'General Business',
+              headquarters: item.headquarters || classifyCountryOffline(normDom) || 'Global',
+              emails: emailsForDom
+            });
+          }
 
-          accumulatedCompanies.push(...enrichedWithEmails);
+          // Guarantee zero dropped domains if API skipped any item in the batch
+          for (const d of batchDomains) {
+            const resolved = returnedMap.get(d) || buildOfflineCompany(d, domainToEmailsMap.get(d) || []);
+            accumulatedCompanies.push(resolved);
+            pushAnalyzerFeed(
+              resolved.domain,
+              resolved.productCategory || resolved.industry,
+              `${resolved.emails.length} addr • ${resolved.confidenceScore || 80}%`,
+              resolved.websiteStatus === 'online' ? 'good' : 'warn'
+            );
+          }
           setCompanies([...accumulatedCompanies]);
         } catch (err) {
           console.warn("Batch enrichment notice:", err);
-          // Fallback batch mapping
-          const fallbackBatch = batchDomains.map(d => ({
-            domain: d,
-            companyName: d.split('.')[0].toUpperCase(),
-            industry: classifyIndustryOffline(d) || 'General Business',
-            overview: `Company operating under domain ${d}.`,
-            websiteStatus: 'online' as const,
-            confidenceScore: 70,
-            emails: domainToEmailsMap.get(d) || []
-          }));
-          accumulatedCompanies.push(...fallbackBatch);
+          for (const d of batchDomains) {
+            const fb = buildOfflineCompany(d, domainToEmailsMap.get(d) || []);
+            accumulatedCompanies.push(fb);
+            pushAnalyzerFeed(fb.domain, fb.productCategory || fb.industry, `Offline match • ${fb.emails.length} addr`, 'info');
+          }
           setCompanies([...accumulatedCompanies]);
         }
+
+        const done = Math.min(i + BATCH_SIZE, totalDomains);
+        const elapsed = Math.max(0.15, (Date.now() - startedAt) / 1000);
+        const rate = Math.round((done / elapsed) * 10) / 10;
+        setLiveRate(rate);
+        setLiveEta(rate > 0.05 && done < totalDomains ? Math.round((totalDomains - done) / rate) : 0);
+        setProgress({ current: done, total: totalDomains });
       }
 
       if (controlRef.current.shouldStop) {
-        showToast("Analysis stopped by user.");
+        showToast(`Analysis stopped — kept ${accumulatedCompanies.length} enriched companies.`);
       } else {
-        showToast(`Completed! Enriched ${accumulatedCompanies.length} companies with live meta & search intelligence.`);
+        const repairNote = fixedCnt > 0 ? ` (${fixedCnt} repaired from U003/<>)` : '';
+        showToast(`Completed! Enriched ${accumulatedCompanies.length} companies with live product intelligence${repairNote}.`);
       }
 
     } catch (error: any) {
@@ -777,7 +841,7 @@ const EmailAnalyzer: React.FC<EmailAnalyzerProps> = ({
         'Product / Service Category': pg.productCategory,
         'Unique Companies': pg.companies.length,
         'Total Corporate Emails': pg.emails.length,
-        'Email Share (%)': `${Math.round((pg.emails.length / totalEmailsCount) * 100)}%`,
+        'Email Share (%)': `${Math.round((pg.emails.length / Math.max(1, totalEmailsCount)) * 100)}%`,
         'Companies in Category': pg.companies.map(c => c.companyName).join(', '),
         'Discovered Products Sample': Array.from(new Set(pg.companies.flatMap(c => c.primaryProducts || []))).slice(0, 8).join(', ') || 'N/A',
         'All Emails in Category': pg.emails.join(', ')
@@ -809,7 +873,11 @@ const EmailAnalyzer: React.FC<EmailAnalyzerProps> = ({
       const sheet4 = XLSX.utils.json_to_sheet(allEmailsList);
       XLSX.utils.book_append_sheet(workbook, sheet4, 'All Emails Master List');
 
-      XLSX.writeFile(workbook, `Company_Intelligence_${dateStr}.xlsx`);
+      const xlsxOut = XLSX.write(workbook, { bookType: 'xlsx', type: 'array' });
+      const xlsxBlob = new Blob([xlsxOut], {
+        type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'
+      });
+      triggerBlobDownload(xlsxBlob, `Company_Intelligence_${dateStr}.xlsx`);
       showToast("Exported Company Intelligence as Excel Workbook!");
     } catch (e) {
       console.error("Excel export error:", e);
@@ -1001,11 +1069,23 @@ const EmailAnalyzer: React.FC<EmailAnalyzerProps> = ({
         return;
       }
 
+      const uniqueKey = (raw: string, maxLen: number, used: Set<string>, fallback: string) => {
+        const base = raw.replace(/[^a-z0-9_-]/gi, '_').replace(/_+/g, '_').replace(/^_|_$/g, '').substring(0, maxLen) || fallback;
+        let candidate = base;
+        let n = 2;
+        while (used.has(candidate.toLowerCase())) {
+          candidate = `${base.substring(0, Math.max(8, maxLen - 4))}_${n++}`;
+        }
+        used.add(candidate.toLowerCase());
+        return candidate;
+      };
+
       // 1. PRODUCT CATEGORIES DIRECTORY (Individual files per product category)
       const prodFolder = folder.folder("1_Emails_By_Product_Category");
       if (prodFolder) {
+        const usedProd = new Set<string>();
         productGroups.forEach(group => {
-          const safeName = group.productCategory.replace(/[^a-z0-9]/gi, '_').substring(0, 50);
+          const safeName = uniqueKey(group.productCategory, 48, usedProd, 'Category');
           
           // Pure clean emails list file
           const emailList = group.emails.join('\n');
@@ -1034,8 +1114,9 @@ const EmailAnalyzer: React.FC<EmailAnalyzerProps> = ({
       // 2. SINGLE COMPANIES DIRECTORY (Individual file per company)
       const compFolder = folder.folder("2_Emails_By_Company");
       if (compFolder) {
+        const usedComp = new Set<string>();
         companies.forEach(c => {
-          const safeComp = c.companyName.replace(/[^a-z0-9]/gi, '_').substring(0, 45);
+          const safeComp = uniqueKey(`${c.companyName}_${c.domain}`, 50, usedComp, 'Company');
           const cLines = [
             `# Company: ${c.companyName} (${c.domain})`,
             `# Product Category: ${c.productCategory || 'General'}`,
@@ -1052,8 +1133,9 @@ const EmailAnalyzer: React.FC<EmailAnalyzerProps> = ({
       // 3. INDUSTRY SECTORS DIRECTORY
       const indFolder = folder.folder("3_Emails_By_Industry_Sector");
       if (indFolder) {
+        const usedInd = new Set<string>();
         industryGroups.forEach(group => {
-          const safeIndustry = group.industry.replace(/[^a-z0-9]/gi, '_');
+          const safeIndustry = uniqueKey(group.industry, 48, usedInd, 'Sector');
           const lines: string[] = [
             `# INDUSTRY SECTOR: ${group.industry.toUpperCase()}`,
             `# Total Companies: ${group.companies.length} | Total Emails: ${group.emails.length}`,
@@ -1100,7 +1182,12 @@ const EmailAnalyzer: React.FC<EmailAnalyzerProps> = ({
       ]);
       folder.file(`ALL_COMPANIES_INTELLIGENCE.csv`, [masterCsvHeaders.join(','), ...masterCsvRows.map(r => r.join(','))].join('\n'));
 
-      const content = await zip.generateAsync({ type: "blob" });
+      const content = await zip.generateAsync({
+        type: "blob",
+        mimeType: "application/zip",
+        compression: "DEFLATE",
+        compressionOptions: { level: 6 }
+      });
       downloadBlob(content, `${folderName}.zip`);
       showToast("Downloaded all emails organized by product category as ZIP!");
     } catch (e) {
@@ -1494,6 +1581,30 @@ const EmailAnalyzer: React.FC<EmailAnalyzerProps> = ({
               )}
             </div>
           </div>
+
+          {isProcessing && (
+            <div className="p-3 border-b border-gray-800 bg-slate-950/60">
+              <LiveProcessFeedBanner
+                title="Live Product & Company Intelligence"
+                statusText={statusText}
+                progress={progress && progress.total > 0 ? Math.round((progress.current / progress.total) * 100) : 0}
+                processed={progress?.current || 0}
+                total={progress?.total || 0}
+                unitLabel="domains"
+                ratePerSec={liveRate}
+                etaSeconds={liveEta}
+                isPaused={isPaused}
+                liveFeed={liveFeed}
+                accent="indigo"
+              />
+            </div>
+          )}
+
+          {repairedCount > 0 && !isProcessing && companies.length > 0 && (
+            <div className="px-4 py-1.5 bg-emerald-950/40 border-b border-emerald-500/30 text-[11px] text-emerald-300">
+              Auto-repaired <strong className="font-mono">{repairedCount.toLocaleString()}</strong> email{repairedCount === 1 ? '' : 's'} (removed <code className="text-emerald-200">U003</code> prefixes / unwrapped <code className="text-emerald-200">&lt;&gt;</code> symbols).
+            </div>
+          )}
 
           {/* MULTI-CATEGORY SELECTION BAR FOR SECTORS / INDUSTRIES */}
           {viewMode === 'industries' && industryGroups.length > 0 && (

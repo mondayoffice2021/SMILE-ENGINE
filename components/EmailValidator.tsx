@@ -18,6 +18,9 @@ import ToggleSwitch from './ToggleSwitch';
 import JSZip from 'jszip';
 import { isPublicDomain } from '../constants/domains';
 import { classifyBusinessEmail, checkDomainsMxBatch, type BatchMxDomainResult } from '../services/businessEmailFilter';
+import { detectMxProvider, isGenericSelfHostedProvider } from '../services/mxProviderClassifier';
+import { extractNormalizedEmailsFromText } from '../services/emailSanitizer';
+import { triggerBlobDownload } from '../services/browserDownload';
 import { useActiveWakeLock } from '../hooks/useWakeLock';
 import { safeFetchJson } from '../services/safeFetch';
 import type { ExtractedEmail } from '../types';
@@ -40,9 +43,14 @@ import {
   type CloudFileRecord
 } from '../services/cloudFilesClient';
 import { saveSessionCheckpoint, clearSessionCheckpoint, type SessionCheckpoint } from '../services/checkpointClient';
-import { runServerProcessUntilDone, pauseServerProcess, stopServerProcess } from '../services/serverProcessClient';
-import { getLeadStoragePreferences } from '../services/leadStoragePreferences';
+import { runServerProcessUntilDone, pauseServerProcess, stopServerProcess, type LiveFeedEntry } from '../services/serverProcessClient';
+import {
+  getLeadStoragePreferences,
+  runPostProcessCloudCleanup,
+  runPostDownloadCloudCleanup
+} from '../services/leadStoragePreferences';
 import { UploadLeadPromptModal } from './UploadLeadPromptModal';
+import { LiveProcessFeedBanner } from './LiveProcessFeedBanner';
 
 interface EmailValidatorProps {
   showToast: (msg: string) => void;
@@ -118,6 +126,14 @@ const EmailValidator: React.FC<EmailValidatorProps> = ({
   // Verification pipeline options
   const [isProcessing, setIsProcessing] = useState(false);
   const [isPaused, setIsPaused] = useState(false);
+  const [liveFeed, setLiveFeed] = useState<LiveFeedEntry[]>([]);
+  const [liveMetrics, setLiveMetrics] = useState<{ progress: number; ratePerSec: number; etaSeconds: number | null; isPartialPreview: boolean }>({
+    progress: 0,
+    ratePerSec: 0,
+    etaSeconds: null,
+    isPartialPreview: false
+  });
+  const lastLiveRevRef = useRef<number>(0);
 
   // Keep screen awake while email verification, DNS resolution, and SMTP handshake are active
   useActiveWakeLock(isProcessing, 'Sorter & Validator: Verifying Mailboxes');
@@ -145,6 +161,7 @@ const EmailValidator: React.FC<EmailValidatorProps> = ({
   const fileInputRef = useRef<HTMLInputElement>(null);
   const folderInputRef = useRef<HTMLInputElement>(null);
   const rawFileContent = useRef<string | null>(null);
+  const pendingRawFileRef = useRef<File | null>(null);
   const controlRef = useRef({ shouldStop: false, isPaused: false });
   const activeTaskIdRef = useRef<string | null>(null);
 
@@ -155,6 +172,7 @@ const EmailValidator: React.FC<EmailValidatorProps> = ({
   const [pendingPrompt, setPendingPrompt] = useState<ValidatorPendingPrompt | null>(null);
 
   const executeFolderLoad = async (files: File[], shouldUploadToServer: boolean, clearPreviousDb: boolean) => {
+    pendingRawFileRef.current = null;
     setIsProcessing(true);
     setStatusText(`Scanning folder (${files.length} files)...`);
     try {
@@ -221,10 +239,14 @@ const EmailValidator: React.FC<EmailValidatorProps> = ({
     if (files.length === 0) return;
 
     const prefs = getLeadStoragePreferences();
-    if (prefs.askBeforeUpload) {
-      setPendingPrompt({ kind: 'folder', files });
+    if (prefs.saveToCloud) {
+      if (prefs.askBeforeUpload) {
+        setPendingPrompt({ kind: 'folder', files });
+      } else {
+        await executeFolderLoad(files, true, prefs.autoClearDbOnNewRun);
+      }
     } else {
-      await executeFolderLoad(files, true, prefs.autoClearDbOnNewRun);
+      await executeFolderLoad(files, false, false);
     }
   };
 
@@ -299,6 +321,7 @@ const EmailValidator: React.FC<EmailValidatorProps> = ({
     setTempFilename(cloudFile.originalName);
     setLargeFileMode(true);
     rawFileContent.current = null;
+    pendingRawFileRef.current = null;
 
     setInputText(
       `[SHARED CLOUD FILE: ${cloudFile.originalName}]\n` +
@@ -312,14 +335,19 @@ const EmailValidator: React.FC<EmailValidatorProps> = ({
   };
 
   const handleResumeCheckpoint = (cp: SessionCheckpoint) => {
-    if (cp.processedResults && Array.isArray(cp.processedResults)) {
-      setVerifiedEmails(cp.processedResults);
+    const restoredList = Array.isArray(cp.processedResults)
+      ? cp.processedResults.filter((item: any) => item && typeof item.email === 'string')
+      : [];
+    if (restoredList.length > 0) {
+      setVerifiedEmails(restoredList);
     }
     if (cp.tempFileId) {
       setTempFileId(cp.tempFileId);
-      setTempFilename(cp.sourceName);
+      setTempFilename(cp.sourceName || cp.title || 'Restored Leads');
     }
-    showToast(`Restored ${cp.processedCount.toLocaleString()} validated emails from auto-save checkpoint!`);
+    clearSessionCheckpoint('email-validator');
+    setCheckpointRefreshKey(prev => prev + 1);
+    showToast(`Restored ${(restoredList.length || cp.processedCount || 0).toLocaleString()} validated emails from auto-save checkpoint!`);
   };
 
   const handleDownloadPartialCheckpointZip = async (cp: SessionCheckpoint) => {
@@ -374,6 +402,20 @@ const EmailValidator: React.FC<EmailValidatorProps> = ({
       }
       setTempFileId(null);
       setTempFilename(null);
+      const isPlainTextFile = /\.(txt|csv|tsv|log|json)$/i.test(file.name);
+      pendingRawFileRef.current = isPlainTextFile ? file : null;
+
+      if (isPlainTextFile && file.size > 15 * 1024 * 1024) {
+        rawFileContent.current = null;
+        setLargeFileMode(true);
+        setInputText(
+          `[LOCAL FILE READY: ${file.name}]\n` +
+          `Size: ${(file.size / 1024 / 1024).toFixed(2)} MB (Not saved in Cloud DB)\n\n` +
+          `Click "Validate & Sort Emails" to stream directly on server!`
+        );
+        showToast(`Loaded ${file.name} (${(file.size / 1024 / 1024).toFixed(1)} MB) ready for ephemeral server validation.`);
+        return;
+      }
 
       const emails = await extractEmailsFromFile(file, {
         onProgress: (stats) => setStatusText(`Reading ${file.name} (${stats.percent}%)...`)
@@ -446,10 +488,14 @@ const EmailValidator: React.FC<EmailValidatorProps> = ({
     if (!file) return;
 
     const prefs = getLeadStoragePreferences();
-    if (prefs.askBeforeUpload) {
-      setPendingPrompt({ kind: 'file', file });
+    if (prefs.saveToCloud) {
+      if (prefs.askBeforeUpload) {
+        setPendingPrompt({ kind: 'file', file });
+      } else {
+        await executeFileUpload(file, true, prefs.autoClearDbOnNewRun);
+      }
     } else {
-      await executeFileUpload(file, true, prefs.autoClearDbOnNewRun);
+      await executeFileUpload(file, false, false);
     }
   };
 
@@ -458,6 +504,7 @@ const EmailValidator: React.FC<EmailValidatorProps> = ({
       setLargeFileMode(false);
       rawFileContent.current = null;
     }
+    pendingRawFileRef.current = null;
     setTempFileId(null);
     setTempFilename(null);
     setInputText(e.target.value);
@@ -536,19 +583,8 @@ const EmailValidator: React.FC<EmailValidatorProps> = ({
       const data = res.data;
       if (data && data.Answer && data.Answer.length > 0) {
         const servers = data.Answer.map((ans: any) => (ans.data || '').toLowerCase());
-        let providerDetail = "Custom/Private MX";
-        
-        const googlePatterns = ["google.com", "googlemail.com", "aspmx"];
-        const msPatterns = ["outlook.com", "protection.outlook.com", "hotmail.com"];
-        const zohoPatterns = ["zoho.com", "zoho.eu", "zoho.in"];
-        
-        if (servers.some((s: string) => googlePatterns.some(p => s.includes(p)))) {
-          providerDetail = "Google Workspace";
-        } else if (servers.some((s: string) => msPatterns.some(p => s.includes(p)))) {
-          providerDetail = "Microsoft 365 Exchange";
-        } else if (servers.some((s: string) => zohoPatterns.some(p => s.includes(p)))) {
-          providerDetail = "Zoho Mail";
-        }
+        const detected = detectMxProvider(servers, domain.trim(), { hasMx: true });
+        const providerDetail = detected === 'Microsoft 365' ? 'Microsoft 365 Exchange' : detected;
         return { hasMx: true, hasA: true, servers, providerDetail };
       }
       
@@ -601,20 +637,8 @@ const EmailValidator: React.FC<EmailValidatorProps> = ({
    * Strips surrounding quotes, brackets, and punctuation, avoiding treating plain words as emails!
    */
   const extractValidEmailsFromInput = (rawText: string): string[] => {
-    const emailRegex = /[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}/g;
-    const regexMatches = rawText.match(emailRegex) || [];
-    
-    // Clean trailing punctuation or brackets
-    const cleaned = regexMatches.map(item => {
-      return item.trim().replace(/^['"<([\])]+|['">([\]).,;:]+$/g, '').toLowerCase();
-    }).filter(Boolean);
-
-    // Also look for potential email candidates with @ that may have typos (e.g. user@gamil)
-    const tokens = rawText.split(/[\s,;|\t\r\n]+/).map(t => t.trim().replace(/^['"<([\])]+|['">([\]).,;:]+$/g, '').toLowerCase()).filter(Boolean);
-    const withAt = tokens.filter(t => t.includes('@') && t.length > 3);
-
-    const set = new Set([...cleaned, ...withAt]);
-    return Array.from(set);
+    const { emails } = extractNormalizedEmailsFromText(rawText, { includeMalformedAtTokens: true });
+    return emails;
   };
 
   const formatValidatorMxDetail = (res: BatchMxDomainResult | undefined): { hasMx: boolean; server: string; detail: string } => {
@@ -629,16 +653,11 @@ const EmailValidator: React.FC<EmailValidatorProps> = ({
       };
     }
     const recs = res.mxRecords || [];
-    let providerDetail = 'Custom/Private MX';
-    if (res.provider === 'Google Workspace' || recs.some(s => s.includes('google.com') || s.includes('googlemail.com') || s.includes('aspmx'))) {
-      providerDetail = 'Google Workspace';
-    } else if (res.provider === 'Microsoft 365' || recs.some(s => s.includes('outlook.com') || s.includes('protection.outlook.com') || s.includes('hotmail.com'))) {
-      providerDetail = 'Microsoft 365 Exchange';
-    } else if (res.provider === 'Zoho Mail' || recs.some(s => s.includes('zoho.com') || s.includes('zoho.eu') || s.includes('zoho.in'))) {
-      providerDetail = 'Zoho Mail';
-    } else if (res.provider && res.provider !== 'Private / Custom Server') {
-      providerDetail = res.provider;
-    }
+    const classified =
+      res.provider && !isGenericSelfHostedProvider(res.provider) && res.provider !== 'No MX Record / Inactive'
+        ? res.provider
+        : detectMxProvider(recs, undefined, { hasMx: true, webmailHint: res.webmail });
+    const providerDetail = classified === 'Microsoft 365' ? 'Microsoft 365 Exchange' : classified;
     return {
       hasMx: true,
       server: res.mxHost || recs[0] || 'Active MX',
@@ -649,21 +668,37 @@ const EmailValidator: React.FC<EmailValidatorProps> = ({
   const processEmails = async () => {
     const contentToProcess = largeFileMode && rawFileContent.current ? rawFileContent.current : inputText;
 
-    if (!tempFileId && !contentToProcess.trim()) {
+    if (!tempFileId && !pendingRawFileRef.current && !contentToProcess.trim()) {
       showToast("Please enter or load emails to process.");
       return;
     }
 
     const prefs = getLeadStoragePreferences();
-    if (!tempFileId && prefs.askBeforeUpload) {
-      setPendingPrompt({ kind: 'run' });
+    if (!tempFileId) {
+      if (prefs.saveToCloud) {
+        if (prefs.askBeforeUpload) {
+          setPendingPrompt({ kind: 'run' });
+          return;
+        }
+        await executeValidationRun({
+          uploadFirst: true,
+          clearPreviousDb: prefs.autoClearDbOnNewRun,
+          ephemeral: false
+        });
+      } else {
+        await executeValidationRun({
+          uploadFirst: false,
+          clearPreviousDb: false,
+          ephemeral: true
+        });
+      }
       return;
     }
 
     await executeValidationRun({
-      uploadFirst: !tempFileId,
+      uploadFirst: false,
       clearPreviousDb: prefs.autoClearDbOnNewRun,
-      ephemeral: false
+      ephemeral: !prefs.saveToCloud
     });
   };
 
@@ -676,7 +711,7 @@ const EmailValidator: React.FC<EmailValidatorProps> = ({
     activeTaskIdRef.current = null;
     setStatusText(
       runOpts.ephemeral
-        ? 'Running high-speed server validation (without saving lead to DB)...'
+        ? 'Running high-speed server validation (not saved in cloud)...'
         : 'Uploading & running high-speed server validation...'
     );
 
@@ -684,8 +719,14 @@ const EmailValidator: React.FC<EmailValidatorProps> = ({
     try {
       let activeFileId = tempFileId;
       const rawTextToSend = !largeFileMode ? inputText : (rawFileContent.current || undefined);
+      const rawFile = pendingRawFileRef.current;
 
-      if (runOpts.uploadFirst && !activeFileId && rawTextToSend?.trim()) {
+      if (runOpts.uploadFirst && !activeFileId && rawFile) {
+        const record = await uploadToCloudFiles(rawFile, 'email-validator', undefined, runOpts.clearPreviousDb);
+        activeFileId = record.id;
+        setTempFileId(record.id);
+        setTempFilename(record.originalName);
+      } else if (runOpts.uploadFirst && !activeFileId && rawTextToSend?.trim()) {
         const record = await uploadTextToCloudFiles(
           rawTextToSend,
           'email-validator',
@@ -701,7 +742,8 @@ const EmailValidator: React.FC<EmailValidatorProps> = ({
         {
           mode: 'validate',
           fileId: activeFileId,
-          rawText: !activeFileId ? rawTextToSend : undefined,
+          file: !activeFileId && runOpts.ephemeral ? rawFile : undefined,
+          rawText: !activeFileId && !(runOpts.ephemeral && rawFile) ? rawTextToSend : undefined,
           sourceTab: 'email-validator',
           options: {
             useDNSCheck,
@@ -714,6 +756,10 @@ const EmailValidator: React.FC<EmailValidatorProps> = ({
         {
           onTaskCreated: (t) => {
             activeTaskIdRef.current = t.id;
+            setVerifiedEmails([]);
+            setLiveFeed([]);
+            setLiveMetrics({ progress: 0, ratePerSec: 0, etaSeconds: null, isPartialPreview: false });
+            lastLiveRevRef.current = 0;
             if (t.fileId && !runOpts.ephemeral) {
               setTempFileId(t.fileId);
               setTempFilename(t.filename);
@@ -721,7 +767,25 @@ const EmailValidator: React.FC<EmailValidatorProps> = ({
           },
           onProgress: (t) => {
             setStatusText(t.statusText);
-            setProgress({ current: t.processedItems || t.progress, total: Math.max(1, t.totalItems || 100) });
+            setIsPaused(t.isPaused);
+            if (t.totalItems > 0) {
+              setProgress({ current: t.processedItems, total: t.totalItems });
+            }
+            if (Array.isArray(t.liveFeed)) {
+              setLiveFeed(t.liveFeed);
+            }
+            setLiveMetrics({
+              progress: t.progress || 0,
+              ratePerSec: t.ratePerSec || 0,
+              etaSeconds: t.etaSeconds ?? null,
+              isPartialPreview: Boolean(t.isPartialPreview)
+            });
+            const incoming = t.liveResult;
+            const rev = t.rev || 0;
+            if (incoming && Array.isArray(incoming.verifiedEmails) && (rev === 0 || rev !== lastLiveRevRef.current)) {
+              lastLiveRevRef.current = rev;
+              setVerifiedEmails(incoming.verifiedEmails);
+            }
           }
         }
       );
@@ -732,9 +796,16 @@ const EmailValidator: React.FC<EmailValidatorProps> = ({
       setIsProcessing(false);
       setProgress(null);
       setStatusText('');
-      window.dispatchEvent(new CustomEvent('smile-storage-updated'));
 
       if (serverResults.length === 0) {
+        await runPostProcessCloudCleanup({
+          fileId: activeFileId,
+          onCleared: () => {
+            setTempFileId(null);
+            setTempFilename(null);
+          }
+        });
+        window.dispatchEvent(new CustomEvent('smile-storage-updated'));
         showToast("No email addresses detected in input.");
         return;
       }
@@ -757,6 +828,14 @@ const EmailValidator: React.FC<EmailValidatorProps> = ({
         setTempFileId(null);
         setTempFilename(null);
       }
+      await runPostProcessCloudCleanup({
+        fileId: activeFileId,
+        onCleared: () => {
+          setTempFileId(null);
+          setTempFilename(null);
+        }
+      });
+      window.dispatchEvent(new CustomEvent('smile-storage-updated'));
       return;
     } catch (serverErr: any) {
       activeTaskIdRef.current = null;
@@ -1121,6 +1200,13 @@ const EmailValidator: React.FC<EmailValidatorProps> = ({
       setTempFileId(null);
       setTempFilename(null);
     }
+    await runPostProcessCloudCleanup({
+      fileId: tempFileId,
+      onCleared: () => {
+        setTempFileId(null);
+        setTempFilename(null);
+      }
+    });
   };
 
   // Compute Clean List based on strict separation rules
@@ -1361,8 +1447,12 @@ const EmailValidator: React.FC<EmailValidatorProps> = ({
     const a = document.createElement('a');
     a.href = url;
     a.download = `Selected_Categories_${selectedFolderCategories.length}_${new Date().getTime()}.txt`;
+    a.style.display = 'none';
+    document.body.appendChild(a);
     a.click();
+    setTimeout(() => { a.remove(); URL.revokeObjectURL(url); }, 60_000);
     showToast(`Exported ${selectedFolderEmails.length.toLocaleString()} emails from ${selectedFolderCategories.length} categories.`);
+    void runPostDownloadCloudCleanup({ onCleared: () => { setTempFileId(null); setTempFilename(null); }, showToast });
   };
 
   // Copy Clean Verified List
@@ -1388,8 +1478,12 @@ const EmailValidator: React.FC<EmailValidatorProps> = ({
     const a = document.createElement('a');
     a.href = url;
     a.download = `Clean_Verified_Emails_${new Date().getTime()}.txt`;
+    a.style.display = 'none';
+    document.body.appendChild(a);
     a.click();
+    setTimeout(() => { a.remove(); URL.revokeObjectURL(url); }, 60_000);
     showToast(`Downloaded ${cleanVerifiedList.length} clean emails.`);
+    void runPostDownloadCloudCleanup({ onCleared: () => { setTempFileId(null); setTempFilename(null); }, showToast });
   };
 
   // Download Full Deliverability Report CSV
@@ -1416,8 +1510,12 @@ const EmailValidator: React.FC<EmailValidatorProps> = ({
     const a = document.createElement('a');
     a.href = url;
     a.download = `Deliverability_Report_${new Date().getTime()}.csv`;
+    a.style.display = 'none';
+    document.body.appendChild(a);
     a.click();
+    setTimeout(() => { a.remove(); URL.revokeObjectURL(url); }, 60_000);
     showToast(`Downloaded complete CSV report with ${verifiedEmails.length} records.`);
+    void runPostDownloadCloudCleanup({ onCleared: () => { setTempFileId(null); setTempFilename(null); }, showToast });
   };
 
   // Copy individual folder
@@ -1441,8 +1539,12 @@ const EmailValidator: React.FC<EmailValidatorProps> = ({
     const a = document.createElement('a');
     a.href = url;
     a.download = `${folderName.replace(/[^a-zA-Z0-9_-]/g, '_')}_Emails.txt`;
+    a.style.display = 'none';
+    document.body.appendChild(a);
     a.click();
+    setTimeout(() => { a.remove(); URL.revokeObjectURL(url); }, 60_000);
     showToast(`Downloaded ${folderEmails.length} emails from ${folderName}.`);
+    void runPostDownloadCloudCleanup({ onCleared: () => { setTempFileId(null); setTempFilename(null); }, showToast });
   };
 
   // Export ZIP containing separated feature folders
@@ -1475,13 +1577,15 @@ const EmailValidator: React.FC<EmailValidatorProps> = ({
       featureFolders.map(f => `- ${f.name}: ${f.emails.length} emails (${f.badgeText})`).join('\n');
     zip.file("REPORT_SUMMARY.txt", summaryText);
 
-    const blob = await zip.generateAsync({ type: 'blob' });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement('a');
-    a.href = url;
-    a.download = `Sorted_Folders_Deliverability_${new Date().getTime()}.zip`;
-    a.click();
+    const blob = await zip.generateAsync({
+      type: 'blob',
+      mimeType: 'application/zip',
+      compression: 'DEFLATE',
+      compressionOptions: { level: 6 }
+    });
+    triggerBlobDownload(blob, `Sorted_Folders_Deliverability_${new Date().getTime()}.zip`);
     showToast(`Exported all feature folders into ZIP archive.`);
+    void runPostDownloadCloudCleanup({ onCleared: () => { setTempFileId(null); setTempFilename(null); }, showToast });
   };
 
   const itemsToUploadToCloudDb = useMemo(() => {
@@ -1896,6 +2000,22 @@ const EmailValidator: React.FC<EmailValidatorProps> = ({
                     >
                       <span>To Country Sort</span>
                     </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const cleanEmails = cleanVerifiedList.filter(e => e.status === 'Deliverable' || e.status === 'Risky').map(e => e.email);
+                        if (cleanEmails.length === 0) {
+                          showToast('No deliverable emails found to transfer.');
+                          return;
+                        }
+                        onNavigateTab('batch-sorter', cleanEmails);
+                        showToast(`Moved ${cleanEmails.length.toLocaleString()} deliverable leads to Batch Sorter & Grouper!`);
+                      }}
+                      className="flex items-center px-3 py-1.5 bg-cyan-950/70 hover:bg-cyan-800 text-cyan-200 border border-cyan-600/50 rounded-md text-xs font-bold transition-all shadow-sm"
+                      title="Split & format deliverable leads into sized batch groups"
+                    >
+                      <span>To Batch Group</span>
+                    </button>
                   </>
                 )}
                 <button
@@ -2014,10 +2134,28 @@ const EmailValidator: React.FC<EmailValidatorProps> = ({
             </div>
           )}
 
+          {isProcessing && (
+            <div className="px-5 pt-4 bg-gray-900/10">
+              <LiveProcessFeedBanner
+                title="Live Email Validation Stream"
+                statusText={statusText}
+                isPaused={isPaused}
+                processed={progress?.current || 0}
+                total={progress?.total || 0}
+                progress={liveMetrics.progress}
+                ratePerSec={liveMetrics.ratePerSec}
+                etaSeconds={liveMetrics.etaSeconds}
+                liveFeed={liveFeed}
+                isPartialPreview={liveMetrics.isPartialPreview}
+                unitLabel="checked"
+              />
+            </div>
+          )}
+
           {/* VIEW 1: SORTED FOLDERS WITH DELIVERABILITY EMBEDDED */}
           {viewMode === 'folders' && (
             <div className="flex-grow overflow-y-auto p-5 custom-scrollbar bg-gray-900/10">
-              {verifiedEmails.length === 0 ? (
+              {verifiedEmails.length === 0 && !isProcessing ? (
                 <div className="flex flex-col items-center justify-center h-full text-center p-12 text-gray-500">
                   <ShieldCheckIcon className="w-16 h-16 mb-4 text-blue-500/40" />
                   <h3 className="text-lg font-bold text-white mb-1">Deliverability & Folder Organizer</h3>

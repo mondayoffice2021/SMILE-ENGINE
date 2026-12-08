@@ -18,9 +18,17 @@ import {
   clearServerDatabase,
   type CloudFileRecord
 } from '../services/cloudFilesClient';
-import { runServerProcessUntilDone } from '../services/serverProcessClient';
-import { getLeadStoragePreferences, useLeadStoragePreferences } from '../services/leadStoragePreferences';
+import { runServerProcessUntilDone, type LiveFeedEntry } from '../services/serverProcessClient';
+import {
+  getLeadStoragePreferences,
+  useLeadStoragePreferences,
+  runPostProcessCloudCleanup,
+  runPostDownloadCloudCleanup
+} from '../services/leadStoragePreferences';
 import { UploadLeadPromptModal } from './UploadLeadPromptModal';
+import { LiveProcessFeedBanner } from './LiveProcessFeedBanner';
+import { extractNormalizedEmailsFromText } from '../services/emailSanitizer';
+import { triggerBlobDownload } from '../services/browserDownload';
 
 interface EmailCleanerProps {
   showToast: (msg: string) => void;
@@ -61,6 +69,16 @@ const EmailCleaner: React.FC<EmailCleanerProps> = ({ showToast }) => {
   const [results, setResults] = useState<FilterResult[]>([]);
   const [isProcessing, setIsProcessing] = useState(false);
   const [statusText, setStatusText] = useState('');
+  const [liveFeed, setLiveFeed] = useState<LiveFeedEntry[]>([]);
+  const [liveMetrics, setLiveMetrics] = useState<{ processed: number; total: number; progress: number; ratePerSec: number; etaSeconds: number | null; isPartialPreview: boolean }>({
+    processed: 0,
+    total: 0,
+    progress: 0,
+    ratePerSec: 0,
+    etaSeconds: null,
+    isPartialPreview: false
+  });
+  const lastLiveRevRef = useRef<number>(0);
   const [largeFileMode, setLargeFileMode] = useState(false);
   const [cloudFileId, setCloudFileId] = useState<string | null>(null);
   const [cloudFilename, setCloudFilename] = useState<string | null>(null);
@@ -68,6 +86,7 @@ const EmailCleaner: React.FC<EmailCleanerProps> = ({ showToast }) => {
   const fileInputRef = useRef<HTMLInputElement>(null);
   const folderInputRef = useRef<HTMLInputElement>(null);
   const rawFileContent = useRef<string | null>(null);
+  const pendingRawFileRef = useRef<File | null>(null);
   const { autoClearDbOnNewRun, setAutoClearDbOnNewRun } = useLeadStoragePreferences();
   const [showPostCleanBanner, setShowPostCleanBanner] = useState(false);
 
@@ -82,6 +101,7 @@ const EmailCleaner: React.FC<EmailCleanerProps> = ({ showToast }) => {
     setCloudFilename(cloudFile.originalName);
     setLargeFileMode(true);
     rawFileContent.current = null;
+    pendingRawFileRef.current = null;
     setInputText(
       `[SHARED CLOUD FILE: ${cloudFile.originalName}]\n` +
       `Status: Stored on Server Repository (${cloudFile.sizeFormatted} • ${cloudFile.totalLines.toLocaleString()} records)\n\n` +
@@ -92,6 +112,7 @@ const EmailCleaner: React.FC<EmailCleanerProps> = ({ showToast }) => {
   };
 
   const executeFolderLoad = async (files: File[], shouldUploadToServer: boolean, clearPreviousDb: boolean) => {
+    pendingRawFileRef.current = null;
     setIsProcessing(true);
     setStatusText(`Scanning folder (${files.length} files)...`);
     try {
@@ -185,6 +206,18 @@ const EmailCleaner: React.FC<EmailCleanerProps> = ({ showToast }) => {
       }
       setCloudFileId(null);
       setCloudFilename(null);
+      const isPlainTextFile = /\.(txt|csv|tsv|log|json)$/i.test(file.name);
+      pendingRawFileRef.current = isPlainTextFile ? file : null;
+
+      if (isPlainTextFile && file.size > 15 * 1024 * 1024) {
+        rawFileContent.current = null;
+        setLargeFileMode(true);
+        setInputText(
+          `[LOCAL FILE READY: ${file.name}]\nSize: ${(file.size / 1024 / 1024).toFixed(2)} MB\nNot saved in Cloud DB. Click "Clean List" to stream directly on server.`
+        );
+        showToast(`Loaded ${file.name} (${(file.size / 1024 / 1024).toFixed(1)} MB) ready for ephemeral server cleaning.`);
+        return;
+      }
 
       const emails = await extractEmailsFromFile(file, {
         onProgress: (stats) => setStatusText(`Streaming ${file.name} (${stats.percent}%) — ${stats.emailsFound.toLocaleString()} found`)
@@ -240,10 +273,14 @@ const EmailCleaner: React.FC<EmailCleanerProps> = ({ showToast }) => {
     if (files.length === 0) return;
 
     const prefs = getLeadStoragePreferences();
-    if (prefs.askBeforeUpload) {
-      setPendingPrompt({ kind: 'folder', files });
+    if (prefs.saveToCloud) {
+      if (prefs.askBeforeUpload) {
+        setPendingPrompt({ kind: 'folder', files });
+      } else {
+        await executeFolderLoad(files, true, prefs.autoClearDbOnNewRun);
+      }
     } else {
-      await executeFolderLoad(files, true, prefs.autoClearDbOnNewRun);
+      await executeFolderLoad(files, false, false);
     }
   };
 
@@ -253,10 +290,14 @@ const EmailCleaner: React.FC<EmailCleanerProps> = ({ showToast }) => {
     if (!file) return;
 
     const prefs = getLeadStoragePreferences();
-    if (prefs.askBeforeUpload) {
-      setPendingPrompt({ kind: 'file', file });
+    if (prefs.saveToCloud) {
+      if (prefs.askBeforeUpload) {
+        setPendingPrompt({ kind: 'file', file });
+      } else {
+        await executeFileUpload(file, true, prefs.autoClearDbOnNewRun);
+      }
     } else {
-      await executeFileUpload(file, true, prefs.autoClearDbOnNewRun);
+      await executeFileUpload(file, false, false);
     }
   };
 
@@ -286,21 +327,37 @@ const EmailCleaner: React.FC<EmailCleanerProps> = ({ showToast }) => {
   const processEmails = async () => {
     const content = largeFileMode && rawFileContent.current ? rawFileContent.current : inputText;
 
-    if (!cloudFileId && !content.trim()) {
+    if (!cloudFileId && !pendingRawFileRef.current && !content.trim()) {
       showToast("Please input emails or upload a file first.");
       return;
     }
 
     const prefs = getLeadStoragePreferences();
-    if (!cloudFileId && prefs.askBeforeUpload) {
-      setPendingPrompt({ kind: 'run' });
+    if (!cloudFileId) {
+      if (prefs.saveToCloud) {
+        if (prefs.askBeforeUpload) {
+          setPendingPrompt({ kind: 'run' });
+          return;
+        }
+        await executeCleanRun({
+          uploadFirst: true,
+          clearPreviousDb: prefs.autoClearDbOnNewRun,
+          ephemeral: false
+        });
+      } else {
+        await executeCleanRun({
+          uploadFirst: false,
+          clearPreviousDb: false,
+          ephemeral: true
+        });
+      }
       return;
     }
 
     await executeCleanRun({
-      uploadFirst: !cloudFileId,
+      uploadFirst: false,
       clearPreviousDb: prefs.autoClearDbOnNewRun,
-      ephemeral: false
+      ephemeral: !prefs.saveToCloud
     });
   };
 
@@ -309,13 +366,19 @@ const EmailCleaner: React.FC<EmailCleanerProps> = ({ showToast }) => {
 
     setIsProcessing(true);
     setShowPostCleanBanner(false);
-    setStatusText(runOpts.ephemeral ? 'Cleaning on server (without saving to DB)...' : 'Uploading & cleaning on server...');
+    setStatusText(runOpts.ephemeral ? 'Cleaning on server (not saved in cloud)...' : 'Uploading & cleaning on server...');
 
     try {
       let activeFileId = cloudFileId;
       const rawToSend = !largeFileMode ? inputText : (rawFileContent.current || undefined);
+      const rawFile = pendingRawFileRef.current;
 
-      if (runOpts.uploadFirst && !activeFileId && rawToSend?.trim()) {
+      if (runOpts.uploadFirst && !activeFileId && rawFile) {
+        const uploaded = await uploadToCloudFiles(rawFile, 'email-cleaner', undefined, runOpts.clearPreviousDb);
+        activeFileId = uploaded.id;
+        setCloudFileId(uploaded.id);
+        setCloudFilename(uploaded.originalName);
+      } else if (runOpts.uploadFirst && !activeFileId && rawToSend?.trim()) {
         const uploaded = await uploadTextToCloudFiles(
           rawToSend,
           'email-cleaner',
@@ -331,7 +394,8 @@ const EmailCleaner: React.FC<EmailCleanerProps> = ({ showToast }) => {
         {
           mode: 'clean',
           fileId: activeFileId,
-          rawText: !activeFileId ? rawToSend : undefined,
+          file: !activeFileId && runOpts.ephemeral ? rawFile : undefined,
+          rawText: !activeFileId && !(runOpts.ephemeral && rawFile) ? rawToSend : undefined,
           sourceTab: 'email-cleaner',
           options: {
             clearPreviousDb: runOpts.clearPreviousDb && !runOpts.uploadFirst,
@@ -339,7 +403,31 @@ const EmailCleaner: React.FC<EmailCleanerProps> = ({ showToast }) => {
           }
         },
         {
-          onProgress: (t) => setStatusText(t.statusText)
+          onTaskCreated: () => {
+            setResults([]);
+            setLiveFeed([]);
+            setLiveMetrics({ processed: 0, total: 0, progress: 0, ratePerSec: 0, etaSeconds: null, isPartialPreview: false });
+            lastLiveRevRef.current = 0;
+          },
+          onProgress: (t) => {
+            setStatusText(t.statusText);
+            if (Array.isArray(t.liveFeed)) {
+              setLiveFeed(t.liveFeed);
+            }
+            setLiveMetrics({
+              processed: t.processedItems || 0,
+              total: t.totalItems || 0,
+              progress: t.progress || 0,
+              ratePerSec: t.ratePerSec || 0,
+              etaSeconds: t.etaSeconds ?? null,
+              isPartialPreview: Boolean(t.isPartialPreview)
+            });
+            const rev = t.rev || 0;
+            if (t.liveResult?.buckets && (rev === 0 || rev !== lastLiveRevRef.current)) {
+              lastLiveRevRef.current = rev;
+              setResults(t.liveResult.buckets);
+            }
+          }
         }
       );
 
@@ -351,9 +439,18 @@ const EmailCleaner: React.FC<EmailCleanerProps> = ({ showToast }) => {
       if (task.result?.buckets) {
         setResults(task.result.buckets);
         setShowPostCleanBanner(true);
+        setIsProcessing(false);
+        setStatusText('');
         showToast(
           `Server cleaned ${task.result.totalUnique.toLocaleString()} emails! Found ${task.result.cleanCount.toLocaleString()} pure business leads.`
         );
+        await runPostProcessCloudCleanup({
+          fileId: activeFileId,
+          onCleared: () => {
+            setCloudFileId(null);
+            setCloudFilename(null);
+          }
+        });
         window.dispatchEvent(new CustomEvent('smile-storage-updated'));
         return;
       }
@@ -371,14 +468,7 @@ const EmailCleaner: React.FC<EmailCleanerProps> = ({ showToast }) => {
     await new Promise<void>(r => setTimeout(r, 0));
 
     try {
-      const uniqueSet = new Set<string>();
-      const tokens = content.split(/[\s,;]+/);
-      for (let i = 0; i < tokens.length; i++) {
-        const e = tokens[i].trim().toLowerCase();
-        if (e && e.includes('@')) uniqueSet.add(e);
-      }
-
-      const uniqueList = Array.from(uniqueSet);
+      const { emails: uniqueList } = extractNormalizedEmailsFromText(content, { includeMalformedAtTokens: true });
       const clean: string[] = [];
       const urlEncodedEmails: string[] = [];
       const ticketingBotEmails: string[] = [];
@@ -459,6 +549,13 @@ const EmailCleaner: React.FC<EmailCleanerProps> = ({ showToast }) => {
 
       setShowPostCleanBanner(true);
       showToast(`Processed ${uniqueList.length.toLocaleString()} emails. Found ${clean.length.toLocaleString()} clean business emails.`);
+      await runPostProcessCloudCleanup({
+        fileId: cloudFileId,
+        onCleared: () => {
+          setCloudFileId(null);
+          setCloudFilename(null);
+        }
+      });
     } finally {
       setIsProcessing(false);
       setStatusText('');
@@ -466,14 +563,14 @@ const EmailCleaner: React.FC<EmailCleanerProps> = ({ showToast }) => {
   };
 
   const downloadBlob = (blob: Blob, filename: string) => {
-    const link = document.createElement('a');
-    const url = URL.createObjectURL(blob);
-    link.setAttribute('href', url);
-    link.setAttribute('download', filename);
-    document.body.appendChild(link);
-    link.click();
-    document.body.removeChild(link);
-    URL.revokeObjectURL(url);
+    triggerBlobDownload(blob, filename);
+    void runPostDownloadCloudCleanup({
+      onCleared: () => {
+        setCloudFileId(null);
+        setCloudFilename(null);
+      },
+      showToast
+    });
   };
 
   const handleExport = (category: string, emails: string[]) => {
@@ -496,17 +593,37 @@ const EmailCleaner: React.FC<EmailCleanerProps> = ({ showToast }) => {
   const handleExportZip = async () => {
       const zip = new JSZip();
       const folder = zip.folder("Filtered_Emails");
-      if(!folder) return;
+      if (!folder) return;
 
+      const used = new Set<string>();
+      let added = 0;
       results.forEach(group => {
           if (group.emails.length > 0) {
-              const safeName = group.category.replace(/[^a-zA-Z0-9]/g, '_');
-              folder.file(`${safeName}_Emails.txt`, group.emails.join('\n'));
+              let safeName = group.category.replace(/[^a-zA-Z0-9_-]/g, '_').replace(/_+/g, '_').replace(/^_|_$/g, '') || 'Category';
+              let finalName = `${safeName}_Emails.txt`;
+              let n = 2;
+              while (used.has(finalName.toLowerCase())) {
+                finalName = `${safeName}_${n++}_Emails.txt`;
+              }
+              used.add(finalName.toLowerCase());
+              folder.file(finalName, group.emails.join('\n'));
+              added++;
           }
       });
 
-      const blob = await zip.generateAsync({ type: "blob" });
+      if (added === 0) {
+        showToast("No categorized emails available to export.");
+        return;
+      }
+
+      const blob = await zip.generateAsync({
+        type: "blob",
+        mimeType: "application/zip",
+        compression: "DEFLATE",
+        compressionOptions: { level: 6 }
+      });
       downloadBlob(blob, "Email_Filter_Results.zip");
+      showToast(`Downloaded Email_Filter_Results.zip (${added} category files).`);
   };
 
   const getCategoryColor = (cat: string) => {
@@ -551,7 +668,7 @@ const EmailCleaner: React.FC<EmailCleanerProps> = ({ showToast }) => {
                         List Cleaner
                     </h2>
                     <p className="text-gray-400 text-sm mt-2">
-                        Auto-uploads pasted or uploaded lists to server disk and separates clean business leads from URL-encoded prefixes, ticketing tokens, .hmail logs, UUID/GUIDs, QQ/Sohu numeric handles, webmails, banks & .gov/.edu.
+                        Cleans leads at server speed (local-only by default — enable &quot;Save leads to Cloud&quot; above only if you want cloud storage) and separates clean business leads from URL-encoded prefixes, ticketing tokens, .hmail logs, UUID/GUIDs, QQ/Sohu handles, webmails, banks &amp; .gov/.edu.
                     </p>
                 </div>
 
@@ -559,11 +676,12 @@ const EmailCleaner: React.FC<EmailCleanerProps> = ({ showToast }) => {
                     value={inputText}
                     onChange={(e) => {
                         if(largeFileMode) { setLargeFileMode(false); rawFileContent.current = null; }
+                        pendingRawFileRef.current = null;
                         setCloudFileId(null);
                         setCloudFilename(null);
                         setInputText(e.target.value);
                     }}
-                    placeholder="Paste emails here or load a file (.txt, .csv, .xlsx) — auto-uploaded & cleaned on server..."
+                    placeholder="Paste emails here or load a file (.txt, .csv, .xlsx)..."
                     className={`flex-grow w-full p-4 bg-gray-900/50 border border-gray-600 rounded-lg focus:ring-2 focus:ring-orange-500 focus:border-transparent resize-none text-sm font-mono text-gray-300 custom-scrollbar mb-4 ${largeFileMode ? 'opacity-70' : ''}`}
                     disabled={isProcessing}
                     readOnly={largeFileMode}
@@ -600,7 +718,7 @@ const EmailCleaner: React.FC<EmailCleanerProps> = ({ showToast }) => {
                     
                     <button
                         onClick={processEmails}
-                        disabled={isProcessing || (!inputText && !rawFileContent.current && !cloudFileId)}
+                        disabled={isProcessing || (!inputText && !rawFileContent.current && !pendingRawFileRef.current && !cloudFileId)}
                         className="px-4 py-2 bg-orange-600 hover:bg-orange-700 text-white rounded-lg text-xs font-bold transition-all flex-1 shadow-lg shadow-orange-900/20 disabled:opacity-50"
                     >
                         {isProcessing ? (statusText || 'Filtering...') : 'Clean List'}
@@ -627,6 +745,20 @@ const EmailCleaner: React.FC<EmailCleanerProps> = ({ showToast }) => {
                  </div>
 
                  <div className="flex-grow overflow-y-auto p-4 custom-scrollbar bg-gray-900/20">
+                     {isProcessing && (
+                        <LiveProcessFeedBanner
+                          title="Email Cleaner Stream"
+                          statusText={statusText}
+                          processed={liveMetrics.processed}
+                          total={liveMetrics.total}
+                          progress={liveMetrics.progress}
+                          ratePerSec={liveMetrics.ratePerSec}
+                          etaSeconds={liveMetrics.etaSeconds}
+                          liveFeed={liveFeed}
+                          isPartialPreview={liveMetrics.isPartialPreview}
+                          unitLabel="emails"
+                        />
+                     )}
                      {results.length > 0 && showPostCleanBanner && (
                         <div className="mb-4 p-3.5 rounded-xl bg-rose-950/20 border border-rose-500/30 flex flex-wrap items-center justify-between gap-3">
                           <div className="text-xs text-slate-200">
@@ -687,7 +819,7 @@ const EmailCleaner: React.FC<EmailCleanerProps> = ({ showToast }) => {
                           </div>
                         </div>
                      )}
-                     {results.length === 0 ? (
+                     {results.length === 0 && !isProcessing ? (
                         <div className="flex flex-col items-center justify-center h-full text-gray-500 opacity-60">
                             <ArrowPathIcon className="w-12 h-12 mb-3" />
                             <p>Load emails to start filtering & sorting junk types</p>

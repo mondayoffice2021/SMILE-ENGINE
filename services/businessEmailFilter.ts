@@ -1,5 +1,6 @@
 import { isPublicDomain } from '../constants/domains';
 import { safeFetchJson, resolveDomainMxClientSide } from './safeFetch';
+import { cleanEmailToken } from './emailSanitizer';
 
 export type NonBusinessCategory = 
   | 'bank' 
@@ -412,7 +413,7 @@ export function classifyBusinessEmail(
   email: string, 
   options: BusinessFilterOptions = DEFAULT_BUSINESS_FILTER_OPTIONS
 ): BusinessFilterResult {
-  const trimmed = (email || '').trim().replace(/^[<"']+|[>"']+$/g, '');
+  const trimmed = cleanEmailToken(email || '');
   
   const atIdx = trimmed.indexOf('@');
   if (!trimmed || atIdx <= 0) {
@@ -693,6 +694,7 @@ export interface BatchMxDomainResult {
   mxHost?: string;
   mxRecords?: string[];
   provider?: string;
+  webmail?: string;
   error?: string;
 }
 
@@ -702,7 +704,7 @@ export interface BatchMxDomainResult {
  */
 export async function checkDomainsMxBatch(
   domains: string[],
-  options?: { checkA?: boolean }
+  options?: { checkA?: boolean; detectWebmail?: boolean }
 ): Promise<Record<string, BatchMxDomainResult>> {
   if (!domains || domains.length === 0) return {};
   
@@ -710,7 +712,7 @@ export async function checkDomainsMxBatch(
     new Set(
       domains
         .filter(d => typeof d === 'string')
-        .map(d => d.toLowerCase().replace(/^(?:https?:\/\/)?(?:www\.)?/, '').split('/')[0].trim())
+        .map(d => d.toLowerCase().replace(/^(?:https?:\/\/)?(?:www\.)?/, '').split('/')[0].split('?')[0].split('#')[0].split(':')[0].trim())
         .filter(d => d && d.includes('.') && !d.includes(' '))
     )
   );
@@ -730,7 +732,11 @@ export async function checkDomainsMxBatch(
         {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ domains: slice, checkA: Boolean(options?.checkA) })
+          body: JSON.stringify({
+            domains: slice,
+            checkA: Boolean(options?.checkA),
+            detectWebmail: Boolean(options?.detectWebmail),
+          })
         }
       );
 
@@ -957,12 +963,17 @@ export function filterBusinessEmailsBulk(
     invalid: 0
   };
 
+  const seenBiz = new Set<string>();
   for (let i = 0; i < emails.length; i++) {
-    const email = emails[i];
+    const rawEmail = emails[i];
+    const email = cleanEmailToken(rawEmail || '') || (rawEmail || '').trim();
     const res = classifyBusinessEmail(email, options);
     if (res.isBusiness) {
-      businessEmails.push(email);
-      counts.business++;
+      if (!seenBiz.has(email)) {
+        seenBiz.add(email);
+        businessEmails.push(email);
+        counts.business++;
+      }
     } else {
       excludedEmails.push({
         email,
@@ -1148,7 +1159,10 @@ export function evaluateCleanTarget(
   target: string,
   config: CleanFilterConfig = DEFAULT_CLEAN_FILTER_CONFIG
 ): CleanEvaluationResult {
-  const trimmed = (target || '').trim().replace(/^[<"'\(\[]+|[>"'\)\];,]+$/g, '');
+  const rawTrimmed = (target || '').trim();
+  const trimmed = rawTrimmed.includes('@') || /\b(?:at)\b|&#0*64;|&#x0*40;|&commat;|%40|\\u0040|\uFF20/i.test(rawTrimmed)
+    ? cleanEmailToken(rawTrimmed)
+    : rawTrimmed.replace(/^[<"'\(\[\{]+|[>"'\)\]\};,]+$/g, '');
   if (!trimmed) {
     return { isClean: false, category: 'invalid', reason: 'Empty target' };
   }
@@ -1321,7 +1335,11 @@ export function cleanAndDeduplicateTargets(
   };
 
   for (let i = 0; i < targets.length; i++) {
-    const item = (targets[i] || '').trim();
+    const rawItem = (targets[i] || '').trim();
+    if (!rawItem) continue;
+    const item = rawItem.includes('@') || /\b(?:at)\b|&#0*64;|&#x0*40;|&commat;|%40|\\u0040|\uFF20/i.test(rawItem)
+      ? (cleanEmailToken(rawItem) || rawItem)
+      : rawItem.replace(/^[<"'\(\[\{]+|[>"'\)\]\};,]+$/g, '');
     if (!item) continue;
 
     if (config.removeDuplicates) {
@@ -1399,7 +1417,11 @@ export async function cleanAndDeduplicateTargetsAsync(
   for (let start = 0; start < targets.length; start += CHUNK_SIZE) {
     const end = Math.min(start + CHUNK_SIZE, targets.length);
     for (let i = start; i < end; i++) {
-      const item = (targets[i] || '').trim();
+      const rawItem = (targets[i] || '').trim();
+      if (!rawItem) continue;
+      const item = rawItem.includes('@') || /\b(?:at)\b|&#0*64;|&#x0*40;|&commat;|%40|\\u0040|\uFF20/i.test(rawItem)
+        ? (cleanEmailToken(rawItem) || rawItem)
+        : rawItem.replace(/^[<"'\(\[\{]+|[>"'\)\]\};,]+$/g, '');
       if (!item) continue;
 
       if (config.removeDuplicates) {

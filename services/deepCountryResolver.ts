@@ -6,7 +6,6 @@
  * 2. Live website contact page & impressum deep scraping (Schema.org, tel: dialing codes, postal codes, legal forms)
  * 3. Multi-engine search grounding (DuckDuckGo Instant Answer, Bing Organic Search, Wikipedia Knowledge Graph)
  * 4. DNS MX mail exchanger host country deduction
- * 5. Gemini 2.5/3.0 AI synthesis with Google Search grounding (when API key is configured)
  */
 
 import dns from 'dns';
@@ -20,7 +19,6 @@ import {
   type DomainCountryResolution 
 } from './countryDetector';
 import { classifyCountryOffline, GLOBAL_CORPORATE_DOMAINS, DOMAIN_LOCATION_HINTS } from './offlineClassifier';
-import { GoogleGenAI } from '@google/genai';
 
 const resolveMx = promisify(dns.resolveMx);
 
@@ -318,89 +316,10 @@ async function checkDnsMxCountry(domain: string): Promise<DomainCountryResolutio
   return null;
 }
 
-// Circuit breaker to prevent repeated 429 rate-limit errors when Gemini API free quota is exhausted
-let aiQuotaCooldownUntil = 0;
-
 /**
- * AI Grounding with Gemini 3.8 Flash & Google Search (Optional fallback)
+ * Resolve a single domain using all deep non-AI methods sequentially
  */
-async function aiCountryReasoning(domains: string[], apiKey?: string): Promise<Map<string, DomainCountryResolution>> {
-  const results = new Map<string, DomainCountryResolution>();
-  
-  // If quota was exhausted previously, skip AI calls during cooldown window
-  if (Date.now() < aiQuotaCooldownUntil) {
-    return results;
-  }
-
-  const effectiveKey = apiKey || process.env.GEMINI_API_KEY;
-  if (!effectiveKey || domains.length === 0) return results;
-
-  try {
-    const ai = new GoogleGenAI({ apiKey: effectiveKey });
-    const prompt = `You are an expert corporate intelligence investigator. Identify the authentic country headquarters for the following company domains:
-${domains.join('\n')}
-
-For each domain, identify the primary country where the company is headquartered or founded.
-Return strictly a JSON array of objects with the exact structure:
-[
-  { "domain": "example.com", "country": "Country Name", "confidence": 90, "reason": "Brief 1-sentence explanation" }
-]
-Only use recognized sovereign country names (e.g. "United States", "Germany", "United Kingdom", "France", "Japan", "Canada", "Australia", etc.). If completely impossible to determine, set country to "Unknown".`;
-
-    const response = await ai.models.generateContent({
-      model: 'gemini-2.5-flash',
-      contents: prompt,
-      config: {
-        tools: [{ googleSearch: {} }]
-      }
-    });
-
-    const jsonText = response.text?.trim() || '';
-    if (jsonText) {
-      // Clean possible code blocks from response
-      const cleanJson = jsonText.replace(/^```json/i, '').replace(/^```/, '').replace(/```$/, '').trim();
-      const parsed = JSON.parse(cleanJson);
-      if (Array.isArray(parsed)) {
-        for (const item of parsed) {
-          if (item && item.domain && item.country && item.country !== 'Unknown') {
-            results.set(cleanDomainName(item.domain), {
-              domain: cleanDomainName(item.domain),
-              country: item.country,
-              confidence: item.confidence || 90,
-              method: 'ai_grounding',
-              evidence: item.reason || 'Gemini Google Search grounding verified headquarters',
-              flag: getCountryFlag(item.country)
-            });
-          }
-        }
-      }
-    }
-  } catch (err: any) {
-    const errMsg = (err?.message || '').toLowerCase();
-    const isQuotaError = 
-      errMsg.includes('429') || 
-      errMsg.includes('quota') || 
-      errMsg.includes('resource_exhausted') || 
-      errMsg.includes('rate_limit') ||
-      err?.status === 'RESOURCE_EXHAUSTED' ||
-      err?.code === 429;
-
-    if (isQuotaError) {
-      // Enter a 30-minute cooldown to prevent spamming quota-exhausted keys
-      aiQuotaCooldownUntil = Date.now() + 30 * 60 * 1000;
-      console.log("[Deep Country Engine] Gemini API free quota limit reached; safely relying on live website contact scraping & search engine grounding.");
-    } else {
-      console.log("[Deep Country AI Grounding] Notice: Fallback search grounding active.");
-    }
-  }
-
-  return results;
-}
-
-/**
- * Resolve a single domain using all deep methods sequentially
- */
-export async function resolveDomainDeeply(domain: string, apiKey?: string): Promise<DomainCountryResolution> {
+export async function resolveDomainDeeply(domain: string, _unused?: string): Promise<DomainCountryResolution> {
   const cleanDomain = cleanDomainName(domain);
   if (!cleanDomain) {
     return { domain, country: 'Unknown', confidence: 0, method: 'unknown', flag: '🌐' };
@@ -496,7 +415,8 @@ export async function resolveDomainDeeply(domain: string, apiKey?: string): Prom
 export async function resolveBatchDomainsDeeply(
   domains: string[],
   apiKey?: string,
-  concurrency = 30
+  concurrency = 30,
+  onItemResolved?: (item: DomainCountryResolution, isUpgrade?: boolean) => void
 ): Promise<DomainCountryResolution[]> {
   const cleanDomains = Array.from(new Set(domains.map(cleanDomainName).filter(Boolean)));
   const results: DomainCountryResolution[] = new Array(cleanDomains.length);
@@ -508,24 +428,14 @@ export async function resolveBatchDomainsDeeply(
       while (true) {
         const current = idx++;
         if (current >= cleanDomains.length) break;
-        results[current] = await resolveDomainDeeply(cleanDomains[current], apiKey);
+        const resolved = await resolveDomainDeeply(cleanDomains[current], apiKey);
+        results[current] = resolved;
+        if (onItemResolved) {
+          try { onItemResolved(resolved, false); } catch {}
+        }
       }
     })
   );
-
-  // For domains still 'Unknown', if Gemini API key exists and quota is not in cooldown, do a quick batch AI lookup
-  const stillUnknown = results.filter(r => r.country === 'Unknown').map(r => r.domain);
-  if (stillUnknown.length > 0 && (apiKey || process.env.GEMINI_API_KEY) && Date.now() >= aiQuotaCooldownUntil) {
-    try {
-      const aiResults = await aiCountryReasoning(stillUnknown.slice(0, 30), apiKey);
-      for (let i = 0; i < results.length; i++) {
-        if (results[i].country === 'Unknown' && aiResults.has(results[i].domain)) {
-          results[i] = aiResults.get(results[i].domain)!;
-          resolutionCache.set(results[i].domain, results[i]);
-        }
-      }
-    } catch {}
-  }
 
   return results;
 }

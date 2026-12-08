@@ -1,6 +1,7 @@
 import type { ExtractedEmail } from '../types';
 import { parseNameFromEmail } from './nameParser';
 import { detectCountryAndLanguage } from './countryLanguageDetector';
+import { preprocessRawEmailText, cleanEmailToken } from './emailSanitizer';
 
 export interface DorkQueryConfig {
   country: string;
@@ -249,7 +250,7 @@ export function isGovOrEduDomain(domain: string): boolean {
  */
 export function deobfuscateEmailText(text: string): string {
   if (!text) return '';
-  let s = text;
+  let s = preprocessRawEmailText(text);
 
   // HTML entity decoding for @ and .
   s = s.replace(/&#64;|&commat;|&#x40;|%40/gi, '@');
@@ -299,8 +300,8 @@ export function extractEmailsFromText(
   const extractedList: ExtractedEmail[] = [];
 
   for (const rawEmail of matches) {
-    const cleanEmail = rawEmail.toLowerCase().trim().replace(/^[.<>]+|[.<>]+$/g, '');
-    if (!cleanEmail || seen.has(cleanEmail)) continue;
+    const cleanEmail = cleanEmailToken(rawEmail);
+    if (!cleanEmail || !cleanEmail.includes('@') || seen.has(cleanEmail)) continue;
 
     // Filter out common image/code extensions or invalid patterns
     if (cleanEmail.endsWith('.png') || cleanEmail.endsWith('.jpg') || cleanEmail.endsWith('.gif') || cleanEmail.endsWith('.svg') || cleanEmail.endsWith('.css') || cleanEmail.endsWith('.js')) {

@@ -1,6 +1,15 @@
 import net from 'net';
 import dns from 'dns';
 import { promisify } from 'util';
+import {
+  MX_PROVIDER_PATTERNS,
+  detectMxProvider,
+  detectWebmailFromHttp,
+  isGenericSelfHostedProvider,
+  getParentDomainIfSubdomain,
+  extractRegistrableDomain,
+  type DetectMxProviderOptions,
+} from '../services/mxProviderClassifier';
 
 const resolveMx = promisify(dns.resolveMx);
 const resolve4 = promisify(dns.resolve4);
@@ -12,6 +21,8 @@ export interface MxCacheEntry {
   mxHost?: string;
   mxRecords: string[];
   provider: string;
+  webmail?: string | null;
+  webmailChecked?: boolean;
   error?: string;
   expiresAt: number;
 }
@@ -19,37 +30,14 @@ export interface MxCacheEntry {
 const mxCache = new Map<string, MxCacheEntry>();
 const MX_CACHE_TTL_MS = 30 * 60 * 1000;
 
-export const SERVER_MX_PATTERNS: Array<[string, string[]]> = [
-  ['Google Workspace', ['google.com', 'googlemail.com', 'aspmx.l.google.com', 'l.google.com']],
-  ['Microsoft 365', ['outlook.com', 'protection.outlook.com', 'hotmail.com', 'microsoft.com', 'office365.com', 'mail.protection.outlook.com']],
-  ['Zoho Mail', ['zoho.com', 'zoho.eu', 'zoho.in']],
-  ['Mimecast', ['mimecast.com']],
-  ['Proofpoint', ['pphosted.com', 'ppe-hosted.com', 'proofpoint.com']],
-  ['GoDaddy', ['secureserver.net']],
-  ['Namecheap / PrivateEmail', ['registrar-servers.com', 'oxcs.net', 'privateemail.com']],
-  ['Fastmail', ['fastmail.com', 'messagingengine.com']],
-  ['ProtonMail', ['protonmail.ch', 'proton.me']],
-  ['Yandex', ['yandex.net', 'yandex.com', 'yandex.ru']],
-  ['Amazon SES / WorkMail', ['amazonses.com', 'awsapps.com']],
-  ['Rackspace', ['emailsrvr.com']],
-  ['OVHcloud', ['ovh.net', 'ovh.com', 'ovh.ca']],
-  ['Mailgun', ['mailgun.org', 'mailgun.com']],
-  ['SendGrid', ['sendgrid.net']],
-  ['Brevo / Sendinblue', ['sendinblue.com', 'brevo.com']],
-  ['Cisco IronPort', ['iphmx.com', 'ironport.com']],
-  ['Barracuda', ['barracudanetworks.com', 'ess.barracuda.com']],
-  ['Apple iCloud', ['icloud.com', 'apple.com']],
-];
+export const SERVER_MX_PATTERNS: Array<[string, string[]]> = MX_PROVIDER_PATTERNS;
 
-export function detectMxProviderName(exchanges: string[]): string {
-  for (const [provider, patterns] of SERVER_MX_PATTERNS) {
-    for (const ex of exchanges) {
-      for (const p of patterns) {
-        if (ex.includes(p)) return provider;
-      }
-    }
-  }
-  return 'Private / Custom Server';
+export function detectMxProviderName(
+  exchanges: string[],
+  targetDomain?: string,
+  options?: DetectMxProviderOptions
+): string {
+  return detectMxProvider(exchanges, targetDomain, options);
 }
 
 function withTimeout<T>(promise: Promise<T>, ms: number, label = 'Timeout'): Promise<T> {
@@ -62,28 +50,202 @@ function withTimeout<T>(promise: Promise<T>, ms: number, label = 'Timeout'): Pro
   });
 }
 
-export async function resolveMxCached(domain: string, checkA = false): Promise<MxCacheEntry> {
-  const cleanDomain = domain.toLowerCase().replace(/^(?:https?:\/\/)?(?:www\.)?/, '').split('/')[0].trim();
+function isBlockedPrivateHost(host: string): boolean {
+  const h = host.toLowerCase().trim().replace(/^\[|\]$/g, '');
+  if (!h || h === 'localhost' || h === '::1' || h.endsWith('.local') || h.endsWith('.internal') || h.endsWith('.localhost')) {
+    return true;
+  }
+  if (/^\d{1,3}(?:\.\d{1,3}){3}$/.test(h)) {
+    const parts = h.split('.').map(Number);
+    if (parts[0] === 0 || parts[0] === 10 || parts[0] === 127) return true;
+    if (parts[0] === 169 && parts[1] === 254) return true;
+    if (parts[0] === 192 && parts[1] === 168) return true;
+    if (parts[0] === 172 && parts[1] >= 16 && parts[1] <= 31) return true;
+    if (parts[0] === 100 && parts[1] >= 64 && parts[1] <= 127) return true;
+  }
+  if (/^(fc|fd|fe80):/i.test(h)) return true;
+  return false;
+}
+
+async function isHostSafeToFetch(hostname: string): Promise<boolean> {
+  if (isBlockedPrivateHost(hostname)) return false;
+  try {
+    const ips = await withTimeout(resolve4(hostname), 900, 'DNS guard timeout');
+    if (!ips || ips.length === 0) return false;
+    return ips.every(ip => !isBlockedPrivateHost(ip));
+  } catch {
+    return false;
+  }
+}
+
+async function fetchSnippetForFingerprint(url: string, timeoutMs = 2000, maxBytes = 32768): Promise<string | null> {
+  const parsed = new URL(url);
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return null;
+  if (!(await isHostSafeToFetch(parsed.hostname))) return null;
+
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    const res = await fetch(url, {
+      method: 'GET',
+      redirect: 'follow',
+      signal: controller.signal,
+      headers: {
+        'User-Agent': 'Mozilla/5.0 (compatible; MXInspector/1.0)',
+        'Accept': 'text/html,application/xhtml+xml;q=0.9,*/*;q=0.1',
+      },
+    });
+
+    const finalUrl = res.url || url;
+    try {
+      const finalHost = new URL(finalUrl).hostname;
+      if (isBlockedPrivateHost(finalHost)) {
+        res.body?.cancel().catch(() => {});
+        return null;
+      }
+    } catch {
+      return null;
+    }
+
+    const headersObj: Record<string, string | undefined> = {
+      server: res.headers.get('server') || undefined,
+      'set-cookie': res.headers.get('set-cookie') || undefined,
+      'x-powered-by': res.headers.get('x-powered-by') || undefined,
+      'x-owa-version': res.headers.get('x-owa-version') || undefined,
+      'x-feserver': res.headers.get('x-feserver') || undefined,
+    };
+
+    // Fast header/redirect URL match before reading body
+    const fastMatch = detectWebmailFromHttp('', headersObj, finalUrl);
+    if (fastMatch && fastMatch !== 'Loopia') {
+      res.body?.cancel().catch(() => {});
+      return fastMatch;
+    }
+
+    let html = '';
+    if (res.body) {
+      const reader = res.body.getReader();
+      const decoder = new TextDecoder('utf-8');
+      let total = 0;
+      try {
+        while (total < maxBytes) {
+          const { done, value } = await reader.read();
+          if (done || !value) break;
+          total += value.byteLength;
+          html += decoder.decode(value, { stream: true });
+        }
+      } catch {
+        // Ignore read aborts after partial snippet
+      } finally {
+        reader.cancel().catch(() => {});
+      }
+    }
+
+    return detectWebmailFromHttp(html, headersObj, finalUrl) || fastMatch;
+  } catch {
+    return null;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+/**
+ * Lightweight HTTP probe to identify webmail frontends (Roundcube, cPanel Webmail,
+ * Zimbra, Horde, SOGo/Mailcow, Plesk, Exchange/OWA, Loopia redirects, etc.)
+ * that do not advertise themselves in DNS MX records.
+ */
+export async function probeWebmailSoftware(domain: string): Promise<string | null> {
+  const clean = domain.toLowerCase().replace(/^(?:https?:\/\/)?(?:www\.)?/, '').split('/')[0].split(':')[0].trim();
+  if (!clean || !clean.includes('.') || isBlockedPrivateHost(clean)) return null;
+
+  const root = extractRegistrableDomain(clean) || clean;
+  const candidates: string[] = clean.startsWith('webmail.') || clean.startsWith('roundcube.') || clean.startsWith('mail.')
+    ? [`https://${clean}`, `http://${clean}`]
+    : [`https://webmail.${root}`, `https://mail.${root}`];
+
+  for (const url of candidates) {
+    const detected = await fetchSnippetForFingerprint(url, 1800, 32768);
+    if (detected) return detected;
+  }
+  return null;
+}
+
+async function resolveMxWithParentFallback(cleanDomain: string): Promise<dns.MxRecord[]> {
+  try {
+    const direct = await withTimeout(resolveMx(cleanDomain), 1800, 'DNS query timeout');
+    if (direct && direct.length > 0) return direct;
+  } catch (err) {
+    const parent = getParentDomainIfSubdomain(cleanDomain);
+    if (!parent) throw err;
+    const parentRecs = await withTimeout(resolveMx(parent), 1500, 'DNS parent MX timeout');
+    if (parentRecs && parentRecs.length > 0) return parentRecs;
+    throw err;
+  }
+
+  const parent = getParentDomainIfSubdomain(cleanDomain);
+  if (parent) {
+    try {
+      const parentRecs = await withTimeout(resolveMx(parent), 1500, 'DNS parent MX timeout');
+      if (parentRecs && parentRecs.length > 0) return parentRecs;
+    } catch {
+      // No parent MX either
+    }
+  }
+  return [];
+}
+
+export async function resolveMxCached(
+  domain: string,
+  checkA = false,
+  detectWebmail = false
+): Promise<MxCacheEntry> {
+  const cleanDomain = domain
+    .toLowerCase()
+    .replace(/^(?:https?:\/\/)?(?:www\.)?/, '')
+    .split('/')[0]
+    .split('?')[0]
+    .split('#')[0]
+    .split(':')[0]
+    .trim();
   const now = Date.now();
   const cached = mxCache.get(cleanDomain);
+  const needsWebmailProbe = (entry: MxCacheEntry) =>
+    detectWebmail &&
+    !entry.webmailChecked &&
+    ((entry.hasMx && isGenericSelfHostedProvider(entry.provider)) || cleanDomain.startsWith('webmail.'));
+
   if (cached && cached.expiresAt > now && (!checkA || cached.hasMx || cached.hasA !== undefined)) {
+    if (!needsWebmailProbe(cached)) {
+      return cached;
+    }
+    const hint = await probeWebmailSoftware(cleanDomain);
+    cached.webmail = hint;
+    cached.webmailChecked = true;
+    if (hint) {
+      cached.provider = detectMxProvider(cached.mxRecords, cleanDomain, {
+        hasMx: cached.hasMx,
+        webmailHint: hint,
+      });
+    }
     return cached;
   }
 
   let entry: MxCacheEntry;
   try {
-    const records = await withTimeout(resolveMx(cleanDomain), 1800, 'DNS query timeout');
+    const records = await resolveMxWithParentFallback(cleanDomain);
     if (records && records.length > 0) {
       records.sort((a, b) => a.priority - b.priority);
-      const mxRecords = records.map(r => r.exchange.toLowerCase());
-      const provider = detectMxProviderName(mxRecords);
+      const mxRecords = records.map(r => r.exchange.toLowerCase().replace(/\.+$/, ''));
+      const provider = detectMxProvider(mxRecords, cleanDomain, { hasMx: true });
       entry = {
         isLive: true,
         hasMx: true,
         hasA: true,
-        mxHost: records[0].exchange,
+        mxHost: records[0].exchange.replace(/\.+$/, ''),
         mxRecords,
         provider,
+        webmail: null,
+        webmailChecked: false,
         expiresAt: now + MX_CACHE_TTL_MS,
       };
     } else {
@@ -99,7 +261,9 @@ export async function resolveMxCached(domain: string, checkA = false): Promise<M
         hasMx: false,
         hasA,
         mxRecords: [],
-        provider: 'Private / Custom Server',
+        provider: detectMxProvider([], cleanDomain, { hasMx: false }),
+        webmail: null,
+        webmailChecked: false,
         error: hasA ? 'Web domain active (no MX email setup)' : 'No MX records found on domain',
         expiresAt: now + MX_CACHE_TTL_MS,
       };
@@ -117,10 +281,24 @@ export async function resolveMxCached(domain: string, checkA = false): Promise<M
       hasMx: false,
       hasA,
       mxRecords: [],
-      provider: 'Private / Custom Server',
+      provider: detectMxProvider([], cleanDomain, { hasMx: false }),
+      webmail: null,
+      webmailChecked: false,
       error: hasA ? 'Web domain active (no MX email setup)' : (err.code || err.message || 'Domain resolution failed'),
       expiresAt: now + 5 * 60 * 1000,
     };
+  }
+
+  if (needsWebmailProbe(entry)) {
+    const hint = await probeWebmailSoftware(cleanDomain);
+    entry.webmail = hint;
+    entry.webmailChecked = true;
+    if (hint) {
+      entry.provider = detectMxProvider(entry.mxRecords, cleanDomain, {
+        hasMx: entry.hasMx,
+        webmailHint: hint,
+      });
+    }
   }
 
   if (mxCache.size > 100000) mxCache.clear();

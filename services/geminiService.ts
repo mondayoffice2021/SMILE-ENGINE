@@ -13,13 +13,6 @@ export interface CountryResolutionItem {
   flag?: string;
 }
 
-// Custom API key placeholder for backwards compatibility
-let customApiKey: string | null = null;
-
-export const setGlobalApiKey = (key: string) => {
-  customApiKey = key;
-};
-
 // Standard regex for email format validation.
 const EMAIL_REGEX = new RegExp(
     /^(([^<>()[\]\\.,;:\s@"]+(\.[^<>()[\]\\.,;:\s@"]+)*)|(".+"))@((\[[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}])|(([a-zA-Z\-0-9]+\.)+[a-zA-Z]{2,}))$/
@@ -181,12 +174,11 @@ export const analyzeCompanyFromEmail = async (
  */
 export const identifyCountriesForDomains = async (
     domains: string[],
-    options?: { deepResolve?: boolean; apiKey?: string }
+    options?: { deepResolve?: boolean }
 ): Promise<CountryResolutionItem[]> => {
     if (!domains || domains.length === 0) return [];
 
     const deep = options?.deepResolve !== false; // Default to deep resolve
-    const effectiveKey = options?.apiKey || customApiKey || (typeof window !== 'undefined' ? localStorage.getItem('gemini_api_key') || '' : '');
 
     // Step 1: Separate immediate offline hits (ccTLDs like .de, .co.uk, known corporate giants)
     const results: CountryResolutionItem[] = [];
@@ -230,10 +222,9 @@ export const identifyCountriesForDomains = async (
         const res = await safeFetchJson<any>('/api/deep-country-resolve', {
             method: 'POST',
             headers: {
-                'Content-Type': 'application/json',
-                ...(effectiveKey ? { 'x-gemini-api-key': effectiveKey } : {})
+                'Content-Type': 'application/json'
             },
-            body: JSON.stringify({ domains: unresolved, apiKey: effectiveKey })
+            body: JSON.stringify({ domains: unresolved })
         });
 
         if (res.ok && res.data && Array.isArray(res.data.results)) {
@@ -269,10 +260,9 @@ export const identifyCountriesForDomains = async (
 };
 
 export const identifyUnknownDomainsDeeply = async (
-    domains: string[],
-    apiKey?: string
+    domains: string[]
 ): Promise<CountryResolutionItem[]> => {
-    return identifyCountriesForDomains(domains, { deepResolve: true, apiKey });
+    return identifyCountriesForDomains(domains, { deepResolve: true });
 };
 
 /**
@@ -293,20 +283,17 @@ export const identifyIndustriesForDomains = async (
  * queries search engine snippets, and runs high-accuracy company profiling.
  */
 export const fetchDomainIntelligence = async (
-    domains: string[],
-    customApiKey?: string
+    domains: string[]
 ): Promise<CompanyIntel[]> => {
     if (!domains || domains.length === 0) return [];
 
     try {
-        const effectiveKey = customApiKey || (typeof window !== 'undefined' ? localStorage.getItem('gemini_api_key') || '' : '');
         const res = await safeFetchJson<any>('/api/domain-intelligence', {
             method: 'POST',
-            headers: { 
-                'Content-Type': 'application/json',
-                ...(effectiveKey ? { 'x-gemini-api-key': effectiveKey } : {})
+            headers: {
+                'Content-Type': 'application/json'
             },
-            body: JSON.stringify({ domains, apiKey: effectiveKey })
+            body: JSON.stringify({ domains })
         });
 
         if (res.ok && res.data && Array.isArray(res.data.results)) {

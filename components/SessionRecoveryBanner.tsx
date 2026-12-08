@@ -11,14 +11,15 @@ import {
 import {
   getActiveCheckpoint,
   clearSessionCheckpoint,
+  CHECKPOINT_CHANGED_EVENT,
   type SessionCheckpoint
 } from '../services/checkpointClient';
 
 export interface SessionRecoveryBannerProps {
   tab: string;
   tabLabel: string;
-  onResume: (checkpoint: SessionCheckpoint) => void;
-  onDownloadPartialZip?: (checkpoint: SessionCheckpoint) => void;
+  onResume: (checkpoint: SessionCheckpoint) => Promise<void> | void;
+  onDownloadPartialZip?: (checkpoint: SessionCheckpoint) => Promise<void> | void;
   showToast: (msg: string) => void;
   // If parent detects completion or triggers clear
   triggerRefreshKey?: number;
@@ -34,32 +35,53 @@ export const SessionRecoveryBanner: React.FC<SessionRecoveryBannerProps> = ({
 }) => {
   const [activeCheckpoint, setActiveCheckpoint] = useState<SessionCheckpoint | null>(null);
   const [isDismissed, setIsDismissed] = useState<boolean>(false);
+  const [internalRefresh, setInternalRefresh] = useState<number>(0);
+
+  useEffect(() => {
+    const onRefresh = () => setInternalRefresh(prev => prev + 1);
+    window.addEventListener('smile-storage-updated', onRefresh);
+    window.addEventListener(CHECKPOINT_CHANGED_EVENT, onRefresh);
+    return () => {
+      window.removeEventListener('smile-storage-updated', onRefresh);
+      window.removeEventListener(CHECKPOINT_CHANGED_EVENT, onRefresh);
+    };
+  }, []);
 
   useEffect(() => {
     let isMounted = true;
     getActiveCheckpoint(tab).then(cp => {
       if (isMounted) {
-        if (cp && cp.status !== 'completed' && cp.processedCount > 0) {
+        if (cp && cp.status !== 'completed' && (cp.processedCount > 0 || (cp.remainingItems && cp.remainingItems.length > 0))) {
           setActiveCheckpoint(cp);
           setIsDismissed(false);
         } else {
           setActiveCheckpoint(null);
         }
       }
+    }).catch(() => {
+      if (isMounted) setActiveCheckpoint(null);
     });
 
     return () => {
       isMounted = false;
     };
-  }, [tab, triggerRefreshKey]);
+  }, [tab, triggerRefreshKey, internalRefresh]);
 
   if (!activeCheckpoint || isDismissed) {
     return null;
   }
 
-  const handleResume = () => {
-    showToast(`Resuming ${tabLabel} from ${activeCheckpoint.processedCount.toLocaleString()} leads...`);
-    onResume(activeCheckpoint);
+  const handleResume = async () => {
+    try {
+      showToast(`Restoring ${tabLabel} from ${activeCheckpoint.processedCount.toLocaleString()} leads...`);
+      await onResume(activeCheckpoint);
+      setIsDismissed(true);
+    } catch (err: any) {
+      showToast(`Could not restore checkpoint (${err?.message || 'corrupt state'}). Clearing stale checkpoint.`);
+      await clearSessionCheckpoint(tab);
+      setActiveCheckpoint(null);
+      setIsDismissed(true);
+    }
   };
 
   const handleDiscard = async () => {

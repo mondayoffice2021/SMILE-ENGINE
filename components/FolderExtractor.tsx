@@ -22,6 +22,7 @@ import { downloadCategoriesAsZip } from '../services/exportZip';
 import { uploadFileToCloudTemp, deleteCloudTempFile, fetchLinesFromCloudTemp } from '../services/cloudTempStorageClient';
 import { CloudFileHubBar } from './CloudFileHubBar';
 import { uploadToCloudFiles, fetchCloudFileLines, type CloudFileRecord } from '../services/cloudFilesClient';
+import { getLeadStoragePreferences } from '../services/leadStoragePreferences';
 
 interface FolderExtractorProps {
   showToast: (msg: string) => void;
@@ -208,8 +209,10 @@ export const FolderExtractor: React.FC<FolderExtractorProps> = ({
           emailsExtracted = await extractEmailsFromFile(file);
         }
         
-        // Add to processed log
-        uploadToCloudFiles(file, 'folder-extractor').catch(() => {});
+        // Add to processed log (only upload to cloud if explicitly opted in)
+        if (getLeadStoragePreferences().saveToCloud) {
+          uploadToCloudFiles(file, 'folder-extractor').catch(() => {});
+        }
         const fileLog: ProcessedFile = {
           id: Math.random().toString(36).substr(2, 9),
           name: file.name,
@@ -418,8 +421,10 @@ export const FolderExtractor: React.FC<FolderExtractorProps> = ({
     const a = document.createElement('a');
     a.href = url;
     a.download = `extracted_emails_${filteredEmails.length}.txt`;
+    a.style.display = 'none';
+    document.body.appendChild(a);
     a.click();
-    URL.revokeObjectURL(url);
+    setTimeout(() => { a.remove(); URL.revokeObjectURL(url); }, 60_000);
     showToast(`Downloaded ${filteredEmails.length} emails as TXT`);
   };
 
@@ -437,8 +442,10 @@ export const FolderExtractor: React.FC<FolderExtractorProps> = ({
     const a = document.createElement('a');
     a.href = url;
     a.download = `extracted_emails_${filteredEmails.length}.csv`;
+    a.style.display = 'none';
+    document.body.appendChild(a);
     a.click();
-    URL.revokeObjectURL(url);
+    setTimeout(() => { a.remove(); URL.revokeObjectURL(url); }, 60_000);
     showToast(`Downloaded ${filteredEmails.length} emails as CSV`);
   };
 

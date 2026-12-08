@@ -13,6 +13,7 @@
 
 import * as XLSX from 'xlsx';
 import { extractEmailsFromString } from './fileService';
+import { preprocessRawEmailText, cleanEmailToken } from './emailSanitizer';
 
 export interface StreamProgressStats {
   bytesProcessed: number;
@@ -109,13 +110,14 @@ export async function streamExtractEmailsFromTextFile(
     // Combine with overlap from previous chunk to avoid cutting emails at chunk boundaries
     const combinedText = overlapBuffer + chunkText;
 
-    // Scan for emails in this slice
-    const matches = combinedText.match(EMAIL_REGEX_GLOBAL);
+    // Scan for emails in this slice after normalizing U003 & <> / separating symbols
+    const preparedText = preprocessRawEmailText(combinedText);
+    const matches = preparedText.match(EMAIL_REGEX_GLOBAL);
     if (matches) {
       for (let i = 0; i < matches.length; i++) {
-        const raw = matches[i];
-        if (isCleanEmail(raw, options.preserveRoleAccounts)) {
-          uniqueEmails.add(raw.toLowerCase().trim());
+        const cleaned = cleanEmailToken(matches[i]);
+        if (cleaned && isCleanEmail(cleaned, options.preserveRoleAccounts)) {
+          uniqueEmails.add(cleaned);
         }
       }
     }

@@ -316,7 +316,7 @@ export function registerVaultAndTempRoutes(app: express.Application) {
   // Save auto-checkpoint as operation runs
   app.post('/api/checkpoints/save', (req, res) => {
     try {
-      const { tab, title, totalItems, processedCount, remainingItems, processedResults, auditEvidence, filterSummary, tempFileId, tempFileOffset, status } = req.body || {};
+      const { tab, title, sourceName, totalItems, processedCount, percent, remainingItems, processedResults, auditEvidence, filterSummary, tempFileId, tempFileOffset, status } = req.body || {};
       if (!tab) {
         return res.status(400).json({ error: 'Tab is required for checkpoint' });
       }
@@ -324,8 +324,10 @@ export function registerVaultAndTempRoutes(app: express.Application) {
       const checkpoint = dbCheckpoints.saveCheckpoint({
         tab,
         title,
+        sourceName,
         totalItems,
         processedCount,
+        percent,
         remainingItems,
         processedResults,
         auditEvidence,

@@ -1,5 +1,6 @@
 import * as XLSX from 'xlsx';
 import { streamExtractEmailsFromFile, StreamParserOptions, StreamProgressStats } from './streamingFileParser';
+import { preprocessRawEmailText, cleanEmailToken } from './emailSanitizer';
 
 export * from './streamingFileParser';
 
@@ -36,7 +37,8 @@ export const extractEmailsFromString = (
   options?: { preserveRoleAccounts?: boolean }
 ): string[] => {
   if (!text) return [];
-  const matches = text.match(EMAIL_REGEX);
+  const prepared = preprocessRawEmailText(text);
+  const matches = prepared.match(EMAIL_REGEX);
   if (!matches) return [];
 
   const seen = new Set<string>();
@@ -45,8 +47,8 @@ export const extractEmailsFromString = (
 
   for (let i = 0; i < matches.length; i++) {
     const raw = matches[i];
-    const email = raw.toLowerCase().trim().replace(/^[.<>]+|[.<>]+$/g, '');
-    if (email.length < 5 || email.length > 100) continue;
+    const email = cleanEmailToken(raw);
+    if (!email || email.length < 5 || email.length > 100) continue;
 
     const atIdx = email.indexOf('@');
     if (atIdx <= 0) continue;

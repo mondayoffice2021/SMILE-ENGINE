@@ -87,6 +87,7 @@ import { CloudFileHubBar } from './CloudFileHubBar';
 import { SessionRecoveryBanner } from './SessionRecoveryBanner';
 import { saveSessionCheckpoint, clearSessionCheckpoint, type SessionCheckpoint } from '../services/checkpointClient';
 import { uploadToCloudFiles, type CloudFileRecord } from '../services/cloudFilesClient';
+import { getLeadStoragePreferences } from '../services/leadStoragePreferences';
 import type { UserProfile } from '../services/serverApiClient';
 import type { ExtractedEmail } from '../types';
 
@@ -248,8 +249,10 @@ export const CompanyEmailDiscovery: React.FC<CompanyEmailDiscoveryProps> = ({
     const a = document.createElement('a');
     a.href = url;
     a.download = `separated_websites_${websites.length}.txt`;
+    a.style.display = 'none';
+    document.body.appendChild(a);
     a.click();
-    URL.revokeObjectURL(url);
+    setTimeout(() => { a.remove(); URL.revokeObjectURL(url); }, 60_000);
     showToast(`✓ Downloaded ${websites.length.toLocaleString()} extracted websites as TXT!`);
   };
 
@@ -273,8 +276,10 @@ export const CompanyEmailDiscovery: React.FC<CompanyEmailDiscoveryProps> = ({
     const a = document.createElement('a');
     a.href = url;
     a.download = `separated_websites_${separatorResult.items.length}.csv`;
+    a.style.display = 'none';
+    document.body.appendChild(a);
     a.click();
-    URL.revokeObjectURL(url);
+    setTimeout(() => { a.remove(); URL.revokeObjectURL(url); }, 60_000);
     showToast(`✓ Downloaded ${separatorResult.items.length.toLocaleString()} extracted websites as CSV!`);
   };
 
@@ -328,8 +333,10 @@ export const CompanyEmailDiscovery: React.FC<CompanyEmailDiscoveryProps> = ({
       showToast(`Parsing company names & products from ${file.name}...`);
       const parsed = await parseCompanyNamesFromFile(file);
 
-      // Auto-upload to central cloud storage
-      uploadToCloudFiles(file, 'company-discovery').catch(() => {});
+      const prefs = getLeadStoragePreferences();
+      if (prefs.saveToCloud) {
+        uploadToCloudFiles(file, 'company-discovery', undefined, prefs.autoClearDbOnNewRun).catch(() => {});
+      }
 
       if (parsed.queries.length === 0) {
         showToast(`No company names found in ${file.name}.`);
@@ -645,8 +652,10 @@ export const CompanyEmailDiscovery: React.FC<CompanyEmailDiscoveryProps> = ({
       showToast(`Separating and extracting company websites from ${file.name}...`);
       const parsed = await extractWebsitesFromFile(file, { cleanToRootDomain: true, removeDuplicates: true });
 
-      // Also auto-upload to central cloud file repository in background
-      uploadToCloudFiles(file, 'company-discovery').catch(() => {});
+      const prefs = getLeadStoragePreferences();
+      if (prefs.saveToCloud) {
+        uploadToCloudFiles(file, 'company-discovery', undefined, prefs.autoClearDbOnNewRun).catch(() => {});
+      }
 
       if (parsed.uniqueDomains.length === 0) {
         showToast(`No valid company websites found in ${file.name}.`);
@@ -681,6 +690,7 @@ export const CompanyEmailDiscovery: React.FC<CompanyEmailDiscoveryProps> = ({
     showToast(`Scanning folder with ${files.length} files for company domain lists...`);
     const allDomains: string[] = [];
     let rawTotal = 0;
+    const prefs = getLeadStoragePreferences();
 
     for (let i = 0; i < files.length; i++) {
       const f = files[i];
@@ -690,7 +700,9 @@ export const CompanyEmailDiscovery: React.FC<CompanyEmailDiscoveryProps> = ({
           const parsed = await parseDomainsFromFile(f);
           rawTotal += parsed.totalRaw;
           allDomains.push(...parsed.uniqueDomains);
-          uploadToCloudFiles(f, 'company-discovery').catch(() => {});
+          if (prefs.saveToCloud) {
+            uploadToCloudFiles(f, 'company-discovery', undefined, false).catch(() => {});
+          }
         } catch {}
       }
     }
@@ -729,17 +741,30 @@ export const CompanyEmailDiscovery: React.FC<CompanyEmailDiscoveryProps> = ({
 
   // Resume checkpoint from crash / disconnect
   const handleResumeCheckpoint = (cp: SessionCheckpoint) => {
-    if (cp.processedResults?.domains) {
-      setDomainsStatus(cp.processedResults.domains);
+    const restoredDomains: DomainCrawlStatusRecord[] = Array.isArray(cp.processedResults?.domains)
+      ? cp.processedResults.domains
+      : [];
+    const restoredRecords: DiscoveredEmailRecord[] = Array.isArray(cp.processedResults?.records)
+      ? cp.processedResults.records
+      : [];
+
+    setDomainsStatus(restoredDomains);
+    setDiscoveredRecords(restoredRecords);
+    if (cp.title) {
+      setProjectName(cp.title);
     }
-    if (cp.processedResults?.records) {
-      setDiscoveredRecords(cp.processedResults.records);
-    }
-    if (cp.remainingItems && cp.remainingItems.length > 0) {
+    if (Array.isArray(cp.remainingItems) && cp.remainingItems.length > 0) {
       setDomainQueue(cp.remainingItems);
-      setProcessedIndex(cp.processedCount || 0);
+      setProcessedIndex(0);
+      showToast(
+        `Restored ${restoredDomains.length.toLocaleString()} crawled domains (${restoredRecords.length.toLocaleString()} emails) with ${cp.remainingItems.length.toLocaleString()} remaining!`
+      );
+    } else {
+      setProcessedIndex(restoredDomains.length || cp.processedCount || 0);
+      clearSessionCheckpoint('company-discovery');
+      setCheckpointRefreshKey(prev => prev + 1);
+      showToast(`Restored ${restoredDomains.length.toLocaleString()} crawled domains and ${restoredRecords.length.toLocaleString()} emails from checkpoint!`);
     }
-    showToast(`Resumed discovery checkpoint: ${cp.processedCount.toLocaleString()} domains restored!`);
   };
 
   // Download partial checkpoint ZIP
@@ -776,8 +801,8 @@ export const CompanyEmailDiscovery: React.FC<CompanyEmailDiscoveryProps> = ({
     abortControllerRef.current = new AbortController();
     setCrawlStartTime(Date.now());
 
-    // If starting fresh (not retrying specific domains), reset previous outputs if user agrees
-    if (!domainsToCrawl && domainsStatus.length > 0 && processedIndex === 0) {
+    const isFreshRun = !domainsToCrawl && domainsStatus.length > 0 && processedIndex === 0;
+    if (isFreshRun) {
       setDomainsStatus([]);
       setDiscoveredRecords([]);
     }
@@ -785,6 +810,17 @@ export const CompanyEmailDiscovery: React.FC<CompanyEmailDiscoveryProps> = ({
     const totalToProcess = queue.length;
     let nextIndex = 0;
     let completedCount = 0;
+
+    // Live mutable accumulators so progressive checkpoints never read stale React state closures
+    const liveDomainsMap = new Map<string, DomainCrawlStatusRecord>();
+    if (!isFreshRun) {
+      domainsStatus.forEach(d => liveDomainsMap.set(d.domain, d));
+    }
+    const liveRecordsMap = new Map<string, DiscoveredEmailRecord>();
+    if (!isFreshRun) {
+      discoveredRecords.forEach(r => liveRecordsMap.set(`${r.companyDomain}:${r.email}`, r));
+    }
+    const completedDomainsSet = new Set<string>();
 
     // Track active workers
     const activeDomainMap = new Map<number, string>();
@@ -807,20 +843,22 @@ export const CompanyEmailDiscovery: React.FC<CompanyEmailDiscoveryProps> = ({
         try {
           const res = await crawlDomainApi(targetDomain, config, abortControllerRef.current?.signal);
 
+          const statusRec: DomainCrawlStatusRecord = {
+            domain: res.domain,
+            website: res.website,
+            companyName: res.companyName,
+            status: res.status,
+            statusCode: res.statusCode,
+            pagesScanned: res.pagesScanned,
+            emailsCount: res.emailsCount,
+            error: res.error,
+            crawledPages: res.crawledPages
+          };
+          liveDomainsMap.set(res.domain, statusRec);
+
           // Update domain status record
           setDomainsStatus(prev => {
             const exists = prev.findIndex(d => d.domain === res.domain);
-            const statusRec: DomainCrawlStatusRecord = {
-              domain: res.domain,
-              website: res.website,
-              companyName: res.companyName,
-              status: res.status,
-              statusCode: res.statusCode,
-              pagesScanned: res.pagesScanned,
-              emailsCount: res.emailsCount,
-              error: res.error,
-              crawledPages: res.crawledPages
-            };
             if (exists >= 0) {
               const updated = [...prev];
               updated[exists] = statusRec;
@@ -831,6 +869,10 @@ export const CompanyEmailDiscovery: React.FC<CompanyEmailDiscoveryProps> = ({
 
           // Add newly discovered email records
           if (res.records && res.records.length > 0) {
+            res.records.forEach(r => {
+              const key = `${r.companyDomain}:${r.email}`;
+              if (!liveRecordsMap.has(key)) liveRecordsMap.set(key, r);
+            });
             setDiscoveredRecords(prev => {
               const seen = new Set(prev.map(r => `${r.companyDomain}:${r.email}`));
               const fresh = res.records.filter(r => !seen.has(`${r.companyDomain}:${r.email}`));
@@ -839,21 +881,24 @@ export const CompanyEmailDiscovery: React.FC<CompanyEmailDiscoveryProps> = ({
           }
         } catch (crawlErr: any) {
           if (abortControllerRef.current?.signal.aborted) break;
+          const failRec: DomainCrawlStatusRecord = {
+            domain: targetDomain,
+            website: `https://${targetDomain}`,
+            companyName: targetDomain.split('.')[0].toUpperCase(),
+            status: 'unavailable',
+            statusCode: 0,
+            pagesScanned: 0,
+            emailsCount: 0,
+            error: crawlErr?.message || 'Crawl failed',
+            crawledPages: []
+          };
+          liveDomainsMap.set(targetDomain, failRec);
           setDomainsStatus(prev => [
             ...prev.filter(d => d.domain !== targetDomain),
-            {
-              domain: targetDomain,
-              website: `https://${targetDomain}`,
-              companyName: targetDomain.split('.')[0].toUpperCase(),
-              status: 'unavailable',
-              statusCode: 0,
-              pagesScanned: 0,
-              emailsCount: 0,
-              error: crawlErr?.message || 'Crawl failed',
-              crawledPages: []
-            }
+            failRec
           ]);
         } finally {
+          completedDomainsSet.add(targetDomain);
           completedCount++;
           setProcessedIndex(completedCount);
 
@@ -872,10 +917,10 @@ export const CompanyEmailDiscovery: React.FC<CompanyEmailDiscoveryProps> = ({
               processedCount: completedCount,
               percent: Math.round((completedCount / totalToProcess) * 100),
               status: 'running',
-              remainingItems: queue.slice(completedCount),
+              remainingItems: queue.filter(d => !completedDomainsSet.has(d)),
               processedResults: {
-                domains: domainsStatus,
-                records: discoveredRecords
+                domains: Array.from(liveDomainsMap.values()),
+                records: Array.from(liveRecordsMap.values())
               }
             });
           }

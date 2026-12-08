@@ -409,10 +409,10 @@ export const serverApi = {
     const a = document.createElement('a');
     a.href = url;
     a.download = `Smile_Server_Leads_${Date.now()}.${format}`;
+    a.style.display = 'none';
     document.body.appendChild(a);
     a.click();
-    document.body.removeChild(a);
-    window.URL.revokeObjectURL(url);
+    setTimeout(() => { a.remove(); window.URL.revokeObjectURL(url); }, 60_000);
   },
 
   async clearAllLeads(): Promise<{ success: boolean; message: string }> {

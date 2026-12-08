@@ -175,12 +175,15 @@ const ResultsDisplay: React.FC<ResultsDisplayProps> = ({
   const downloadFile = (content: string, fileName: string, contentType: string) => {
     const a = document.createElement("a");
     const file = new Blob([content], { type: contentType });
-    a.href = URL.createObjectURL(file);
+    const url = URL.createObjectURL(file);
+    a.href = url;
     a.download = fileName;
+    a.rel = "noopener noreferrer";
+    a.style.display = "none";
     document.body.appendChild(a);
     a.click();
-    document.body.removeChild(a);
-    URL.revokeObjectURL(a.href);
+    setTimeout(() => { try { a.remove(); } catch {} }, 500);
+    setTimeout(() => { try { URL.revokeObjectURL(url); } catch {} }, 60_000);
   };
   
   const handleCopyAll = () => {

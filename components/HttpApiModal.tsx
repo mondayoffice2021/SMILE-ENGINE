@@ -533,10 +533,12 @@ export const HttpApiModal: React.FC<HttpApiModalProps> = ({
     const a = document.createElement('a');
     a.href = url;
     a.download = 'send.php';
+    a.rel = 'noopener noreferrer';
+    a.style.display = 'none';
     document.body.appendChild(a);
     a.click();
-    document.body.removeChild(a);
-    URL.revokeObjectURL(url);
+    setTimeout(() => { try { a.remove(); } catch {} }, 500);
+    setTimeout(() => { try { URL.revokeObjectURL(url); } catch {} }, 60_000);
     showToast('Downloaded send.php to your computer!');
   };
 

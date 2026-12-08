@@ -14,7 +14,9 @@ import { type UserProfile, type ServerLead } from '../services/serverApiClient';
 export interface CloudDbActionBarProps {
   tabName: string;
   sourceTag?: string;
-  items: Array<any> | string[];
+  items?: Array<any> | string[];
+  itemCountOverride?: number;
+  getItems?: () => Array<any> | string[];
   currentUser: UserProfile | null;
   showToast: (msg: string) => void;
   onOpenAuth?: () => void;
@@ -27,7 +29,9 @@ export interface CloudDbActionBarProps {
 export const CloudDbActionBar: React.FC<CloudDbActionBarProps> = ({
   tabName,
   sourceTag,
-  items,
+  items = [],
+  itemCountOverride,
+  getItems,
   currentUser,
   showToast,
   onOpenAuth,
@@ -37,8 +41,11 @@ export const CloudDbActionBar: React.FC<CloudDbActionBarProps> = ({
   compact = false
 }) => {
   const [modalMode, setModalMode] = useState<'upload' | 'load' | null>(null);
+  const [lazyItems, setLazyItems] = useState<Array<any> | string[] | null>(null);
 
-  const itemCount = Array.isArray(items) ? items.length : 0;
+  const itemCount = typeof itemCountOverride === 'number'
+    ? itemCountOverride
+    : (Array.isArray(items) ? items.length : 0);
 
   return (
     <>
@@ -96,6 +103,9 @@ export const CloudDbActionBar: React.FC<CloudDbActionBarProps> = ({
                 onOpenAuth();
                 return;
               }
+              if (getItems) {
+                setLazyItems(getItems());
+              }
               setModalMode('upload');
             }}
             disabled={itemCount === 0}
@@ -133,11 +143,14 @@ export const CloudDbActionBar: React.FC<CloudDbActionBarProps> = ({
       {modalMode && (
         <CloudDatabaseBridgeModal
           isOpen={Boolean(modalMode)}
-          onClose={() => setModalMode(null)}
+          onClose={() => {
+            setModalMode(null);
+            setLazyItems(null);
+          }}
           mode={modalMode}
           tabName={tabName}
           sourceTag={sourceTag}
-          itemsToUpload={items}
+          itemsToUpload={lazyItems ?? items}
           onLoadLeads={onLoadFromDb}
           showToast={showToast}
           currentUser={currentUser}

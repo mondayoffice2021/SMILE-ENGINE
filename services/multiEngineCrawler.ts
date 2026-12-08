@@ -1,6 +1,6 @@
-import { GoogleGenAI } from '@google/genai';
 import { isPublicDomain } from '../constants/domains';
 import { parseNameFromEmail, isRoleBasedEmail, capitalizeWord } from './nameParser';
+import { preprocessRawEmailText, cleanEmailToken } from './emailSanitizer';
 
 const COUNTRY_CCTLD_MAP: Record<string, string> = {
   germany: 'de', de: 'de', deutschland: 'de', china: 'cn', cn: 'cn',
@@ -138,7 +138,7 @@ export const B2B_ROLE_DICTIONARY: Array<{ pattern: RegExp; roleName: string }> =
 
 export function deobfuscateEmailText(text: string): string {
   if (!text) return '';
-  let s = text;
+  let s = preprocessRawEmailText(text);
 
   s = s.replace(/&#64;|&commat;|&#x40;|%40/gi, '@');
   s = s.replace(/&#46;|&#x2E;|%2E/gi, '.');
@@ -153,7 +153,7 @@ export function deobfuscateEmailText(text: string): string {
 }
 
 export function cleanEmail(rawEmail: string): string | null {
-  let em = rawEmail.toLowerCase().trim().replace(/^[.<>,"'\s]+|[.<>,"'\s]+$/g, '');
+  let em = cleanEmailToken(rawEmail);
   if (!em || !em.includes('@')) return null;
   const [user, domain] = em.split('@');
   if (!user || !domain || !domain.includes('.')) return null;
@@ -678,94 +678,6 @@ export async function searchMultiEnginePaginated(
 }
 
 /**
- * Gemini AI B2B Leads Engine
- */
-export async function fetchLeadsViaGemini(
-  keywords: string,
-  country: string,
-  count = 25,
-  customApiKey?: string
-): Promise<DiscoveredLead[]> {
-  const apiKey = (customApiKey && customApiKey.trim()) || process.env.GEMINI_API_KEY;
-  if (!apiKey) return [];
-
-  const targetCountry = country && country !== 'All' && country !== 'N/A' ? country : 'Global';
-  const cleanKeyword = keywords.trim() || 'Manufacturing';
-
-  const prompt = `You are an elite B2B enterprise discovery and verified corporate intelligence database.
-Provide a list of ${count} real, operating, authentic commercial businesses, manufacturers, suppliers, or corporate enterprises for:
-Industry / Focus: "${cleanKeyword}"
-Target Country / Region: "${targetCountry}".
-
-Return ONLY a valid JSON array of objects with the exact schema:
-[
-  {
-    "companyName": "Official Company Name",
-    "websiteUrl": "https://www.official-company-domain.com",
-    "contactEmail": "info@official-company-domain.com",
-    "country": "${targetCountry}",
-    "phone": "+1-800-555-0199",
-    "role": "Managing Director",
-    "fullName": "Executive Contact"
-  }
-]
-Requirements:
-1. Every company must be a real, authentic operating business in ${targetCountry}.
-2. Use real company domain names and real standard business contact emails.
-3. Include real phone format and typical executive roles if known.`;
-
-  const ai = new GoogleGenAI({ apiKey });
-
-  try {
-    const response = await ai.models.generateContent({
-      model: 'gemini-2.5-flash',
-      contents: prompt,
-      config: { 
-        responseMimeType: 'application/json',
-        temperature: 0.2
-      }
-    });
-
-    let rawText = response.text?.trim() || '';
-    if (rawText.startsWith('```')) {
-      rawText = rawText.replace(/^```(?:json)?\s*/i, '').replace(/\s*```$/i, '').trim();
-    }
-
-    if (rawText) {
-      const rawJson = JSON.parse(rawText);
-      if (Array.isArray(rawJson) && rawJson.length > 0) {
-        return rawJson
-          .map((item: any) => {
-            const email = cleanEmail(item.contactEmail || item.email || '');
-            const website = item.websiteUrl || item.website || (email ? `https://${email.split('@')[1]}` : '');
-            if (!email || !website) return null;
-            const nameParsed = parseNameFromEmail(email, item.fullName);
-            const leadObj: DiscoveredLead = {
-              email,
-              companyName: cleanCompanyName(item.companyName || email.split('@')[1].split('.')[0]),
-              sourceUrl: website,
-              country: item.country || targetCountry,
-              phone: item.phone || undefined,
-              role: item.role || undefined,
-              firstName: nameParsed.firstName,
-              lastName: nameParsed.lastName,
-              fullName: nameParsed.fullName || item.fullName,
-              isRoleBased: nameParsed.isRoleBased,
-              isValid: true
-            };
-            return leadObj;
-          })
-          .filter((x): x is DiscoveredLead => x !== null);
-      }
-    }
-  } catch (err: any) {
-    console.warn(`[Gemini Leads] Error:`, err.message);
-  }
-
-  return [];
-}
-
-/**
  * Deep website crawler that probes homepages and all available contact/team/impressum pages
  * Searches for emails, phone numbers, contact person names, and roles/job titles
  */
@@ -980,8 +892,6 @@ export async function extractLeadsUnified(
     });
   };
 
-  const aiPromise = fetchLeadsViaGemini(keywords, country, Math.min(30, Math.max(15, targetGoal)));
-
   const webPromise = (async () => {
     try {
       const ccTLD = getCountryCcTLD(country);
@@ -1033,23 +943,7 @@ export async function extractLeadsUnified(
     } catch {}
   })();
 
-  const [aiOutcome] = await Promise.allSettled([aiPromise, webPromise]);
-
-  if (aiOutcome.status === 'fulfilled' && Array.isArray(aiOutcome.value)) {
-    if (deepCrawlContacts && aiOutcome.value.length > 0) {
-      const topDomains = aiOutcome.value.slice(0, 6);
-      await Promise.allSettled(
-        topDomains.map(async (lead) => {
-          if (lead.sourceUrl) {
-            crawledCount++;
-            const deepContacts = await crawlWebsiteForLeads(lead.sourceUrl, lead.companyName, country, { deepCrawl: true });
-            deepContacts.forEach(addLead);
-          }
-        })
-      );
-    }
-    aiOutcome.value.forEach(addLead);
-  }
+  await webPromise;
 
   return {
     results: foundResults,
@@ -1107,54 +1001,29 @@ export async function searchExecutiveLeadership(
   const contacts: ExecutiveContact[] = [];
   const foundNames = new Set<string>();
 
-  const apiKey = process.env.GEMINI_API_KEY;
-  if (apiKey) {
-    const ai = new GoogleGenAI({ apiKey });
-    const prompt = `Identify the real executive leadership (CEO, Founder, Managing Director, or President) for:
-Company Name: "${companyName}"
-Website Domain: "${targetDomain}"
-Country: "${country}".
-
-Return ONLY a JSON array:
-[
-  {
-    "ceoName": "Full Name",
-    "role": "Chief Executive Officer",
-    "companyName": "${companyName}",
-    "websiteUrl": "https://${targetDomain}",
-    "derivedEmail": "firstname.lastname@${targetDomain}"
-  }
-]`;
-
-    try {
-      const res = await ai.models.generateContent({
-        model: 'gemini-2.5-flash',
-        contents: prompt,
-        config: { responseMimeType: 'application/json' }
-      });
-      if (res.text) {
-        const parsed = JSON.parse(res.text);
-        if (Array.isArray(parsed) && parsed.length > 0) {
-          for (const item of parsed) {
-            if (item.ceoName && !foundNames.has(item.ceoName.toLowerCase())) {
-              foundNames.add(item.ceoName.toLowerCase());
-              contacts.push({
-                companyName: item.companyName || companyName,
-                websiteUrl: item.websiteUrl || `https://${targetDomain}`,
-                type: 'Enterprise',
-                country: country !== 'All' ? country : 'Global',
-                ceoName: item.ceoName,
-                role: item.role || 'CEO',
-                derivedEmail: item.derivedEmail || `ceo@${targetDomain}`,
-                confidence: 95
-              });
-            }
-          }
-          if (contacts.length > 0) return contacts;
-        }
+  // Crawl the live company website (about/team/impressum/contact pages) for real leadership contacts
+  try {
+    const crawled = await crawlWebsiteForLeads(`https://${targetDomain}`, companyName, country, { deepCrawl: true });
+    for (const lead of crawled) {
+      const label = (lead.fullName || lead.email || '').trim();
+      const key = label.toLowerCase();
+      if (!label || foundNames.has(key)) continue;
+      if (lead.role || (!lead.isRoleBased && lead.fullName)) {
+        foundNames.add(key);
+        contacts.push({
+          companyName: cleanCompanyName(lead.companyName || companyName, targetDomain),
+          websiteUrl: lead.sourceUrl || `https://${targetDomain}`,
+          type: 'Enterprise',
+          country: country !== 'All' ? country : (lead.country || 'Global'),
+          ceoName: lead.fullName || 'Executive Contact',
+          role: lead.role || 'Management Contact',
+          derivedEmail: lead.email,
+          confidence: lead.role ? 90 : 82
+        });
       }
-    } catch {}
-  }
+    }
+    if (contacts.length > 0) return contacts;
+  } catch {}
 
   // Fallback default
   contacts.push({

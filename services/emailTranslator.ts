@@ -7,14 +7,11 @@
  * (like {{first_name}}, {{last_name}}, {{company}}, {{phone}}, {{country}}, {{unsubscribe_url}}) intact.
  */
 
-import { GoogleGenAI } from "@google/genai";
-
 export interface TranslationRequest {
   subject: string;
   body: string;
   targetLanguage: string;
   targetCountry?: string;
-  apiKey?: string;
 }
 
 export interface TranslationResult {
@@ -678,10 +675,19 @@ async function translateTextWithTokens(text: string, targetLangCode: string, tar
   return text;
 }
 
+const EMAIL_TRANSLATION_CACHE = new Map<string, TranslationResult>();
+const MAX_EMAIL_CACHE_ENTRIES = 500;
+
+function cacheEmailTranslation(key: string, value: TranslationResult): void {
+  if (EMAIL_TRANSLATION_CACHE.size >= MAX_EMAIL_CACHE_ENTRIES) {
+    const firstKey = EMAIL_TRANSLATION_CACHE.keys().next().value;
+    if (firstKey !== undefined) EMAIL_TRANSLATION_CACHE.delete(firstKey);
+  }
+  EMAIL_TRANSLATION_CACHE.set(key, value);
+}
+
 export async function translateEmailContent(req: TranslationRequest): Promise<TranslationResult> {
-  const { subject, body, targetLanguage, targetCountry, apiKey } = req;
-  const envKey = (typeof process !== 'undefined' && process && process.env) ? (process.env.GEMINI_API_KEY || '') : '';
-  const effectiveKey = (typeof apiKey === 'string' && apiKey.trim()) || envKey;
+  const { subject, body, targetLanguage, targetCountry } = req;
 
   // If already English or target is English, return original
   if (!targetLanguage || targetLanguage.toLowerCase() === 'english') {
@@ -695,67 +701,13 @@ export async function translateEmailContent(req: TranslationRequest): Promise<Tr
     };
   }
 
-  // 1. Attempt AI Translation via Google GenAI SDK if API key is present
-  if (effectiveKey) {
-    const candidateModels = ['gemini-3.8-flash', 'gemini-flash-latest'];
-
-    for (const modelName of candidateModels) {
-      try {
-        const ai = new GoogleGenAI({ apiKey: effectiveKey });
-        const prompt = `You are a professional multilingual B2B corporate communications translator.
-Translate the following email subject and email body into formal, polite business ${targetLanguage} (specifically tailored for organizations in ${targetCountry || targetLanguage}).
-
-CRITICAL CONSTRAINTS:
-1. PRESERVE ALL {{template_variables}} EXACTLY AS THEY ARE (e.g. {{first_name}}, {{last_name}}, {{full_name}}, {{company}}, {{phone}}, {{country}}, {{sender_name}}, {{domain}}, {{email}}, {{unsubscribe_url}}). DO NOT translate, change casing, or modify template variable names.
-2. PRESERVE ALL HTML TAGS, CSS styles, and structural line breaks unchanged. Only translate the human-readable text content inside tags.
-3. Use a respectful, professional B2B business tone (e.g. in German use "Sie" / formal address; in French use "vous" / formal address).
-
-Subject to translate:
-${subject}
-
-Body to translate:
-${body}
-
-Return a valid JSON object ONLY with the following schema:
-{
-  "translatedSubject": "...",
-  "translatedBody": "..."
-}`;
-
-        const response = await ai.models.generateContent({
-          model: modelName,
-          contents: prompt,
-          config: {
-            responseMimeType: 'application/json',
-            temperature: 0.2
-          }
-        });
-
-        let responseText = response.text?.trim() || '';
-        if (responseText.startsWith('```')) {
-          responseText = responseText.replace(/^```(?:json)?\s*/i, '').replace(/\s*```$/i, '').trim();
-        }
-
-        if (responseText) {
-          const parsed = JSON.parse(responseText);
-          if (parsed.translatedSubject && parsed.translatedBody) {
-            return {
-              success: true,
-              translatedSubject: parsed.translatedSubject,
-              translatedBody: parsed.translatedBody,
-              targetLanguage,
-              targetCountry,
-              note: `AI-translated into formal business ${targetLanguage} using ${modelName}.`
-            };
-          }
-        }
-      } catch (err: any) {
-        console.warn(`[translateEmailContent] Model ${modelName} attempt failed:`, err?.message || err);
-      }
-    }
+  const fullCacheKey = `${targetLanguage.trim().toLowerCase()}::${(targetCountry || '').trim().toLowerCase()}::${subject}:::${body}`;
+  const cached = EMAIL_TRANSLATION_CACHE.get(fullCacheKey);
+  if (cached) {
+    return cached;
   }
 
-  // 2. High-Accuracy Multilingual Neural Translation Cascade
+  // 1. Keyless Multilingual Translation Cascade (GTX -> Lingva -> MyMemory -> Offline Dictionary)
   const langCode = getLanguageCode(targetLanguage || targetCountry || '');
   if (langCode && langCode !== 'en') {
     try {
@@ -765,28 +717,32 @@ Return a valid JSON object ONLY with the following schema:
       ]);
 
       if (translatedSubj || translatedBody) {
-        return {
+        const out: TranslationResult = {
           success: true,
           translatedSubject: translatedSubj || subject,
           translatedBody: translatedBody || body,
           targetLanguage,
           targetCountry,
-          note: `Automated ${targetLanguage} neural localization applied.`
+          note: `Automated ${targetLanguage} localization applied.`
         };
+        cacheEmailTranslation(fullCacheKey, out);
+        return out;
       }
-    } catch (apiErr) {
-      console.warn('[translateEmailContent] Neural translation fallback:', apiErr);
+    } catch {
+      // Fall through cleanly to offline multilingual profile
     }
   }
 
-  // 3. Graceful rule-based multilingual profile fallback
+  // 2. Built-in offline rule-based multilingual B2B profile fallback
   const ruleResult = translateWithLanguageProfile(subject, body, targetLanguage, targetCountry);
-  return {
+  const out: TranslationResult = {
     success: true,
     translatedSubject: ruleResult.subject,
     translatedBody: ruleResult.body,
     targetLanguage,
     targetCountry,
-    note: `Professional ${targetLanguage} business profile applied.`
+    note: `Built-in offline ${targetLanguage} business profile applied.`
   };
+  cacheEmailTranslation(fullCacheKey, out);
+  return out;
 }

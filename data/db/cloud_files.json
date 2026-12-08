@@ -1,1 +1,50 @@
-[]
+[
+  {
+    "id": "cfile_7d487274-42a",
+    "originalName": "test.txt",
+    "filePath": "/app/applet/data/cloud_files/cfile_7d487274-42a_test.txt",
+    "fileSizeBytes": 76,
+    "sizeFormatted": "0.1 KB",
+    "totalLines": 4,
+    "previewLines": [
+      "U003john@acme.com",
+      "<sales@loopia.se>",
+      "<order>@<company.fr>",
+      "%20john@company.com"
+    ],
+    "uploadedBy": "anonymous",
+    "sourceTab": "clean",
+    "createdAt": "2026-12-08T10:06:13.482Z"
+  },
+  {
+    "id": "cfile_93476ea1-fdb",
+    "originalName": "mx.txt",
+    "filePath": "/app/applet/data/cloud_files/cfile_93476ea1-fdb_mx.txt",
+    "fileSizeBytes": 37,
+    "sizeFormatted": "0.0 KB",
+    "totalLines": 2,
+    "previewLines": [
+      "U003info@google.com",
+      "<sales@loopia.se>"
+    ],
+    "uploadedBy": "anonymous",
+    "sourceTab": "mx-sort",
+    "createdAt": "2026-12-08T10:06:13.509Z"
+  },
+  {
+    "id": "cfile_8b065261-f26",
+    "originalName": "mx.txt",
+    "filePath": "/app/applet/data/cloud_files/cfile_8b065261-f26_mx.txt",
+    "fileSizeBytes": 61,
+    "sizeFormatted": "0.1 KB",
+    "totalLines": 3,
+    "previewLines": [
+      "U003info@google.com",
+      "<sales@loopia.se>",
+      "<order>@<microsoft.com>"
+    ],
+    "uploadedBy": "anonymous",
+    "sourceTab": "mx-sort",
+    "createdAt": "2026-12-08T10:06:28.442Z"
+  }
+]

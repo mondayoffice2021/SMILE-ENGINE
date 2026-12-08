@@ -1,4 +1,3 @@
-import { GoogleGenAI } from "@google/genai";
 import { 
   classifyCountryOffline, 
   classifyIndustryOffline, 
@@ -771,156 +770,11 @@ export function analyzeMetaLocally(meta: RawDomainMeta): CompanyIntelligenceResu
   };
 }
 
-// Quota circuit breaker to prevent repeated 429 errors when Gemini API key limit is reached
-let enricherAiCooldownUntil = 0;
-
 /**
- * AI-Enhanced Synthesis via Gemini 3.8 Flash with Google Search Grounding
- */
-async function enhanceWithGemini(
-  rawMetas: RawDomainMeta[],
-  customApiKey?: string
-): Promise<Map<string, CompanyIntelligenceResult>> {
-  if (Date.now() < enricherAiCooldownUntil) {
-    return new Map();
-  }
-
-  const apiKey = (customApiKey && customApiKey.trim()) || process.env.GEMINI_API_KEY;
-  const results = new Map<string, CompanyIntelligenceResult>();
-  if (!apiKey || rawMetas.length === 0) return results;
-
-  try {
-    const ai = new GoogleGenAI({ apiKey });
-
-    const promptPayload = rawMetas.map(m => ({
-      domain: m.domain,
-      websiteUrl: m.websiteUrl,
-      websiteStatus: m.websiteStatus,
-      pageTitle: m.title || m.searchTitle || 'N/A',
-      metaDescription: m.metaDescription || 'N/A',
-      jsonLdDescription: m.jsonLdInfo?.description || 'N/A',
-      pageHeadings: m.headings && m.headings.length > 0 ? m.headings.join(' | ') : 'N/A',
-      bodyTextSnippet: m.bodySnippet ? m.bodySnippet.slice(0, 450) : (m.aboutSnippet || 'N/A'),
-      searchEngineSnippet: m.searchSnippet || 'N/A'
-    }));
-
-    const prompt = `You are an elite corporate intelligence analyst and B2B researcher.
-For each company domain below, analyze the provided live website data and use Google Search grounding to determine their exact business profile and product catalog.
-
-Key Directives:
-1. "companyName": Official corporate brand name (clean, no generic words like 'Home', 'Official Website', etc.).
-2. "industry": Choose the single most accurate industry sector from this list:
-   [Manufacturing, Automotive, Healthcare, Technology, Finance, Construction, Logistics, Energy, Food & Beverage, E-commerce, Real Estate, Agriculture, Legal, Education, Marketing, Consulting, Media, Travel, Aerospace & Defense, Chemicals, Non-Profit]
-   CRITICAL: If the company manufactures products, parts, machinery, industrial equipment, or performs fabrication/machining, classify them as 'Manufacturing' (or 'Automotive' for auto parts). DO NOT default to 'Technology'.
-3. "subCategory": Specific industrial niche (e.g. 'Precision CNC Stamping & Machining', 'Automotive Powertrain & Sensor Systems', 'Commercial HVAC Systems', 'Cardiovascular Diagnostic Devices', 'Global Freight Forwarding & 3PL').
-4. "productCategory": High-level product or service family that categorizes their offerings (e.g. 'Precision Parts & Machined Components', 'Automotive Parts & Assemblies', 'Heavy Machinery & Industrial Equipment', 'Valves, Pumps & Flow Controls', 'Medical Devices & Diagnostics', 'Cloud Software & Enterprise SaaS', 'Industrial Packaging & Containers', 'Solar & Renewable Energy Equipment', 'Polymers & Molded Plastics', 'Food Ingredients & Packaged Goods').
-5. "primaryProducts": Array of 2 to 5 specific, concrete products or core services offered (e.g. ["CNC Turned Components", "Sheet Metal Enclosures", "Custom Stamped Brackets"]).
-6. "overview": An accurate, factual 1-2 sentence overview describing what this company actually manufactures, sells, or services based on the live website and Google search. DO NOT use generic filler text like "is an established company providing specialized services".
-7. "businessModel": (e.g. 'B2B Manufacturer / OEM', 'B2B SaaS', 'B2C Retail', 'Contract Engineering', 'Wholesale Distribution', 'Clinical Healthcare').
-8. "headquarters": Country or City, Country.
-9. "confidenceScore": Integer between 85 and 99.
-
-Input company domain data:
-${JSON.stringify(promptPayload, null, 2)}
-
-Return your output STRICTLY as a JSON array wrapped in a markdown code block:
-\`\`\`json
-[
-  {
-    "domain": "example.com",
-    "companyName": "Brand Name",
-    "industry": "Industry Sector",
-    "subCategory": "Specific Niche",
-    "productCategory": "Product Family Category",
-    "primaryProducts": ["Product 1", "Product 2", "Product 3"],
-    "overview": "Clear 1-2 sentence description of products and business activities.",
-    "businessModel": "Business Model",
-    "headquarters": "City, Country",
-    "confidenceScore": 95
-  }
-]
-\`\`\``;
-
-    // Use gemini-2.5-flash with Google Search grounding tool
-    const response = await ai.models.generateContent({
-      model: 'gemini-2.5-flash',
-      contents: prompt,
-      config: {
-        tools: [{ googleSearch: {} }],
-        temperature: 0.1
-      }
-    });
-
-    const responseText = response.text || '';
-    
-    // Extract JSON array from code block or raw text
-    let jsonStr = responseText;
-    const jsonMatch = responseText.match(/```(?:json)?\s*([\s\S]*?)\s*```/i);
-    if (jsonMatch) {
-      jsonStr = jsonMatch[1];
-    }
-
-    const parsed = JSON.parse(jsonStr.trim());
-
-    if (Array.isArray(parsed)) {
-      for (const item of parsed) {
-        if (item && item.domain) {
-          const raw = rawMetas.find(r => r.domain.toLowerCase() === item.domain.toLowerCase()) || rawMetas[0];
-          const rawFullCorpus = `${raw?.title || ''} ${raw?.metaDescription || ''} ${(raw?.headings || []).join(' ')} ${raw?.bodySnippet || ''} ${raw?.aboutSnippet || ''}`;
-          const fallbackProduct = extractProductProfile(item.industry || 'Manufacturing', item.subCategory || 'Industrial Solutions', raw?.headings, rawFullCorpus, raw?.title || '');
-          
-          results.set(item.domain.toLowerCase(), {
-            domain: item.domain.toLowerCase(),
-            companyName: item.companyName || cleanCompanyName(raw.title, raw.ogSiteName, raw.domain),
-            industry: item.industry || 'Manufacturing',
-            subCategory: item.subCategory || `${item.industry || 'Industrial'} Solutions`,
-            productCategory: item.productCategory || fallbackProduct.productCategory,
-            primaryProducts: (Array.isArray(item.primaryProducts) && item.primaryProducts.length > 0) ? item.primaryProducts : fallbackProduct.primaryProducts,
-            overview: item.overview || raw?.metaDescription || raw?.searchSnippet || '',
-            businessModel: item.businessModel || 'B2B',
-            headquarters: item.headquarters || classifyCountryOffline(raw.domain) || 'Global',
-            title: raw?.title || raw?.searchTitle || '',
-            metaDescription: raw?.metaDescription || '',
-            searchSnippet: raw?.searchSnippet || '',
-            websiteUrl: raw?.websiteUrl || `https://${item.domain}`,
-            websiteStatus: raw?.websiteStatus || 'online',
-            websiteSnippet: raw?.bodySnippet || raw?.aboutSnippet,
-            headings: raw?.headings,
-            groundingSource: 'Google Search & Live Web AI',
-            favicon: `https://www.google.com/s2/favicons?domain=${item.domain}&sz=64`,
-            confidenceScore: Math.min(99, Math.max(85, Number(item.confidenceScore) || 96)),
-            isAiEnhanced: true
-          });
-        }
-      }
-    }
-  } catch (err: any) {
-    const errMsg = (err?.message || '').toLowerCase();
-    const isQuotaError = 
-      errMsg.includes('429') || 
-      errMsg.includes('quota') || 
-      errMsg.includes('resource_exhausted') || 
-      errMsg.includes('rate_limit') ||
-      err?.status === 'RESOURCE_EXHAUSTED' ||
-      err?.code === 429;
-
-    if (isQuotaError) {
-      enricherAiCooldownUntil = Date.now() + 30 * 60 * 1000;
-      console.log("[Domain Intelligence] Gemini API quota limit reached; safely using high-fidelity web meta & search heuristic extraction.");
-    } else {
-      console.log("[Domain Intelligence] Notice: Fallback search extraction active.");
-    }
-  }
-
-  return results;
-}
-
-/**
- * Main Entry Point: Enrich a batch of email domains with live web meta & search intelligence
+ * Main Entry Point: Enrich a batch of email domains with live web meta, search snippets & local taxonomy rules (100% AI-API free)
  */
 export async function enrichDomainsIntelligence(
-  domains: string[],
-  customApiKey?: string
+  domains: string[]
 ): Promise<CompanyIntelligenceResult[]> {
   const uniqueDomains = Array.from(
     new Set(
@@ -946,7 +800,7 @@ export async function enrichDomainsIntelligence(
     return finalResults;
   }
 
-  console.log(`[Domain Intelligence] Scraping live website and Google search intelligence for ${uncachedDomains.length} domains...`);
+  console.log(`[Domain Intelligence] Scraping live website and search metadata for ${uncachedDomains.length} domains...`);
 
   // Fetch website metadata and search snippets in parallel (batches of 6)
   const rawMetas: RawDomainMeta[] = [];
@@ -957,23 +811,9 @@ export async function enrichDomainsIntelligence(
     rawMetas.push(...chunkResults);
   }
 
-  // Attempt AI enhancement with Google Search grounding if an API key is available
-  const effectiveKey = (customApiKey && customApiKey.trim()) || process.env.GEMINI_API_KEY;
-  let aiResults = new Map<string, CompanyIntelligenceResult>();
-  if (effectiveKey) {
-    aiResults = await enhanceWithGemini(rawMetas, effectiveKey);
-  }
-
-  // Build final results using AI where available or rule-based parser
+  // Build final results using deterministic live HTML, metadata, search snippets & Master Taxonomy classifier
   for (const meta of rawMetas) {
-    let finalIntel: CompanyIntelligenceResult;
-    if (aiResults.has(meta.domain)) {
-      finalIntel = aiResults.get(meta.domain)!;
-    } else {
-      finalIntel = analyzeMetaLocally(meta);
-    }
-
-    // Cache result
+    const finalIntel = analyzeMetaLocally(meta);
     domainCache.set(meta.domain, finalIntel);
     finalResults.push(finalIntel);
   }

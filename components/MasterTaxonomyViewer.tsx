@@ -324,8 +324,12 @@ export const MasterTaxonomyViewer: React.FC<MasterTaxonomyViewerProps> = ({
       const link = document.createElement('a');
       link.href = url;
       link.download = `Master_Product_Taxonomy_${new Date().toISOString().split('T')[0]}.csv`;
+      link.rel = 'noopener noreferrer';
+      link.style.display = 'none';
+      document.body.appendChild(link);
       link.click();
-      URL.revokeObjectURL(url);
+      setTimeout(() => { try { link.remove(); } catch {} }, 500);
+      setTimeout(() => { try { URL.revokeObjectURL(url); } catch {} }, 60_000);
       showToast("Exported Master Categories as CSV!");
     } catch {
       showToast("Failed to export CSV.");

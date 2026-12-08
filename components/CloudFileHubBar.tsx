@@ -1,6 +1,7 @@
 import React, { useState, useEffect, useRef } from 'react';
 import {
   Cloud,
+  CloudOff,
   Upload,
   ArrowRight,
   Trash2,
@@ -52,9 +53,15 @@ export const CloudFileHubBar: React.FC<CloudFileHubBarProps> = ({
   const fileInputRef = useRef<HTMLInputElement>(null);
 
   const {
+    saveToCloud,
     askBeforeUpload,
+    autoClearAfterProcess,
+    autoClearAfterDownload,
     autoClearDbOnNewRun,
+    setSaveToCloud,
     setAskBeforeUpload,
+    setAutoClearAfterProcess,
+    setAutoClearAfterDownload,
     setAutoClearDbOnNewRun
   } = useLeadStoragePreferences();
 
@@ -85,7 +92,6 @@ export const CloudFileHubBar: React.FC<CloudFileHubBarProps> = ({
     return () => window.removeEventListener('smile-storage-updated', onStorageUpdated);
   }, []);
 
-  // Update selected dropdown if activeFileId changes and refresh list if newly auto-uploaded
   useEffect(() => {
     if (activeFileId) {
       setSelectedFileId(activeFileId);
@@ -103,10 +109,13 @@ export const CloudFileHubBar: React.FC<CloudFileHubBarProps> = ({
     setUploadPercent(0);
 
     try {
+      if (!saveToCloud) {
+        setSaveToCloud(true);
+      }
       showToast(
         autoClearDbOnNewRun
-          ? `Clearing old database & uploading ${file.name} to Cloud Server...`
-          : `Uploading ${file.name} to Cloud Server Repository...`
+          ? `Clearing old database & saving ${file.name} to Cloud Server...`
+          : `Saving ${file.name} to Cloud Server Repository...`
       );
       const record = await uploadToCloudFiles(
         file,
@@ -170,8 +179,8 @@ export const CloudFileHubBar: React.FC<CloudFileHubBarProps> = ({
       onDatabaseCleared?.();
       showToast(
         res
-          ? `Cleared database (${res.deletedCloudFiles} files, freed ${res.freedFormatted}).`
-          : 'Lead database cleared.'
+          ? `Cleared cloud storage (${res.deletedCloudFiles} files, freed ${res.freedFormatted}).`
+          : 'Cloud storage cleared.'
       );
     } finally {
       setIsClearingDb(false);
@@ -179,25 +188,45 @@ export const CloudFileHubBar: React.FC<CloudFileHubBarProps> = ({
   };
 
   return (
-    <div className={`p-3 rounded-xl bg-slate-900/90 border border-indigo-500/30 shadow-lg text-xs space-y-2.5 ${compact ? 'text-xs' : ''}`}>
+    <div className={`p-3 rounded-xl bg-slate-900/90 border ${saveToCloud ? 'border-indigo-500/40' : 'border-slate-700/80'} shadow-lg text-xs space-y-2.5 ${compact ? 'text-xs' : ''}`}>
       <div className="flex flex-wrap items-center justify-between gap-3">
-        {/* Left: Cloud Files Title & Active Indicator */}
+        {/* Left: Cloud Opt-In Status */}
         <div className="flex items-center gap-2.5 flex-wrap min-w-0">
-          <div className="p-2 rounded-lg bg-indigo-500/20 text-indigo-400 border border-indigo-500/30 flex items-center justify-center shrink-0">
-            <Cloud className="w-4 h-4" />
-          </div>
+          <button
+            type="button"
+            onClick={() => {
+              const next = !saveToCloud;
+              setSaveToCloud(next);
+              showToast(
+                next
+                  ? 'Cloud Saving ENABLED: Uploaded leads will be saved to Cloud Storage.'
+                  : 'Cloud Saving OFF: Runs locally/ephemerally with zero cloud saving or prompts.'
+              );
+            }}
+            className={`px-3 py-1.5 rounded-lg border font-semibold flex items-center gap-2 transition shrink-0 ${
+              saveToCloud
+                ? 'bg-indigo-600/25 border-indigo-400/60 text-indigo-200 hover:bg-indigo-600/35'
+                : 'bg-slate-800 border-slate-600 text-slate-300 hover:bg-slate-700'
+            }`}
+            title="Check/toggle to save uploaded leads into Cloud Storage"
+          >
+            {saveToCloud ? (
+              <Cloud className="w-4 h-4 text-indigo-400" />
+            ) : (
+              <CloudOff className="w-4 h-4 text-slate-400" />
+            )}
+            <span>Save to Cloud: {saveToCloud ? 'ON' : 'OFF'}</span>
+          </button>
+
           <div className="min-w-0">
             <div className="flex items-center gap-2 flex-wrap">
-              <span className="font-bold text-white text-xs flex items-center gap-1.5">
-                Cloud File Repository
-                <span className="px-1.5 py-0.2 rounded-full text-[10px] font-semibold bg-indigo-500/20 text-indigo-300 border border-indigo-500/30">
-                  Shared Across All Tabs
-                </span>
+              <span className="font-bold text-white text-xs">
+                {saveToCloud ? 'Cloud Storage Active' : 'Private Ephemeral Mode (No Cloud Saving / No Prompt)'}
               </span>
-              {storageStats && (
-                <span className="px-2 py-0.2 rounded-full text-[10px] font-mono bg-slate-800 text-slate-300 border border-slate-700 flex items-center gap-1">
+              {storageStats && (storageStats.totalBytes > 0 || saveToCloud) && (
+                <span className="px-2 py-0.2 rounded text-[10px] font-mono bg-slate-800 text-slate-300 border border-slate-700 flex items-center gap-1">
                   <HardDrive className="w-3 h-3 text-indigo-400" />
-                  DB: {storageStats.sizeFormatted} • {storageStats.cloudFilesCount} {storageStats.cloudFilesCount === 1 ? 'file' : 'files'}
+                  Cloud: {storageStats.sizeFormatted} • {storageStats.cloudFilesCount} {storageStats.cloudFilesCount === 1 ? 'file' : 'files'}
                 </span>
               )}
             </div>
@@ -207,14 +236,16 @@ export const CloudFileHubBar: React.FC<CloudFileHubBarProps> = ({
                   <CheckCircle2 className="w-3 h-3 text-emerald-400" />
                   Active in {currentTabName}: <strong>{activeFileName}</strong>
                 </span>
+              ) : saveToCloud ? (
+                'Leads loaded here will be saved to Cloud Storage across tabs'
               ) : (
-                "Upload once to the cloud server, use instantly anywhere in the app"
+                'Files run without saving or prompting in cloud — check "Save to Cloud" only if needed'
               )}
             </p>
           </div>
         </div>
 
-        {/* Right: Cloud File Selector & Upload Controls */}
+        {/* Right: Cloud File Selector & Manual Upload Controls */}
         <div className="flex items-center gap-2 flex-wrap ml-auto">
           {cloudFiles.length > 0 && (
             <div className="flex items-center gap-1.5">
@@ -251,7 +282,7 @@ export const CloudFileHubBar: React.FC<CloudFileHubBarProps> = ({
             </div>
           )}
 
-          {/* Upload New File Button */}
+          {/* Optional Manual Upload to Cloud Button */}
           <div>
             <input
               type="file"
@@ -265,7 +296,7 @@ export const CloudFileHubBar: React.FC<CloudFileHubBarProps> = ({
               onClick={() => fileInputRef.current?.click()}
               disabled={isUploading}
               className="px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-emerald-300 border border-emerald-500/40 font-semibold transition flex items-center gap-1.5 shadow-sm disabled:opacity-50"
-              title="Upload file directly to the Cloud File Repository so it can be used anywhere"
+              title="Manually upload a file into Cloud Storage"
             >
               {isUploading ? (
                 <>
@@ -275,7 +306,7 @@ export const CloudFileHubBar: React.FC<CloudFileHubBarProps> = ({
               ) : (
                 <>
                   <Upload className="w-3.5 h-3.5 text-emerald-400" />
-                  <span>Upload to Cloud</span>
+                  <span>Save File to Cloud</span>
                 </>
               )}
             </button>
@@ -286,73 +317,120 @@ export const CloudFileHubBar: React.FC<CloudFileHubBarProps> = ({
             onClick={loadFiles}
             disabled={isLoadingList}
             className="p-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-300 border border-slate-700 transition"
-            title="Refresh cloud files list"
+            title="Refresh cloud storage status"
           >
             <RefreshCw className={`w-3.5 h-3.5 ${isLoadingList ? 'animate-spin' : ''}`} />
           </button>
         </div>
       </div>
 
-      {/* Bottom Preferences & DB Space Cleanup Row */}
+      {/* Bottom Preferences & Auto-Clear Row */}
       <div className="flex flex-wrap items-center justify-between gap-3 pt-2 border-t border-slate-800/80 text-[11px]">
-        <div className="flex flex-wrap items-center gap-4">
+        <div className="flex flex-wrap items-center gap-x-4 gap-y-1.5">
           <label className="flex items-center gap-1.5 cursor-pointer text-slate-300 hover:text-white select-none">
             <input
               type="checkbox"
-              checked={askBeforeUpload}
+              checked={saveToCloud}
               onChange={(e) => {
-                setAskBeforeUpload(e.target.checked);
+                setSaveToCloud(e.target.checked);
                 showToast(
                   e.target.checked
-                    ? 'Enabled: Will ask before uploading leads to the server database.'
-                    : 'Disabled: Will upload & run automatically without prompting.'
+                    ? 'Cloud Saving enabled: loaded files will be stored in Cloud Storage.'
+                    : 'Cloud Saving disabled: files will NOT save to cloud or prompt.'
                 );
               }}
               className="rounded border-slate-600 bg-slate-800 text-indigo-500 focus:ring-0 w-3.5 h-3.5"
             />
-            <span>Ask before uploading email leads</span>
+            <span className={saveToCloud ? 'text-indigo-300 font-semibold' : ''}>Save leads to Cloud</span>
           </label>
 
           <label className="flex items-center gap-1.5 cursor-pointer text-slate-300 hover:text-white select-none">
             <input
               type="checkbox"
-              checked={autoClearDbOnNewRun}
+              checked={autoClearAfterProcess}
               onChange={(e) => {
-                setAutoClearDbOnNewRun(e.target.checked);
+                setAutoClearAfterProcess(e.target.checked);
                 showToast(
                   e.target.checked
-                    ? 'Auto-Clear DB enabled: Previous leads & files will be cleared on every new run & upload to save space.'
-                    : 'Auto-Clear DB disabled.'
+                    ? 'Enabled: Cloud data clears automatically when processing finishes.'
+                    : 'Disabled: Cloud data stays after processing until cleared or downloaded.'
                 );
               }}
-              className="rounded border-slate-600 bg-slate-800 text-rose-500 focus:ring-0 w-3.5 h-3.5"
+              className="rounded border-slate-600 bg-slate-800 text-emerald-500 focus:ring-0 w-3.5 h-3.5"
             />
-            <span className={autoClearDbOnNewRun ? 'text-rose-300 font-semibold' : ''}>
-              Clear DB on every new run &amp; upload (Save Space)
+            <span className={autoClearAfterProcess ? 'text-emerald-300 font-semibold' : ''}>
+              Clear cloud after processing ends
             </span>
           </label>
+
+          <label className="flex items-center gap-1.5 cursor-pointer text-slate-300 hover:text-white select-none">
+            <input
+              type="checkbox"
+              checked={autoClearAfterDownload}
+              onChange={(e) => {
+                setAutoClearAfterDownload(e.target.checked);
+                showToast(
+                  e.target.checked
+                    ? 'Enabled: Cloud data clears automatically right after file download.'
+                    : 'Disabled: Cloud data remains after download.'
+                );
+              }}
+              className="rounded border-slate-600 bg-slate-800 text-emerald-500 focus:ring-0 w-3.5 h-3.5"
+            />
+            <span className={autoClearAfterDownload ? 'text-emerald-300 font-semibold' : ''}>
+              Clear cloud after download
+            </span>
+          </label>
+
+          {saveToCloud && (
+            <label className="flex items-center gap-1.5 cursor-pointer text-slate-400 hover:text-slate-200 select-none">
+              <input
+                type="checkbox"
+                checked={askBeforeUpload}
+                onChange={(e) => {
+                  setAskBeforeUpload(e.target.checked);
+                }}
+                className="rounded border-slate-600 bg-slate-800 text-indigo-500 focus:ring-0 w-3.5 h-3.5"
+              />
+              <span>Prompt before cloud upload</span>
+            </label>
+          )}
+
+          {saveToCloud && (
+            <label className="flex items-center gap-1.5 cursor-pointer text-slate-400 hover:text-slate-200 select-none">
+              <input
+                type="checkbox"
+                checked={autoClearDbOnNewRun}
+                onChange={(e) => setAutoClearDbOnNewRun(e.target.checked)}
+                className="rounded border-slate-600 bg-slate-800 text-rose-500 focus:ring-0 w-3.5 h-3.5"
+              />
+              <span>Clear previous DB on new run</span>
+            </label>
+          )}
         </div>
 
-        <button
-          type="button"
-          onClick={handleClearEntireDb}
-          disabled={isClearingDb}
-          className={`px-2.5 py-1 rounded-lg font-semibold flex items-center gap-1.5 border transition ${
-            confirmClearAll
-              ? 'bg-rose-600 hover:bg-rose-500 text-white border-rose-400 animate-pulse'
-              : 'bg-slate-800/90 hover:bg-rose-950/60 text-rose-300 border-rose-500/30'
-          }`}
-          title="Delete all uploaded lead files, temp chunks, stored leads, and checkpoints from server database to free disk space"
-        >
-          <Database className="w-3 h-3" />
-          <span>
-            {isClearingDb
-              ? 'Clearing DB...'
-              : confirmClearAll
-              ? 'Click Again to Confirm Clear All DB'
-              : 'Clear Lead Database Now'}
-          </span>
-        </button>
+        {(storageStats && storageStats.totalBytes > 0) || cloudFiles.length > 0 ? (
+          <button
+            type="button"
+            onClick={handleClearEntireDb}
+            disabled={isClearingDb}
+            className={`px-2.5 py-1 rounded-lg font-semibold flex items-center gap-1.5 border transition ${
+              confirmClearAll
+                ? 'bg-rose-600 hover:bg-rose-500 text-white border-rose-400 animate-pulse'
+                : 'bg-slate-800/90 hover:bg-rose-950/60 text-rose-300 border-rose-500/30'
+            }`}
+            title="Delete all saved files, temp chunks, stored leads, and checkpoints from cloud server immediately"
+          >
+            <Database className="w-3 h-3" />
+            <span>
+              {isClearingDb
+                ? 'Clearing...'
+                : confirmClearAll
+                ? 'Click Again to Confirm'
+                : 'Clear Cloud Data Now'}
+            </span>
+          </button>
+        ) : null}
       </div>
     </div>
   );

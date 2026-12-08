@@ -22,6 +22,7 @@ import {
   NonBusinessCategory
 } from '../services/businessEmailFilter';
 import { parseNameFromEmail } from '../services/nameParser';
+import { preprocessRawEmailText, cleanEmailToken } from '../services/emailSanitizer';
 import { safeFetchJson, safeJsonParse, resolveDomainMxClientSide } from '../services/safeFetch';
 import { 
   KNOWN_SMTP_PROVIDERS, 
@@ -599,7 +600,6 @@ export const EmailSender: React.FC<EmailSenderProps> = ({
     });
 
     try {
-      const storedApiKey = typeof window !== 'undefined' ? (localStorage.getItem('gemini_api_key') || '') : '';
       const res = await safeFetchJson<any>('/api/translate-email', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -607,8 +607,7 @@ export const EmailSender: React.FC<EmailSenderProps> = ({
           subject: baseSubj,
           body: rawBody,
           targetLanguage: langToUse,
-          targetCountry: langToUse,
-          apiKey: storedApiKey
+          targetCountry: langToUse
         })
       });
 
@@ -690,8 +689,6 @@ export const EmailSender: React.FC<EmailSenderProps> = ({
     setPreloadingProgress({ completed: 0, total: leadsToTranslate.length });
     showToast(`Preloading translations for ${leadsToTranslate.length} international leads...`);
 
-    const storedApiKey = typeof window !== 'undefined' ? (localStorage.getItem('gemini_api_key') || '') : '';
-
     let completed = 0;
     const BATCH_SIZE = 3;
     for (let i = 0; i < leadsToTranslate.length; i += BATCH_SIZE) {
@@ -714,8 +711,7 @@ export const EmailSender: React.FC<EmailSenderProps> = ({
                 subject: subjToTranslate,
                 body: bodyToTranslate,
                 targetLanguage: targetLang,
-                targetCountry: targetCountry,
-                apiKey: storedApiKey
+                targetCountry: targetCountry
               })
             });
 
@@ -1390,10 +1386,12 @@ export const EmailSender: React.FC<EmailSenderProps> = ({
       const cleanLine = rawLine.trim();
       if (!cleanLine) continue;
 
-      const matches = cleanLine.match(emailRegex);
+      const normalizedLine = preprocessRawEmailText(cleanLine);
+      const matches = normalizedLine.match(emailRegex);
       if (matches) {
         for (const match of matches) {
-          const email = match.toLowerCase().trim();
+          const email = cleanEmailToken(match);
+          if (!email || !email.includes('@')) continue;
           if (!uniqueEmails.has(email)) {
             // Check if name is attached like "John Doe <john@domain.com>"
             let name: string | undefined;
@@ -1825,7 +1823,6 @@ export const EmailSender: React.FC<EmailSenderProps> = ({
       // Priority 2: Auto-translate if recipient is from non-English country, auto-translate is enabled, and not preloaded yet
       else if (autoTranslateEnabled && targetLang && targetLang.toLowerCase() !== 'english') {
         try {
-          const storedApiKey = typeof window !== 'undefined' ? (localStorage.getItem('gemini_api_key') || '') : '';
           const transRes = await safeFetchJson<any>('/api/translate-email', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
@@ -1833,8 +1830,7 @@ export const EmailSender: React.FC<EmailSenderProps> = ({
               subject: baseSubj,
               body: rawBaseBody,
               targetLanguage: targetLang,
-              targetCountry: targetCountry,
-              apiKey: storedApiKey
+              targetCountry: targetCountry
             })
           });
 
@@ -2497,7 +2493,6 @@ export const EmailSender: React.FC<EmailSenderProps> = ({
 
     const timer = setTimeout(async () => {
       try {
-        const storedApiKey = typeof window !== 'undefined' ? (localStorage.getItem('gemini_api_key') || '') : '';
         const res = await safeFetchJson<any>('/api/translate-email', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
@@ -2505,8 +2500,7 @@ export const EmailSender: React.FC<EmailSenderProps> = ({
             subject: baseSubj,
             body: rawBody,
             targetLanguage: targetLang,
-            targetCountry: activeRecipientLocale.country,
-            apiKey: storedApiKey
+            targetCountry: activeRecipientLocale.country
           })
         });
 

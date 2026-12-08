@@ -52,6 +52,7 @@ import { downloadCategoriesAsZip } from '../services/exportZip';
 import { uploadFileToCloudTemp, deleteCloudTempFile, fetchLinesFromCloudTemp } from '../services/cloudTempStorageClient';
 import { CloudFileHubBar } from './CloudFileHubBar';
 import { uploadToCloudFiles, fetchCloudFileLines, type CloudFileRecord } from '../services/cloudFilesClient';
+import { getLeadStoragePreferences } from '../services/leadStoragePreferences';
 
 interface FileTextContactExtractorProps {
   showToast: (message: string) => void;
@@ -487,9 +488,14 @@ export const FileTextContactExtractor: React.FC<FileTextContactExtractorProps> =
     const filesArray = Array.from(e.target.files) as File[];
     setSelectedFiles(prev => [...prev, ...filesArray]);
     showToast(`Loaded ${filesArray.length} file(s). Extracting contacts...`);
-    filesArray.forEach((f: File) => {
-      uploadToCloudFiles(f, 'file-text-extractor').catch(err => console.warn("Cloud repo auto-upload notice:", err));
-    });
+    const prefs = getLeadStoragePreferences();
+    if (prefs.saveToCloud) {
+      filesArray.forEach((f: File) => {
+        uploadToCloudFiles(f, 'file-text-extractor', undefined, prefs.autoClearDbOnNewRun).catch(err =>
+          console.warn("Cloud repo upload notice:", err)
+        );
+      });
+    }
     e.target.value = '';
   };
 
@@ -499,14 +505,20 @@ export const FileTextContactExtractor: React.FC<FileTextContactExtractorProps> =
     const filesArray = Array.from(e.target.files) as File[];
     setSelectedFiles(prev => [...prev, ...filesArray]);
     showToast(`Loaded ${filesArray.length} file(s) from folder. Extracting contacts...`);
-    filesArray.forEach((f: File) => {
-      uploadToCloudFiles(f, 'file-text-extractor').catch(err => console.warn("Cloud repo auto-upload notice:", err));
-    });
+    const prefs = getLeadStoragePreferences();
+    if (prefs.saveToCloud) {
+      filesArray.forEach((f: File) => {
+        uploadToCloudFiles(f, 'file-text-extractor', undefined, prefs.autoClearDbOnNewRun).catch(err =>
+          console.warn("Cloud repo upload notice:", err)
+        );
+      });
+    }
     e.target.value = '';
   };
 
   const handleDropFiles = async (e: React.DragEvent<HTMLDivElement>) => {
     e.preventDefault();
+    const prefs = getLeadStoragePreferences();
     const items = e.dataTransfer.items;
     if (items && items.length > 0) {
       const entryPromises: Promise<File[]>[] = [];
@@ -528,9 +540,13 @@ export const FileTextContactExtractor: React.FC<FileTextContactExtractorProps> =
       if (directFiles.length > 0) {
         setSelectedFiles(prev => [...prev, ...directFiles]);
         showToast(`Loaded ${directFiles.length} file(s) from dropped items/folders.`);
-        directFiles.forEach((f: File) => {
-          uploadToCloudFiles(f, 'file-text-extractor').catch(err => console.warn("Cloud repo auto-upload notice:", err));
-        });
+        if (prefs.saveToCloud) {
+          directFiles.forEach((f: File) => {
+            uploadToCloudFiles(f, 'file-text-extractor', undefined, prefs.autoClearDbOnNewRun).catch(err =>
+              console.warn("Cloud repo upload notice:", err)
+            );
+          });
+        }
         return;
       }
     }
@@ -538,9 +554,13 @@ export const FileTextContactExtractor: React.FC<FileTextContactExtractorProps> =
       const filesArray = Array.from(e.dataTransfer.files) as File[];
       setSelectedFiles(prev => [...prev, ...filesArray]);
       showToast(`Loaded ${filesArray.length} dropped file(s). Extracting contacts...`);
-      filesArray.forEach((f: File) => {
-        uploadToCloudFiles(f, 'file-text-extractor').catch(err => console.warn("Cloud repo auto-upload notice:", err));
-      });
+      if (prefs.saveToCloud) {
+        filesArray.forEach((f: File) => {
+          uploadToCloudFiles(f, 'file-text-extractor', undefined, prefs.autoClearDbOnNewRun).catch(err =>
+            console.warn("Cloud repo upload notice:", err)
+          );
+        });
+      }
     }
   };
 
@@ -731,8 +751,10 @@ export const FileTextContactExtractor: React.FC<FileTextContactExtractorProps> =
     const a = document.createElement('a');
     a.href = url;
     a.download = `extracted_contacts_${new Date().toISOString().slice(0, 10)}.csv`;
+    a.style.display = 'none';
+    document.body.appendChild(a);
     a.click();
-    URL.revokeObjectURL(url);
+    setTimeout(() => { a.remove(); URL.revokeObjectURL(url); }, 60_000);
     showToast(`Exported ${contacts.length} contacts to CSV!`);
   };
 
@@ -749,8 +771,10 @@ export const FileTextContactExtractor: React.FC<FileTextContactExtractorProps> =
     const a = document.createElement('a');
     a.href = url;
     a.download = `extracted_contacts_${new Date().toISOString().slice(0, 10)}.txt`;
+    a.style.display = 'none';
+    document.body.appendChild(a);
     a.click();
-    URL.revokeObjectURL(url);
+    setTimeout(() => { a.remove(); URL.revokeObjectURL(url); }, 60_000);
     showToast(`Exported ${contacts.length} contacts to TXT!`);
   };
 

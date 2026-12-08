@@ -2,6 +2,7 @@ import * as XLSX from 'xlsx';
 import JSZip from 'jszip';
 import type { DiscoveredEmailRecord, DomainCrawlStatusRecord, CompanyDiscoverySessionRecord } from '../server/db';
 import { safeFetchJson } from './safeFetch';
+import { triggerBlobDownload } from './browserDownload';
 
 export interface DomainDiscoveryResult {
   domain: string;
@@ -693,12 +694,7 @@ export function exportDiscoveryToCsv(
 
   const csvContent = [headers.join(','), ...rows.map(r => r.join(','))].join('\n');
   const blob = new Blob([csvContent], { type: 'text/csv;charset=utf-8;' });
-  const url = URL.createObjectURL(blob);
-  const a = document.createElement('a');
-  a.href = url;
-  a.download = filename.endsWith('.csv') ? filename : `${filename}.csv`;
-  a.click();
-  URL.revokeObjectURL(url);
+  triggerBlobDownload(blob, filename.endsWith('.csv') ? filename : `${filename}.csv`);
 }
 
 /**
@@ -717,12 +713,7 @@ export function exportDiscoveryToTxt(
   const content = emails.join('\n');
 
   const blob = new Blob([content], { type: 'text/plain;charset=utf-8;' });
-  const url = URL.createObjectURL(blob);
-  const a = document.createElement('a');
-  a.href = url;
-  a.download = filename.endsWith('.txt') ? filename : `${filename}.txt`;
-  a.click();
-  URL.revokeObjectURL(url);
+  triggerBlobDownload(blob, filename.endsWith('.txt') ? filename : `${filename}.txt`);
 }
 
 /**
@@ -741,12 +732,7 @@ export function exportCleanEmailsTxt(
   const content = emails.join('\n');
 
   const blob = new Blob([content], { type: 'text/plain;charset=utf-8;' });
-  const url = URL.createObjectURL(blob);
-  const a = document.createElement('a');
-  a.href = url;
-  a.download = filename.endsWith('.txt') ? filename : `${filename}.txt`;
-  a.click();
-  URL.revokeObjectURL(url);
+  triggerBlobDownload(blob, filename.endsWith('.txt') ? filename : `${filename}.txt`);
 }
 
 /**
@@ -787,12 +773,7 @@ export function exportCleanEmailsCsv(
 
   const content = rows.join('\n');
   const blob = new Blob([content], { type: 'text/csv;charset=utf-8;' });
-  const url = URL.createObjectURL(blob);
-  const a = document.createElement('a');
-  a.href = url;
-  a.download = filename.endsWith('.csv') ? filename : `${filename}.csv`;
-  a.click();
-  URL.revokeObjectURL(url);
+  triggerBlobDownload(blob, filename.endsWith('.csv') ? filename : `${filename}.csv`);
 }
 
 /**
@@ -881,12 +862,7 @@ export async function exportDiscoveryCategoriesZip(
   zip.file(`REPORT_SUMMARY.txt`, summaryText);
 
   const content = await zip.generateAsync({ type: 'blob' });
-  const url = URL.createObjectURL(content);
-  const a = document.createElement('a');
-  a.href = url;
-  a.download = `${filenamePrefix}_${dateStr}.zip`;
-  a.click();
-  URL.revokeObjectURL(url);
+  triggerBlobDownload(content, `${filenamePrefix}_${dateStr}.zip`);
 }
 
 // ============================================================================
@@ -1234,12 +1210,7 @@ export function exportCompanySearchResultsToCsv(
 
   const csvContent = [headers.join(','), ...rows.map(r => r.join(','))].join('\n');
   const blob = new Blob([csvContent], { type: 'text/csv;charset=utf-8;' });
-  const url = URL.createObjectURL(blob);
-  const a = document.createElement('a');
-  a.href = url;
-  a.download = filename.endsWith('.csv') ? filename : `${filename}.csv`;
-  a.click();
-  URL.revokeObjectURL(url);
+  triggerBlobDownload(blob, filename.endsWith('.csv') ? filename : `${filename}.csv`);
 }
 
 /**
@@ -1257,12 +1228,7 @@ export function exportVerifiedWebsitesTxt(
 
   const unique = Array.from(new Set(websites));
   const blob = new Blob([unique.join('\n')], { type: 'text/plain;charset=utf-8;' });
-  const url = URL.createObjectURL(blob);
-  const a = document.createElement('a');
-  a.href = url;
-  a.download = filename.endsWith('.txt') ? filename : `${filename}.txt`;
-  a.click();
-  URL.revokeObjectURL(url);
+  triggerBlobDownload(blob, filename.endsWith('.txt') ? filename : `${filename}.txt`);
 }
 
 /**
@@ -1280,11 +1246,6 @@ export function exportCompanyResearchEmailsTxt(
   });
 
   const blob = new Blob([Array.from(emails).join('\n')], { type: 'text/plain;charset=utf-8;' });
-  const url = URL.createObjectURL(blob);
-  const a = document.createElement('a');
-  a.href = url;
-  a.download = filename.endsWith('.txt') ? filename : `${filename}.txt`;
-  a.click();
-  URL.revokeObjectURL(url);
+  triggerBlobDownload(blob, filename.endsWith('.txt') ? filename : `${filename}.txt`);
 }
 

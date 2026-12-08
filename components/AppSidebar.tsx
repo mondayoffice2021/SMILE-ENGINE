@@ -20,7 +20,8 @@ import {
   Database,
   Lock,
   User,
-  Shield
+  Shield,
+  Layers
 } from 'lucide-react';
 import type { UserProfile } from '../services/serverApiClient';
 
@@ -36,6 +37,7 @@ export type TabKey =
   | 'validator'
   | 'sorter'
   | 'mx-sorter'
+  | 'batch-sorter'
   | 'email-sender';
 
 export interface NavItem {
@@ -198,6 +200,17 @@ export const NAV_SECTIONS: NavSection[] = [
         icon: Server,
         activeColor: 'bg-indigo-700 text-white shadow-indigo-500/20 shadow-lg border-indigo-400/40',
         hoverColor: 'hover:bg-indigo-950/40 hover:text-indigo-300',
+      },
+      {
+        key: 'batch-sorter',
+        label: 'Batch Sorter & Grouper',
+        shortLabel: 'Batch Group',
+        description: 'Size Grouping, Delimiters & Dedup ZIP',
+        icon: Layers,
+        badge: 'Group Size',
+        badgeStyle: 'bg-cyan-950 text-cyan-300 border-cyan-500/40 font-semibold',
+        activeColor: 'bg-gradient-to-r from-cyan-600 to-teal-600 text-white shadow-cyan-500/20 shadow-lg border-cyan-400/40',
+        hoverColor: 'hover:bg-cyan-950/40 hover:text-cyan-300',
       },
     ],
   },
