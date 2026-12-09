@@ -342,8 +342,19 @@ export async function downloadCampaignReportCsv(id: string, status: 'all' | 'sen
   setTimeout(() => URL.revokeObjectURL(url), 10000);
 }
 
-export async function deleteSmtpCampaign(id: string): Promise<void> {
-  await requestJson(`/api/smtp-campaigns/${encodeURIComponent(id)}`, { method: 'DELETE' });
+export async function deleteSmtpCampaign(
+  id: string,
+  deleteSourceFile: boolean = false
+): Promise<{ deletedCloudFile: boolean }> {
+  const qs = deleteSourceFile ? '?deleteFile=true' : '';
+  const res = await requestJson<{ success: true; deletedCloudFile?: boolean }>(
+    `/api/smtp-campaigns/${encodeURIComponent(id)}${qs}`,
+    { method: 'DELETE' }
+  );
+  if (typeof window !== 'undefined') {
+    window.dispatchEvent(new CustomEvent('smile-storage-updated'));
+  }
+  return { deletedCloudFile: Boolean(res.deletedCloudFile) };
 }
 
 /**

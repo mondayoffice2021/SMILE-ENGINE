@@ -2096,6 +2096,22 @@ export function registerSmtpCampaignRoutes(app: express.Express): void {
     } catch {
       // Ignore cleanup race
     }
-    res.json({ success: true });
+
+    let deletedCloudFile = false;
+    const shouldDeleteFile = req.query.deleteFile === 'true' || req.query.deleteFile === '1';
+    if (shouldDeleteFile && meta.cloudFileId) {
+      const stillReferenced = listAllMeta().some(
+        (other) => other.id !== meta.id && other.cloudFileId === meta.cloudFileId
+      );
+      if (!stillReferenced) {
+        try {
+          deletedCloudFile = dbCloudFiles.delete(meta.cloudFileId);
+        } catch {
+          deletedCloudFile = false;
+        }
+      }
+    }
+
+    res.json({ success: true, deletedCloudFile });
   });
 }

@@ -46,6 +46,8 @@ import {
   uploadToCloudFiles,
   uploadTextToCloudFiles,
   listCloudFiles,
+  deleteCloudFile,
+  deleteAllCloudFiles,
   type CloudFileRecord,
 } from '../services/cloudFilesClient';
 import {
@@ -229,6 +231,16 @@ export const EmailSender: React.FC<EmailSenderProps> = ({
   const [selectedCloudFile, setSelectedCloudFile] = useState<CloudFileRecord | null>(null);
   const [cloudFiles, setCloudFiles] = useState<CloudFileRecord[]>([]);
   const [loadingCloudFiles, setLoadingCloudFiles] = useState<boolean>(false);
+  const [confirmDeleteFileId, setConfirmDeleteFileId] = useState<string | null>(null);
+  const [deletingFileId, setDeletingFileId] = useState<string | null>(null);
+  const [confirmDeleteAllFiles, setConfirmDeleteAllFiles] = useState<boolean>(false);
+  const [deletingAllFiles, setDeletingAllFiles] = useState<boolean>(false);
+  const [confirmDeleteSelectedFile, setConfirmDeleteSelectedFile] = useState<boolean>(false);
+  const [confirmDeleteActiveCampaign, setConfirmDeleteActiveCampaign] = useState<boolean>(false);
+  const [confirmDeleteCampaignId, setConfirmDeleteCampaignId] = useState<string | null>(null);
+  const [confirmClearFinished, setConfirmClearFinished] = useState<boolean>(false);
+  const [clearingFinished, setClearingFinished] = useState<boolean>(false);
+  const [alsoDeleteSourceFile, setAlsoDeleteSourceFile] = useState<boolean>(true);
   const [isUploading, setIsUploading] = useState<boolean>(false);
   const [uploadPercent, setUploadPercent] = useState<number>(0);
   const [isDragging, setIsDragging] = useState<boolean>(false);
@@ -416,7 +428,27 @@ export const EmailSender: React.FC<EmailSenderProps> = ({
         setStep('send');
       }
     });
+    const onStorageUpdated = () => {
+      void refreshCloudFiles();
+    };
+    window.addEventListener('smile-storage-updated', onStorageUpdated);
+    return () => {
+      window.removeEventListener('smile-storage-updated', onStorageUpdated);
+    };
   }, [refreshCloudFiles, refreshCampaigns]);
+
+  const totalCloudFileBytes = useMemo(
+    () => cloudFiles.reduce((sum, f) => sum + (f.fileSizeBytes || 0), 0),
+    [cloudFiles]
+  );
+
+  const finishedCampaigns = useMemo(
+    () =>
+      campaigns.filter(
+        (c) => c.status !== 'processing' && c.status !== 'translating' && c.status !== 'sending'
+      ),
+    [campaigns]
+  );
 
   // Subscribe to SSE / polling updates whenever an active campaign is in progress
   const activeCampaignId = activeCampaign?.id || null;
@@ -1206,18 +1238,114 @@ export const EmailSender: React.FC<EmailSenderProps> = ({
     }
   };
 
-  const handleDeleteCampaign = async (id: string) => {
+  const handleDeleteCloudFile = async (file: CloudFileRecord) => {
+    setDeletingFileId(file.id);
     try {
-      await deleteSmtpCampaign(id);
+      const ok = await deleteCloudFile(file.id);
+      if (ok) {
+        if (selectedCloudFile?.id === file.id) {
+          setSelectedCloudFile(null);
+          setConfirmDeleteSelectedFile(false);
+        }
+        setConfirmDeleteFileId(null);
+        setCloudFiles((prev) => prev.filter((item) => item.id !== file.id));
+        showToast(`Deleted "${file.originalName}" from cloud (freed ${file.sizeFormatted}).`);
+      } else {
+        showToast(`Could not delete "${file.originalName}".`);
+      }
+    } finally {
+      setDeletingFileId(null);
+    }
+  };
+
+  const handleDeleteAllCloudFiles = async () => {
+    if (!confirmDeleteAllFiles) {
+      setConfirmDeleteAllFiles(true);
+      setTimeout(() => setConfirmDeleteAllFiles(false), 5000);
+      return;
+    }
+    setConfirmDeleteAllFiles(false);
+    setDeletingAllFiles(true);
+    try {
+      const res = await deleteAllCloudFiles();
+      if (res?.success) {
+        setSelectedCloudFile(null);
+        setConfirmDeleteSelectedFile(false);
+        setConfirmDeleteFileId(null);
+        setCloudFiles([]);
+        showToast(
+          `Deleted ${res.deletedCount} cloud file${res.deletedCount === 1 ? '' : 's'} (freed ${res.freedFormatted}).`
+        );
+      } else {
+        showToast('Could not delete saved cloud files.');
+      }
+    } finally {
+      setDeletingAllFiles(false);
+    }
+  };
+
+  const handleDeleteCampaign = async (id: string, removeSourceFile: boolean = alsoDeleteSourceFile) => {
+    try {
+      const res = await deleteSmtpCampaign(id, removeSourceFile);
+      const removedCampaign = campaigns.find((c) => c.id === id) || (activeCampaign?.id === id ? activeCampaign : undefined);
+      if (res.deletedCloudFile && removedCampaign?.cloudFileId && selectedCloudFile?.id === removedCampaign.cloudFileId) {
+        setSelectedCloudFile(null);
+      }
       if (activeCampaign?.id === id) {
         setActiveCampaign(null);
         setQueueItems([]);
         setQueueTotal(0);
+        setConfirmDeleteActiveCampaign(false);
       }
-      await refreshCampaigns();
-      showToast('Campaign deleted from cloud.');
+      setConfirmDeleteCampaignId(null);
+      await Promise.all([refreshCampaigns(), refreshCloudFiles()]);
+      showToast(
+        res.deletedCloudFile
+          ? 'Deleted campaign and its source email file from cloud.'
+          : 'Campaign deleted from cloud.'
+      );
     } catch (err: any) {
       showToast(err?.message || 'Could not delete campaign.');
+    }
+  };
+
+  const handleClearFinishedCampaigns = async () => {
+    if (finishedCampaigns.length === 0 || clearingFinished) return;
+    if (!confirmClearFinished) {
+      setConfirmClearFinished(true);
+      setTimeout(() => setConfirmClearFinished(false), 5000);
+      return;
+    }
+    setConfirmClearFinished(false);
+    setClearingFinished(true);
+    try {
+      let deletedCount = 0;
+      let deletedFiles = 0;
+      for (const c of finishedCampaigns) {
+        try {
+          const res = await deleteSmtpCampaign(c.id, alsoDeleteSourceFile);
+          deletedCount++;
+          if (res.deletedCloudFile) deletedFiles++;
+          if (activeCampaign?.id === c.id) {
+            setActiveCampaign(null);
+            setQueueItems([]);
+            setQueueTotal(0);
+          }
+          if (res.deletedCloudFile && selectedCloudFile?.id === c.cloudFileId) {
+            setSelectedCloudFile(null);
+          }
+        } catch {
+          // continue deleting remaining finished campaigns
+        }
+      }
+      await Promise.all([refreshCampaigns(), refreshCloudFiles()]);
+      showToast(
+        deletedFiles > 0
+          ? `Cleared ${deletedCount} campaign(s) and ${deletedFiles} source email file(s) from cloud.`
+          : `Cleared ${deletedCount} campaign(s) from cloud.`
+      );
+    } finally {
+      setClearingFinished(false);
     }
   };
 
@@ -1494,42 +1622,74 @@ export const EmailSender: React.FC<EmailSenderProps> = ({
           {/* Source Mode B: Existing Cloud Files */}
           {sourceMode === 'cloud' && (
             <div className="border border-slate-800 rounded-xl overflow-hidden bg-slate-950/60">
-              <div className="flex items-center justify-between px-4 py-3 border-b border-slate-800">
+              <div className="flex flex-wrap items-center justify-between gap-2 px-4 py-3 border-b border-slate-800">
                 <span className="text-xs font-medium text-slate-400 tabular-nums">
                   {cloudFiles.length} saved file{cloudFiles.length === 1 ? '' : 's'} in cloud storage
+                  {totalCloudFileBytes > 0 && (
+                    <>
+                      <span className="mx-1.5 text-slate-600">·</span>
+                      <span className="text-slate-300">{formatBytes(totalCloudFileBytes)} used</span>
+                    </>
+                  )}
                 </span>
-                <button
-                  type="button"
-                  onClick={() => void refreshCloudFiles()}
-                  className="inline-flex items-center gap-1.5 text-xs text-slate-400 hover:text-white"
-                >
-                  <RefreshCw className={`w-3.5 h-3.5 ${loadingCloudFiles ? 'animate-spin' : ''}`} />
-                  <span>Refresh</span>
-                </button>
+                <div className="flex items-center gap-3">
+                  {cloudFiles.length > 0 && (
+                    <button
+                      type="button"
+                      disabled={deletingAllFiles}
+                      onClick={() => void handleDeleteAllCloudFiles()}
+                      className={`inline-flex items-center gap-1.5 text-xs transition-colors whitespace-nowrap disabled:opacity-50 ${
+                        confirmDeleteAllFiles
+                          ? 'text-rose-300 font-semibold'
+                          : 'text-slate-400 hover:text-rose-400'
+                      }`}
+                    >
+                      {deletingAllFiles ? (
+                        <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                      ) : (
+                        <Trash2 className="w-3.5 h-3.5" />
+                      )}
+                      <span>{confirmDeleteAllFiles ? 'Confirm delete all' : 'Delete all'}</span>
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    onClick={() => void refreshCloudFiles()}
+                    className="inline-flex items-center gap-1.5 text-xs text-slate-400 hover:text-white whitespace-nowrap"
+                  >
+                    <RefreshCw className={`w-3.5 h-3.5 ${loadingCloudFiles ? 'animate-spin' : ''}`} />
+                    <span>Refresh</span>
+                  </button>
+                </div>
               </div>
               {cloudFiles.length === 0 ? (
                 <div className="p-8 text-center text-sm text-slate-400">
-                  No cloud files uploaded yet. Switch to Upload File to add your email list.
+                  No cloud files saved yet. Switch to Upload File to add your email list.
                 </div>
               ) : (
                 <div className="max-h-72 overflow-y-auto divide-y divide-slate-800/80">
                   {cloudFiles.map((f) => {
                     const isSelected = selectedCloudFile?.id === f.id;
+                    const isConfirming = confirmDeleteFileId === f.id;
+                    const isDeleting = deletingFileId === f.id;
                     return (
-                      <button
+                      <div
                         key={f.id}
-                        type="button"
-                        onClick={() => {
-                          setSelectedCloudFile(f);
-                          if (!campaignName.trim()) {
-                            setCampaignName(f.originalName.replace(/\.[^.]+$/, ''));
-                          }
-                        }}
-                        className={`w-full flex items-center justify-between gap-4 px-4 py-3 text-left transition-colors ${
+                        className={`flex items-center justify-between gap-3 px-4 py-3 transition-colors ${
                           isSelected ? 'bg-blue-600/15 text-white' : 'hover:bg-slate-900 text-slate-300'
                         }`}
                       >
-                        <div className="min-w-0">
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setSelectedCloudFile(f);
+                            setConfirmDeleteSelectedFile(false);
+                            if (!campaignName.trim()) {
+                              setCampaignName(f.originalName.replace(/\.[^.]+$/, ''));
+                            }
+                          }}
+                          className="min-w-0 flex-1 text-left"
+                        >
                           <div className="text-sm font-medium truncate">{f.originalName}</div>
                           <div className="text-xs text-slate-400 tabular-nums mt-0.5">
                             {f.totalLines.toLocaleString()} lines
@@ -1538,11 +1698,58 @@ export const EmailSender: React.FC<EmailSenderProps> = ({
                             <span className="mx-1.5 text-slate-600">·</span>
                             {new Date(f.createdAt).toLocaleDateString()}
                           </div>
+                        </button>
+                        <div className="flex items-center gap-3 shrink-0">
+                          {isConfirming ? (
+                            <>
+                              <button
+                                type="button"
+                                disabled={isDeleting}
+                                onClick={() => void handleDeleteCloudFile(f)}
+                                className="px-2 py-1 text-xs font-medium text-white bg-rose-600 hover:bg-rose-500 rounded transition-colors disabled:opacity-50 whitespace-nowrap"
+                              >
+                                {isDeleting ? 'Deleting…' : 'Confirm delete'}
+                              </button>
+                              <button
+                                type="button"
+                                disabled={isDeleting}
+                                onClick={() => setConfirmDeleteFileId(null)}
+                                className="text-xs text-slate-400 hover:text-white whitespace-nowrap"
+                              >
+                                Cancel
+                              </button>
+                            </>
+                          ) : (
+                            <>
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setSelectedCloudFile(f);
+                                  setConfirmDeleteSelectedFile(false);
+                                  if (!campaignName.trim()) {
+                                    setCampaignName(f.originalName.replace(/\.[^.]+$/, ''));
+                                  }
+                                }}
+                                className={`text-xs font-medium whitespace-nowrap ${
+                                  isSelected ? 'text-blue-400' : 'text-slate-400 hover:text-white'
+                                }`}
+                              >
+                                {isSelected ? 'Selected' : 'Select'}
+                              </button>
+                              <button
+                                type="button"
+                                disabled={isDeleting}
+                                onClick={() => setConfirmDeleteFileId(f.id)}
+                                title={`Delete ${f.originalName} from cloud (${f.sizeFormatted})`}
+                                aria-label={`Delete ${f.originalName} from cloud`}
+                                className="p-1.5 text-slate-500 hover:text-rose-400 rounded transition-colors disabled:opacity-50"
+                              >
+                                <Trash2 className="w-3.5 h-3.5" />
+                              </button>
+                            </>
+                          )}
                         </div>
-                        <span className={`text-xs font-medium shrink-0 ${isSelected ? 'text-blue-400' : 'text-slate-500'}`}>
-                          {isSelected ? 'Selected' : 'Select'}
-                        </span>
-                      </button>
+                      </div>
                     );
                   })}
                 </div>
@@ -1579,13 +1786,45 @@ export const EmailSender: React.FC<EmailSenderProps> = ({
                     {selectedCloudFile.totalLines.toLocaleString()} lines · {selectedCloudFile.sizeFormatted} · Saved in cloud
                   </span>
                 </div>
-                <button
-                  type="button"
-                  onClick={() => setSelectedCloudFile(null)}
-                  className="text-xs text-slate-400 hover:text-rose-400 self-start sm:self-auto"
-                >
-                  Remove
-                </button>
+                <div className="flex items-center gap-3 self-start sm:self-auto shrink-0">
+                  {confirmDeleteSelectedFile ? (
+                    <>
+                      <button
+                        type="button"
+                        disabled={deletingFileId === selectedCloudFile.id}
+                        onClick={() => void handleDeleteCloudFile(selectedCloudFile)}
+                        className="px-2 py-1 text-xs font-medium text-white bg-rose-600 hover:bg-rose-500 rounded transition-colors disabled:opacity-50 whitespace-nowrap"
+                      >
+                        {deletingFileId === selectedCloudFile.id ? 'Deleting…' : 'Confirm delete'}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setConfirmDeleteSelectedFile(false)}
+                        className="text-xs text-slate-400 hover:text-white whitespace-nowrap"
+                      >
+                        Cancel
+                      </button>
+                    </>
+                  ) : (
+                    <>
+                      <button
+                        type="button"
+                        onClick={() => setSelectedCloudFile(null)}
+                        className="text-xs text-slate-400 hover:text-white whitespace-nowrap"
+                      >
+                        Unselect
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setConfirmDeleteSelectedFile(true)}
+                        className="inline-flex items-center gap-1 text-xs text-slate-400 hover:text-rose-400 whitespace-nowrap"
+                      >
+                        <Trash2 className="w-3.5 h-3.5" />
+                        <span>Delete from cloud</span>
+                      </button>
+                    </>
+                  )}
+                </div>
               </div>
               {selectedCloudFile.previewLines && selectedCloudFile.previewLines.length > 0 && (
                 <div className="bg-slate-950 border border-slate-800/80 rounded-lg px-3.5 py-2.5 text-xs font-mono text-slate-400 space-y-1 overflow-x-auto">
@@ -2695,6 +2934,38 @@ export const EmailSender: React.FC<EmailSenderProps> = ({
                         <span>Export CSV</span>
                       </button>
                     )}
+
+                    {!isRunningCampaign && (
+                      confirmDeleteActiveCampaign ? (
+                        <div className="inline-flex items-center gap-1.5">
+                          <button
+                            type="button"
+                            onClick={() => void handleDeleteCampaign(activeCampaign.id, true)}
+                            className="inline-flex items-center gap-1.5 px-3 py-2 text-sm font-medium text-white bg-rose-600 hover:bg-rose-500 rounded-lg transition-colors whitespace-nowrap"
+                          >
+                            <Trash2 className="w-3.5 h-3.5" />
+                            <span>Confirm delete</span>
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => setConfirmDeleteActiveCampaign(false)}
+                            className="px-2.5 py-2 text-xs text-slate-400 hover:text-white whitespace-nowrap"
+                          >
+                            Cancel
+                          </button>
+                        </div>
+                      ) : (
+                        <button
+                          type="button"
+                          onClick={() => setConfirmDeleteActiveCampaign(true)}
+                          title="Delete campaign and its unused source email file to save space"
+                          className="inline-flex items-center gap-1.5 px-3 py-2 text-sm font-medium text-slate-400 hover:text-rose-400 bg-slate-950 hover:bg-slate-800 border border-slate-800 rounded-lg transition-colors whitespace-nowrap"
+                        >
+                          <Trash2 className="w-3.5 h-3.5" />
+                          <span>Delete</span>
+                        </button>
+                      )
+                    )}
                   </div>
                 </div>
 
@@ -3238,17 +3509,50 @@ export const EmailSender: React.FC<EmailSenderProps> = ({
           }}
         >
           <div className="w-full max-w-md bg-slate-900 border-l border-slate-800 h-full flex flex-col">
-            <div className="px-5 py-4 border-b border-slate-800 flex items-center justify-between">
+            <div className="px-5 py-4 border-b border-slate-800 flex items-center justify-between gap-2">
               <h3 className="text-base font-semibold text-white">Cloud Campaigns</h3>
-              <button
-                type="button"
-                onClick={() => setIsHistoryOpen(false)}
-                aria-label="Close campaigns drawer"
-                className="p-1 text-slate-400 hover:text-white rounded"
-              >
-                <X className="w-5 h-5" />
-              </button>
+              <div className="flex items-center gap-3">
+                {finishedCampaigns.length > 0 && (
+                  <button
+                    type="button"
+                    disabled={clearingFinished}
+                    onClick={() => void handleClearFinishedCampaigns()}
+                    className={`text-xs transition-colors whitespace-nowrap disabled:opacity-50 ${
+                      confirmClearFinished
+                        ? 'text-rose-300 font-semibold'
+                        : 'text-slate-400 hover:text-rose-400'
+                    }`}
+                  >
+                    {clearingFinished
+                      ? 'Clearing…'
+                      : confirmClearFinished
+                      ? `Confirm (${finishedCampaigns.length})`
+                      : 'Clear finished'}
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={() => setIsHistoryOpen(false)}
+                  aria-label="Close campaigns drawer"
+                  className="p-1 text-slate-400 hover:text-white rounded"
+                >
+                  <X className="w-5 h-5" />
+                </button>
+              </div>
             </div>
+            {campaigns.length > 0 && (
+              <div className="px-5 py-2.5 border-b border-slate-800 bg-slate-950/60">
+                <label className="inline-flex items-center gap-2 text-xs text-slate-400 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={alsoDeleteSourceFile}
+                    onChange={(e) => setAlsoDeleteSourceFile(e.target.checked)}
+                    className="w-3.5 h-3.5 rounded border-slate-700 bg-slate-900 text-blue-600 focus:ring-blue-500"
+                  />
+                  <span>Also delete unused saved email file to free space</span>
+                </label>
+              </div>
+            )}
             <div className="flex-1 overflow-y-auto divide-y divide-slate-800/80">
               {campaigns.length === 0 ? (
                 <div className="p-8 text-center text-sm text-slate-400">
@@ -3258,6 +3562,7 @@ export const EmailSender: React.FC<EmailSenderProps> = ({
                 campaigns.map((c) => {
                   const p = phaseLabel(c.status);
                   const isCurrent = activeCampaign?.id === c.id;
+                  const isConfirming = confirmDeleteCampaignId === c.id;
                   return (
                     <div
                       key={c.id}
@@ -3273,6 +3578,7 @@ export const EmailSender: React.FC<EmailSenderProps> = ({
                           setQueueStatusFilter('all');
                           setQueueLangFilter('all');
                           setQueueSearch('');
+                          setConfirmDeleteActiveCampaign(false);
                           setStep('send');
                           setIsHistoryOpen(false);
                         }}
@@ -3290,14 +3596,34 @@ export const EmailSender: React.FC<EmailSenderProps> = ({
                           {new Date(c.createdAt).toLocaleString()}
                         </div>
                       </button>
-                      <button
-                        type="button"
-                        onClick={() => void handleDeleteCampaign(c.id)}
-                        aria-label={`Delete ${c.name}`}
-                        className="p-1.5 text-slate-500 hover:text-rose-400 rounded shrink-0"
-                      >
-                        <Trash2 className="w-4 h-4" />
-                      </button>
+                      {isConfirming ? (
+                        <div className="flex items-center gap-2 shrink-0 pt-0.5">
+                          <button
+                            type="button"
+                            onClick={() => void handleDeleteCampaign(c.id, alsoDeleteSourceFile)}
+                            className="px-2 py-1 text-[11px] font-medium text-white bg-rose-600 hover:bg-rose-500 rounded whitespace-nowrap"
+                          >
+                            Delete
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => setConfirmDeleteCampaignId(null)}
+                            className="text-[11px] text-slate-400 hover:text-white whitespace-nowrap"
+                          >
+                            Cancel
+                          </button>
+                        </div>
+                      ) : (
+                        <button
+                          type="button"
+                          onClick={() => setConfirmDeleteCampaignId(c.id)}
+                          aria-label={`Delete ${c.name}`}
+                          title="Delete campaign from cloud"
+                          className="p-1.5 text-slate-500 hover:text-rose-400 rounded shrink-0"
+                        >
+                          <Trash2 className="w-4 h-4" />
+                        </button>
+                      )}
                     </div>
                   );
                 })

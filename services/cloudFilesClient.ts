@@ -154,6 +154,26 @@ export async function deleteCloudFile(id: string): Promise<boolean> {
   }
 }
 
+export async function deleteAllCloudFiles(keepFileId?: string): Promise<{
+  success: boolean;
+  deletedCount: number;
+  freedBytes: number;
+  freedFormatted: string;
+} | null> {
+  try {
+    const qs = keepFileId ? `?keepFileId=${encodeURIComponent(keepFileId)}` : '';
+    const res = await fetch(`/api/cloud-files${qs}`, { method: 'DELETE' });
+    if (!res.ok) return null;
+    const data = await res.json();
+    if (data.success) {
+      window.dispatchEvent(new CustomEvent('smile-storage-updated'));
+    }
+    return data;
+  } catch {
+    return null;
+  }
+}
+
 export interface ServerStorageStats {
   totalBytes: number;
   sizeFormatted: string;

@@ -301,7 +301,18 @@ export function registerVaultAndTempRoutes(app: express.Application) {
     }
   });
 
-  // Delete cloud file
+  // Delete all uploaded cloud email files to free disk space
+  app.delete('/api/cloud-files', (req, res) => {
+    try {
+      const keepFileId = typeof req.query.keepFileId === 'string' ? req.query.keepFileId.trim() : undefined;
+      const result = dbCloudFiles.deleteAll(keepFileId || undefined);
+      res.json({ success: true, ...result });
+    } catch (err: any) {
+      res.status(500).json({ error: err?.message || 'Failed to delete cloud files' });
+    }
+  });
+
+  // Delete single cloud file
   app.delete('/api/cloud-files/:id', (req, res) => {
     try {
       const deleted = dbCloudFiles.delete(req.params.id);

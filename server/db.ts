@@ -1494,13 +1494,62 @@ export const dbCloudFiles = {
   delete(id: string): boolean {
     const record = cloudFilesTable.get(id);
     if (!record) return false;
-    if (fs.existsSync(record.filePath)) {
-      try {
-        fs.unlinkSync(record.filePath);
-      } catch {}
+    if (record.filePath) {
+      const resolved = path.resolve(record.filePath);
+      const baseDir = path.resolve(CLOUD_FILES_DIR) + path.sep;
+      if (resolved.startsWith(baseDir) && fs.existsSync(resolved)) {
+        try {
+          fs.unlinkSync(resolved);
+        } catch {}
+      }
     }
     chunkSeekCache.delete(id);
     return cloudFilesTable.delete(id);
+  },
+
+  deleteAll(keepFileId?: string): { deletedCount: number; freedBytes: number; freedFormatted: string } {
+    let deletedCount = 0;
+    let freedBytes = 0;
+    const baseDir = path.resolve(CLOUD_FILES_DIR) + path.sep;
+    let keepDiskPath = '';
+
+    for (const rec of cloudFilesTable.getAll()) {
+      if (keepFileId && rec.id === keepFileId) {
+        keepDiskPath = rec.filePath ? path.resolve(rec.filePath) : '';
+        continue;
+      }
+      if (rec.filePath) {
+        const resolved = path.resolve(rec.filePath);
+        if (resolved.startsWith(baseDir) && fs.existsSync(resolved)) {
+          try {
+            freedBytes += fs.statSync(resolved).size;
+            fs.unlinkSync(resolved);
+          } catch {}
+        }
+      }
+      chunkSeekCache.delete(rec.id);
+      if (cloudFilesTable.delete(rec.id)) deletedCount++;
+    }
+
+    if (fs.existsSync(CLOUD_FILES_DIR)) {
+      for (const name of fs.readdirSync(CLOUD_FILES_DIR)) {
+        const full = path.resolve(path.join(CLOUD_FILES_DIR, name));
+        if (!full.startsWith(baseDir) || (keepDiskPath && full === keepDiskPath)) continue;
+        try {
+          const st = fs.statSync(full);
+          if (st.isFile()) {
+            freedBytes += st.size;
+            fs.unlinkSync(full);
+          }
+        } catch {}
+      }
+    }
+
+    return {
+      deletedCount,
+      freedBytes,
+      freedFormatted: formatSizeReadable(freedBytes),
+    };
   }
 };
 
@@ -1644,6 +1693,7 @@ export const dbMaintenance = {
     const uploadStats = getDirSizeBytes(UPLOADS_DIR);
     const exportStats = getDirSizeBytes(EXPORTS_DIR);
     const leadsStats = getDirSizeBytes(LEADS_DIR);
+    const campaignsStats = getDirSizeBytes(path.join(DATA_DIR, 'smtp_campaigns'));
 
     const cloudFiles = cloudFilesTable.getAll();
     const tempFiles = tempFilesTable.getAll();
@@ -1669,7 +1719,8 @@ export const dbMaintenance = {
       tempStats.bytes +
       uploadStats.bytes +
       exportStats.bytes +
-      leadsStats.bytes;
+      leadsStats.bytes +
+      campaignsStats.bytes;
 
     return {
       totalBytes,
@@ -1680,6 +1731,7 @@ export const dbMaintenance = {
       tempFilesBytes: tempStats.bytes,
       storedLeadsCount,
       storedLeadsBytes: leadsStats.bytes,
+      smtpCampaignsBytes: campaignsStats.bytes,
       checkpointsCount: checkpoints.length,
       jobsCount: jobs.length,
       uploadsBytes: uploadStats.bytes,
