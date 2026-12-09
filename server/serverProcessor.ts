@@ -7,7 +7,7 @@ import * as XLSX from 'xlsx';
 import type express from 'express';
 import { dbCloudFiles, dbMaintenance, TEMP_STORAGE_DIR } from './db';
 import { resolveMxCached, validateSmtp, isPort25Blocked } from './networkEngine';
-import { detectMxProvider, isGenericSelfHostedProvider } from '../services/mxProviderClassifier';
+import { detectMxProvider, isEmailSecurityGateway, isGenericSelfHostedProvider } from '../services/mxProviderClassifier';
 import {
   classifyBusinessEmail,
   cleanAndDeduplicateTargets,
@@ -353,18 +353,23 @@ function mapMxRecordsToProvider(
   domain?: string,
   hasMx?: boolean,
   webmailHint?: string | null,
-  rawInput?: string
+  rawInput?: string,
+  dnsBackendHint?: string | null
 ): string {
   if (rawInput) {
-    const rawClassified = detectMxProvider(mxRecords, domain, { hasMx, webmailHint, rawInput });
-    if (!isGenericSelfHostedProvider(rawClassified) && rawClassified !== 'No MX Record / Inactive') {
+    const rawClassified = detectMxProvider(mxRecords, domain, { hasMx, webmailHint, dnsBackendHint, rawInput });
+    if (
+      !isGenericSelfHostedProvider(rawClassified) &&
+      rawClassified !== 'No MX Record / Inactive' &&
+      !(isEmailSecurityGateway(rawClassified) && serverProvider && !isEmailSecurityGateway(serverProvider))
+    ) {
       return rawClassified;
     }
   }
   if (serverProvider && !isGenericSelfHostedProvider(serverProvider) && serverProvider !== 'No MX Record / Inactive') {
     return serverProvider;
   }
-  return detectMxProvider(mxRecords, domain, { hasMx, webmailHint, rawInput });
+  return detectMxProvider(mxRecords, domain, { hasMx, webmailHint, dnsBackendHint, rawInput });
 }
 
 function getCountryFlagEmoji(country: string): string {
@@ -682,8 +687,8 @@ async function executeMxSortTask(task: ServerProcessTask, filePath: string, opti
   let resolvedCount = 0;
   await runPoolPausable(task, domains, workerCount, async (domain) => {
     const rawHint = domainRawHintMap.get(domain);
-    const entry = await resolveMxCached(domain, false, detectWebmail);
-    const provider = mapMxRecordsToProvider(entry.mxRecords, entry.provider, domain, entry.hasMx, entry.webmail, rawHint);
+    const entry = await resolveMxCached(domain, false, detectWebmail, true);
+    const provider = mapMxRecordsToProvider(entry.mxRecords, entry.provider, domain, entry.hasMx, entry.webmail, rawHint, entry.dnsBackendHint);
 
     const targets = domainMap.get(domain);
     if (targets) {
@@ -716,9 +721,16 @@ async function executeMxSortTask(task: ServerProcessTask, filePath: string, opti
         : isGenericSelfHostedProvider(provider)
         ? 'warn'
         : 'good';
+    const dnsTag = entry.dnsHintSource === 'autodiscover'
+      ? 'Autodiscover DNS'
+      : entry.dnsHintSource === 'spf'
+      ? 'SPF DNS'
+      : '';
     const detail = entry.webmail
       ? `webmail: ${entry.webmail}`
-      : (entry.mxHost || entry.error || undefined);
+      : entry.mxHost
+      ? (dnsTag ? `${entry.mxHost} (${dnsTag})` : entry.mxHost)
+      : (entry.error || undefined);
     pushFeed(task, domain, provider, detail, tone);
 
     emitLiveSnapshot(task, buildLiveMxSnapshot, resolvedCount <= 3);

@@ -2099,7 +2099,7 @@ async function startServer() {
     const concurrency = probeWebmail ? 60 : 100;
     const results: Record<string, { isLive: boolean; hasMx: boolean; hasA?: boolean; mxHost?: string; mxRecords?: string[]; provider?: string; webmail?: string; error?: string }> = {};
     await runWithConcurrency(uniqueDomains, concurrency, async (domain) => {
-      const entry = await resolveMxCached(domain, Boolean(checkA), probeWebmail);
+      const entry = await resolveMxCached(domain, Boolean(checkA), probeWebmail, true);
       results[domain] = {
         isLive: entry.isLive,
         hasMx: entry.hasMx,

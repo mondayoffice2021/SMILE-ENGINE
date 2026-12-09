@@ -12,10 +12,42 @@
  *  4. Clean separation between Self-Hosted own-domain mailservers vs No MX Record / Inactive domains.
  */
 
+/**
+ * High-priority subdomain regexes checked BEFORE MX_PROVIDER_PATTERNS so dedicated
+ * Hosted Exchange / OWA clusters and sovereign/consumer Microsoft clouds are not
+ * swallowed by their generic parent hosting provider label.
+ */
+const MX_SUBDOMAIN_PROVIDERS: Array<[string, RegExp]> = [
+  // Consumer Outlook / Hotmail protection cluster
+  ['Outlook.com / Hotmail (Consumer)', /(^|\.)olc\.protection\.outlook\.com$/i],
+
+  // Microsoft 365 Sovereign / Government Clouds
+  ['Microsoft 365 (US Gov / GCC High)', /(^|\.)(protection\.office365\.us|office365\.us)$/i],
+  ['Microsoft 365 (Germany Cloud)', /(^|\.)(protection\.outlook\.de|outlook\.de)$/i],
+  ['Microsoft 365 (China / 21Vianet)', /(^|\.)(protection\.partner\.outlook\.cn|partner\.outlook\.cn)$/i],
+
+  // Dedicated Hosted Exchange / OWA clusters on major hosting providers
+  ['Hosted Exchange / OWA (Rackspace)', /^mex\d+[a-z]?\.emailsrvr\.com$/i],
+  ['Hosted Exchange / OWA (OVHcloud)', /(^|\.)exchange\.ovh\.(net|com|ca|co\.uk|ie)$/i],
+  ['Hosted Exchange / OWA (OVHcloud)', /^ex\d+\.mail\.ovh\.(net|com)$/i],
+  ['Hosted Exchange / OWA (AppRiver)', /^exg\d+[a-z]?\.(appriver\.com|exghost\.com)$/i],
+  ['Hosted Exchange / OWA (GoDaddy)', /(^|\.)exch\d*\.secureserver\.net$/i],
+  ['Hosted Exchange / OWA (GoDaddy)', /^ex\d+\.secureserver\.net$/i],
+  ['Hosted Exchange / OWA (IONOS)', /(^|\.)(exchange|exch\d*)\.(ionos|1and1|kundenserver|1und1|perfora)\.[a-z.]+$/i],
+  ['Hosted Exchange / OWA (Host Europe / DF)', /(^|\.)(exchange|exch\d*)\.(hosteurope|ispgateway|df)\.(de|eu)$/i],
+  ['Hosted Exchange / OWA (UK Hosting)', /(^|\.)(exchange|exch\d*)\.(fasthosts|livemail|123-reg|heartinternet)\.co\.uk$/i],
+  ['Hosted Exchange / OWA (Nordic)', /(^|\.)(exchange|exch\d*)\.(telia|binero|loopia|glesys|citynetwork|oderland|bahnhof)\.(se|no|dk|fi|net|com)$/i],
+  ['Hosted Exchange / OWA (Swiss)', /(^|\.)(exchange|exch\d*)\.(infomaniak|hostpoint|cyon|green|swisscom)\.(ch|com)$/i],
+  ['Hosted Exchange / OWA (DE)', /(^|\.)(exchange|exch\d*)\.(strato|rzone|hetzner|your-server|mittwald|netcup|dogado)\.(de|net|com|eu)$/i],
+  ['Hosted Exchange / OWA', /(^|\.)(exchange|exch\d*)\.(combell|transip|hostnet|kpnmail|proisp|domeneshop|curanet|scannet|zitcom|aruba|register|arsys|dinahosting|webcentral|melbourneit|ventraip|telstra)\.[a-z.]+$/i],
+  ['Hosted Exchange / OWA', /(^|[.-])(hosted-?exchange|cloud-?exchange|managed-?exchange|msxcloud|exchcloud|exchserver|exchangeonline)([.-]|$)/i],
+];
+
 export const MX_PROVIDER_PATTERNS: Array<[string, string[]]> = [
   // --- Major Global Enterprise Suites ---
   ['Google Workspace', ['google.com', 'googlemail.com', 'aspmx.l.google.com', 'l.google.com', 'smtp.google.com', 'gmail-smtp-in.l.google.com', 'googlehosted.com']],
-  ['Microsoft 365', ['protection.outlook.com', 'mail.protection.outlook.com', 'outlook.com', 'office365.com', 'microsoft.com', 'hotmail.com', 'live.com', 'olc.protection.outlook.com', 'eo.outlook.com', 'mail.eo.outlook.com', 'mx.microsoft']],
+  ['Outlook.com / Hotmail (Consumer)', ['olc.protection.outlook.com', 'hotmail.com', 'live.com', 'msn.com', 'windowslive.com', 'passport.com']],
+  ['Microsoft 365 (Exchange Online)', ['mail.protection.outlook.com', 'protection.outlook.com', 'eo.outlook.com', 'mail.eo.outlook.com', 'mx.microsoft', 'office365.com', 'outlook.com', 'onmicrosoft.com', 'microsoft.com', 'messaging.microsoft.com', 'mail.messaging.microsoft.com', 'frontbridge.com']],
   ['Zoho Mail', ['zoho.com', 'zoho.eu', 'zoho.in', 'zoho.com.au', 'zoho.com.cn', 'zoho.jp', 'zohomail.com', 'zohomail.eu']],
   ['Apple iCloud', ['icloud.com', 'me.com', 'mac.com', 'apple.com']],
   ['Yahoo / AOL Mail', ['yahoodns.net', 'yahoo.com', 'aol.com', 'am0.yahoodns.net']],
@@ -117,7 +149,7 @@ export const MX_PROVIDER_PATTERNS: Array<[string, string[]]> = [
   ['Name.com / Dynadot / Gname / Enom', ['name.com', 'dynadot.com', 'enom.com', 'registrar.eu', 'openprovider.eu', 'namebrightmail.com', 'namesilo.com', 'epizy.com', 'bodis.com', 'sedoparking.com', 'above.com', 'parkingcrew.net']],
   ['Spacemail (Spaceship)', ['spacemail.com', 'spaceship.com']],
   ['Amazon SES / WorkMail', ['amazonses.com', 'awsapps.com', 'amazonaws.com']],
-  ['Intermedia / Sherweb / Apptix', ['intermedia.net', 'serverdata.net', 'sherweb.com', 'sherweb2010.com', 'apptix.net', 'exghost.com', 'myoutlookonline.com', 'msoutlookonline.net']],
+  ['Hosted Exchange / OWA (Intermedia / Sherweb)', ['intermedia.net', 'intermedia.com', 'serverdata.net', 'hostpilot.com', 'sherweb.com', 'sherweb2010.com', 'apptix.net', 'exghost.com', 'myoutlookonline.com', 'msoutlookonline.net', 'mailstreet.com', 'cobweb.com', 'cbwmail.com', 'exchangedefender.com', 'ownwebnow.com', 'msxcloud.net', 'hostedexchange.com', 'hostedexchange.net', 'hostedexchange.co.uk', 'hostedexchange.se', 'hostedexchange.no', 'hostedexchange.dk', 'hostedexchange.de', 'hostedexchange.nl', 'exchangemail.se', 'exchangeserver.net', 'exchserver.com', 'cloudexchange.com', 'cloudexchange.net', 'managedexchange.com']],
   ['Wix / Squarespace / Shopify', ['wix.com', 'wixdns.net', 'squarespace.com', 'shopify.com']],
   ['ImprovMX / ForwardEmail / Mail Forwarding', ['improvmx.com', 'forwardemail.net', 'fwd.host', 'addy.io', 'anonaddy.com', 'simplelogin.co', 'simplelogin.io', 'pobox.com', 'hanami.run', 'mailwip.com']],
 
@@ -238,8 +270,48 @@ const MX_KEYWORD_PROVIDERS: Array<[string, RegExp]> = [
   ['SpamExperts (N-able)', /spamexperts|spamfilter/i],
   ['MailCleaner', /mailcleaner/i],
   ['Barracuda', /barracuda/i],
-  ['Microsoft Exchange / OWA', /(^|[.-])(owa|exchange|exch\d*)([.-]|$)/i],
 ];
+
+/**
+ * Exchange / OWA hostname indicators evaluated strictly against subdomain labels
+ * (before the registrable root domain) so unrelated root domains such as iowa.gov,
+ * nowak.pl, or stock-exchange.com are never misclassified.
+ */
+const EXCHANGE_SUBDOMAIN_REGEX = /(^|[.-])(owa\d*|exchange\d*|exch\d*|msexch\d*|msexchange\d*|msx\d*|exsrv\d*|exedge\d*|exgw\d*|excas\d*|exmbx\d*|exhub\d*|exht\d*|exfe\d*|ex(?:0[1-9]|1\d|20(?:0[37]|1[0369]|2[25]))[a-z]?|autodiscover|webmail-?exch|mail-?exch|mx-?exch|outlook-?web|hosted-?exchange|cloud-?exchange|exchange-?gw|exchange-?online)([.-]|$)/i;
+
+/**
+ * Email security gateways & inbound spam filters that commonly sit in front of
+ * Microsoft 365, Google Workspace, Hosted Exchange, or self-hosted Exchange / OWA.
+ */
+export const EMAIL_SECURITY_GATEWAYS = new Set<string>([
+  'Mimecast',
+  'Proofpoint',
+  'Barracuda',
+  'Cisco IronPort / Secure Email',
+  'SpamExperts (N-able)',
+  'Hornetsecurity',
+  'Sophos Email',
+  'Trend Micro',
+  'Symantec / Broadcom Email Security',
+  'Forcepoint',
+  'Check Point / Avanan',
+  'Trellix / FireEye',
+  'Retarus',
+  'AppRiver / Zix / OpenText',
+  'SpamTitan (TitanHQ)',
+  'MailRoute',
+  'MailChannels',
+  'FuseMail (VIPRE)',
+  'Fortinet FortiMail',
+  'Eleven / ESET / Cleanmail',
+  'Cloudflare Email Routing',
+  'Proxmox Mail Gateway',
+  'MailCleaner',
+]);
+
+export function isEmailSecurityGateway(provider: string): boolean {
+  return EMAIL_SECURITY_GATEWAYS.has(provider);
+}
 
 const MULTI_PART_TLDS = new Set([
   'co.uk', 'org.uk', 'ac.uk', 'gov.uk', 'me.uk', 'ltd.uk', 'plc.uk', 'net.uk',
@@ -314,10 +386,38 @@ function hostMatchesDomain(host: string, pattern: string): boolean {
   return host === pattern || host.endsWith(`.${pattern}`);
 }
 
+/** Return subdomain labels preceding the registrable root domain (e.g. "owa1.eu.acme.co.uk" -> "owa1.eu") */
+function getSubdomainPrefix(host: string): string {
+  const clean = normalizeMxHostname(host);
+  if (!clean || !clean.includes('.')) return '';
+  const root = extractRegistrableDomain(clean);
+  if (!root || clean === root) return '';
+  if (clean.endsWith(`.${root}`)) {
+    return clean.slice(0, clean.length - root.length - 1);
+  }
+  return '';
+}
+
+/** True when a hostname's subdomain labels carry clear Microsoft Exchange / OWA naming patterns */
+export function isExchangeHostname(host: string): boolean {
+  const clean = normalizeMxHostname(host);
+  if (!clean) return false;
+  const sub = getSubdomainPrefix(clean);
+  if (sub && EXCHANGE_SUBDOMAIN_REGEX.test(sub)) return true;
+  // Also catch explicit hosted/ms-exchange root domains (never bare "exchange" or "owa")
+  return /(^|[.-])(msexch\d*|msexchange|hosted-?exchange|cloud-?exchange|managed-?exchange|exchserver|msxcloud|exchcloud)([.-]|$)/i.test(clean);
+}
+
 /** Match a single hostname against known MX provider patterns */
-export function matchKnownProviderByHost(host: string): string | null {
+export function matchKnownProviderByHost(host: string, targetRoot?: string): string | null {
   const clean = normalizeMxHostname(host);
   if (!clean) return null;
+
+  for (const [provider, regex] of MX_SUBDOMAIN_PROVIDERS) {
+    if (regex.test(clean)) {
+      return provider;
+    }
+  }
 
   for (const [provider, patterns] of MX_PROVIDER_PATTERNS) {
     for (const p of patterns) {
@@ -331,6 +431,14 @@ export function matchKnownProviderByHost(host: string): string | null {
     if (regex.test(clean)) {
       return provider;
     }
+  }
+
+  if (isExchangeHostname(clean)) {
+    const mxRoot = extractRegistrableDomain(clean);
+    if (targetRoot && mxRoot && mxRoot !== targetRoot) {
+      return 'Hosted Exchange / OWA';
+    }
+    return 'Microsoft Exchange / OWA';
   }
 
   return null;
@@ -352,16 +460,202 @@ function formatDynamicProviderLabel(mxRoot: string): string {
   return brand ? `${brand} (${mxRoot})` : mxRoot;
 }
 
+/** Combine an underlying mail platform with its front-end email security gateway */
+function formatGatewayWithBackend(gateway: string, backend: string): string {
+  if (!backend || backend === gateway || isEmailSecurityGateway(backend)) return gateway;
+  let compactBackend = backend;
+  if (backend === 'Microsoft 365 (Exchange Online)') compactBackend = 'Microsoft 365';
+  else if (backend === 'Microsoft 365 (US Gov / GCC High)') compactBackend = 'Microsoft 365 US Gov';
+  else if (backend === 'Microsoft 365 (Germany Cloud)') compactBackend = 'Microsoft 365 DE';
+  else if (backend === 'Microsoft 365 (China / 21Vianet)') compactBackend = 'Microsoft 365 CN';
+  else if (backend.startsWith('Hosted Exchange / OWA (')) compactBackend = 'Hosted Exchange / OWA';
+  return `${compactBackend} (via ${gateway})`;
+}
+
+/**
+ * Pure passive DNS SPF (TXT record) mail-backend classifier.
+ * Identifies Exchange Online, Hosted Exchange, self-hosted Exchange / OWA,
+ * Google Workspace, or Zoho Mail when primary MX is a security gateway or generic hostname.
+ */
+export function detectProviderFromSpf(txtRecords: string[], targetDomain?: string): string | null {
+  if (!txtRecords || txtRecords.length === 0) return null;
+  const spfRecords = txtRecords
+    .map(r => (r || '').trim().toLowerCase())
+    .filter(r => r.startsWith('v=spf1') || r.includes(' v=spf1'));
+
+  if (spfRecords.length === 0) return null;
+  const targetRoot = targetDomain ? extractRegistrableDomain(targetDomain) : '';
+
+  const includes: string[] = [];
+  const hostRefs: string[] = [];
+
+  for (const spf of spfRecords) {
+    const tokens = spf.split(/\s+/);
+    for (const rawTok of tokens) {
+      const tok = rawTok.replace(/^[+?~-]/, '');
+      if (tok.startsWith('include:')) {
+        const d = normalizeMxHostname(tok.slice('include:'.length));
+        if (d) includes.push(d);
+      } else if (tok.startsWith('redirect=')) {
+        const d = normalizeMxHostname(tok.slice('redirect='.length));
+        if (d) includes.push(d);
+      } else if (tok.startsWith('a:') || tok.startsWith('mx:') || tok.startsWith('ptr:')) {
+        const val = tok.slice(tok.indexOf(':') + 1).split('/')[0];
+        const h = normalizeMxHostname(val);
+        if (h) hostRefs.push(h);
+      }
+    }
+  }
+
+  for (const inc of includes) {
+    if (hostMatchesDomain(inc, 'protection.office365.us') || hostMatchesDomain(inc, 'office365.us')) {
+      return 'Microsoft 365 (US Gov / GCC High)';
+    }
+    if (hostMatchesDomain(inc, 'protection.outlook.de') || hostMatchesDomain(inc, 'outlook.de')) {
+      return 'Microsoft 365 (Germany Cloud)';
+    }
+    if (hostMatchesDomain(inc, 'protection.partner.outlook.cn') || hostMatchesDomain(inc, 'partner.outlook.cn')) {
+      return 'Microsoft 365 (China / 21Vianet)';
+    }
+    if (
+      hostMatchesDomain(inc, 'spf.protection.outlook.com') ||
+      hostMatchesDomain(inc, 'protection.outlook.com') ||
+      hostMatchesDomain(inc, 'spf.messaging.microsoft.com') ||
+      hostMatchesDomain(inc, 'messaging.microsoft.com') ||
+      hostMatchesDomain(inc, 'frontbridge.com') ||
+      inc === 'outlook.com' ||
+      inc === 'spf-a.outlook.com' ||
+      inc === 'spf-b.outlook.com'
+    ) {
+      return 'Microsoft 365 (Exchange Online)';
+    }
+    if (
+      hostMatchesDomain(inc, 'intermedia.net') ||
+      hostMatchesDomain(inc, 'intermedia.com') ||
+      hostMatchesDomain(inc, 'serverdata.net') ||
+      hostMatchesDomain(inc, 'sherweb.com') ||
+      hostMatchesDomain(inc, 'apptix.net') ||
+      hostMatchesDomain(inc, 'exghost.com') ||
+      hostMatchesDomain(inc, 'myoutlookonline.com') ||
+      hostMatchesDomain(inc, 'msoutlookonline.net') ||
+      hostMatchesDomain(inc, 'exchangedefender.com') ||
+      hostMatchesDomain(inc, 'cobweb.com') ||
+      hostMatchesDomain(inc, 'mailstreet.com')
+    ) {
+      return 'Hosted Exchange / OWA (Intermedia / Sherweb)';
+    }
+    if (/(^|\.)exchange\.ovh\.(net|com|ca|co\.uk)$/i.test(inc) || /^ex\d+\.mail\.ovh\.(net|com)$/i.test(inc)) {
+      return 'Hosted Exchange / OWA (OVHcloud)';
+    }
+    if (/^mex\d*[a-z]?\.emailsrvr\.com$/i.test(inc)) {
+      return 'Hosted Exchange / OWA (Rackspace)';
+    }
+    if (isExchangeHostname(inc)) {
+      const root = extractRegistrableDomain(inc);
+      return targetRoot && root && root !== targetRoot ? 'Hosted Exchange / OWA' : 'Microsoft Exchange / OWA';
+    }
+  }
+
+  for (const ref of hostRefs) {
+    if (isExchangeHostname(ref)) {
+      const root = extractRegistrableDomain(ref);
+      return targetRoot && root && root !== targetRoot ? 'Hosted Exchange / OWA' : 'Microsoft Exchange / OWA';
+    }
+  }
+
+  for (const inc of includes) {
+    if (inc === '_spf.google.com' || hostMatchesDomain(inc, 'spf.google.com')) {
+      return 'Google Workspace';
+    }
+    if (
+      inc === 'zoho.com' || inc === 'zoho.eu' || inc === 'zoho.in' ||
+      inc === 'zoho.com.au' || hostMatchesDomain(inc, 'zohomail.com') || hostMatchesDomain(inc, 'zohomail.eu')
+    ) {
+      return 'Zoho Mail';
+    }
+  }
+
+  return null;
+}
+
+/**
+ * Pure passive DNS Autodiscover (CNAME / SRV target) classifier.
+ * Only matches unambiguous Exchange Online, Hosted Exchange, or Exchange/OWA hostnames
+ * so generic cPanel/Plesk autodiscover records pointing to mail.<domain> do not false-positive.
+ * Returns only a provider category label (never a URL).
+ */
+export function detectProviderFromAutodiscoverHost(targetHost: string, targetDomain?: string): string | null {
+  const clean = normalizeMxHostname(targetHost);
+  if (!clean || !clean.includes('.')) return null;
+
+  if (hostMatchesDomain(clean, 'office365.us')) return 'Microsoft 365 (US Gov / GCC High)';
+  if (hostMatchesDomain(clean, 'outlook.de')) return 'Microsoft 365 (Germany Cloud)';
+  if (hostMatchesDomain(clean, 'partner.outlook.cn')) return 'Microsoft 365 (China / 21Vianet)';
+  if (
+    clean === 'autodiscover.outlook.com' ||
+    clean === 'autodiscover.office365.com' ||
+    hostMatchesDomain(clean, 'autodiscover.outlook.com') ||
+    hostMatchesDomain(clean, 'protection.outlook.com') ||
+    hostMatchesDomain(clean, 'mail.onmicrosoft.com')
+  ) {
+    return 'Microsoft 365 (Exchange Online)';
+  }
+  if (clean === 'autodiscover.emailsrvr.com' || /^mex\d*[a-z]?\.emailsrvr\.com$/i.test(clean)) {
+    return 'Hosted Exchange / OWA (Rackspace)';
+  }
+  if (/(^|\.)exchange\.ovh\.(net|com|ca|co\.uk|ie)$/i.test(clean) || /^ex\d+\.mail\.ovh\.(net|com)$/i.test(clean)) {
+    return 'Hosted Exchange / OWA (OVHcloud)';
+  }
+  if (
+    hostMatchesDomain(clean, 'serverdata.net') ||
+    hostMatchesDomain(clean, 'intermedia.net') ||
+    hostMatchesDomain(clean, 'intermedia.com') ||
+    hostMatchesDomain(clean, 'sherweb.com') ||
+    hostMatchesDomain(clean, 'apptix.net') ||
+    hostMatchesDomain(clean, 'exghost.com') ||
+    hostMatchesDomain(clean, 'myoutlookonline.com') ||
+    hostMatchesDomain(clean, 'msoutlookonline.net') ||
+    hostMatchesDomain(clean, 'cobweb.com') ||
+    hostMatchesDomain(clean, 'mailstreet.com') ||
+    hostMatchesDomain(clean, 'hostpilot.com')
+  ) {
+    return 'Hosted Exchange / OWA (Intermedia / Sherweb)';
+  }
+  if (/^exg\d+[a-z]?\.appriver\.com$/i.test(clean)) {
+    return 'Hosted Exchange / OWA (AppRiver)';
+  }
+  for (const [provider, regex] of MX_SUBDOMAIN_PROVIDERS) {
+    if (provider.startsWith('Hosted Exchange / OWA') && regex.test(clean)) {
+      return provider;
+    }
+  }
+
+  // Only treat generic target hostnames as Exchange/OWA if they have explicit non-"autodiscover" Exchange tokens
+  const sub = getSubdomainPrefix(clean);
+  if (sub && /(^|[.-])(owa\d*|exchange\d*|exch\d*|msexch\d*|msexchange\d*|msx\d*|exsrv\d*|excas\d*|ex(?:0[1-9]|1\d|20(?:0[37]|1[0369]|2[25]))[a-z]?)([.-]|$)/i.test(sub)) {
+    const targetRoot = targetDomain ? extractRegistrableDomain(targetDomain) : '';
+    const hostRoot = extractRegistrableDomain(clean);
+    if (targetRoot && hostRoot && hostRoot !== targetRoot) {
+      return 'Hosted Exchange / OWA';
+    }
+    return 'Microsoft Exchange / OWA';
+  }
+
+  return null;
+}
+
 export interface DetectMxProviderOptions {
   hasMx?: boolean;
   /** Optional webmail software label discovered via HTTP probe (e.g. "Roundcube Webmail") */
   webmailHint?: string | null;
+  /** Optional mail-backend label derived from passive DNS TXT (SPF) or Autodiscover CNAME/SRV */
+  dnsBackendHint?: string | null;
   /** Optional raw input string (e.g. "https://webmail.loopia.se/roundcube") */
   rawInput?: string;
 }
 
 /**
- * Classifies a domain's MX records (+ optional target domain & webmail probe hint)
+ * Classifies a domain's MX records (+ optional target domain, passive DNS hints, & webmail probe hint)
  * into a specific, clean provider bucket.
  */
 export function detectMxProvider(
@@ -374,6 +668,7 @@ export function detectMxProvider(
     .filter(h => Boolean(h) && h !== '.' && h !== 'localhost');
 
   const cleanTarget = targetDomain ? normalizeMxHostname(targetDomain) : '';
+  const targetRoot = cleanTarget ? extractRegistrableDomain(cleanTarget) : '';
 
   // 1. Check raw URL/input path hints first if user explicitly passed a webmail URL like ".../roundcube"
   if (options?.rawInput) {
@@ -390,14 +685,33 @@ export function detectMxProvider(
   }
 
   // 2. Check MX records against the 130+ known providers (ordered by MX priority)
+  let primaryGateway: string | null = null;
   for (const ex of cleanedExchanges) {
-    const match = matchKnownProviderByHost(ex);
-    if (match) return match;
+    const match = matchKnownProviderByHost(ex, targetRoot || undefined);
+    if (!match) continue;
+    if (isEmailSecurityGateway(match)) {
+      if (!primaryGateway) primaryGateway = match;
+      // Continue inspecting lower-priority/backup MX records for the underlying Exchange/M365/Workspace host
+      continue;
+    }
+    if (primaryGateway) {
+      return formatGatewayWithBackend(primaryGateway, match);
+    }
+    return match;
+  }
+
+  // 2b. Primary MX is an email security gateway with no revealing backup MX:
+  // enrich with passive DNS backend hint (SPF / Autodiscover CNAME/SRV) when available.
+  if (primaryGateway) {
+    if (options?.dnsBackendHint && !isEmailSecurityGateway(options.dnsBackendHint)) {
+      return formatGatewayWithBackend(primaryGateway, options.dnsBackendHint);
+    }
+    return primaryGateway;
   }
 
   // 3. Check if the target domain itself is a known provider/webmail host (e.g. webmail.loopia.se, roundcube.foo.com)
   if (cleanTarget) {
-    const directMatch = matchKnownProviderByHost(cleanTarget);
+    const directMatch = matchKnownProviderByHost(cleanTarget, targetRoot || undefined);
     if (directMatch) return directMatch;
   }
 
@@ -418,10 +732,17 @@ export function detectMxProvider(
   // group automatically by that hosting provider's root domain instead of dumping into Private / Custom!
   const primaryMx = cleanedExchanges[0];
   const mxRoot = extractRegistrableDomain(primaryMx);
-  const targetRoot = cleanTarget ? extractRegistrableDomain(cleanTarget) : '';
 
   if (mxRoot && mxRoot.includes('.') && targetRoot && mxRoot !== targetRoot) {
     return formatDynamicProviderLabel(mxRoot);
+  }
+
+  // 7. Generic own-domain MX enriched with passive DNS hint (SPF / Autodiscover CNAME/SRV)
+  if (options?.dnsBackendHint) {
+    if (options.dnsBackendHint === 'Microsoft 365 (Exchange Online)') {
+      return 'Microsoft 365 / Hybrid Exchange';
+    }
+    return options.dnsBackendHint;
   }
 
   // Even when targetDomain isn't passed, if primaryMx looks like a hosted cluster domain, keep Private unless target differs
@@ -431,7 +752,7 @@ export function detectMxProvider(
     }
   }
 
-  // 7. Own-domain mailserver with explicit webmail.* hostname
+  // 8. Own-domain mailserver with explicit webmail.* hostname
   if (primaryMx.startsWith('webmail.') || cleanTarget.startsWith('webmail.')) {
     return 'Self-Hosted Webmail';
   }
@@ -490,7 +811,7 @@ export function detectWebmailFromHttp(
   if (url.includes('privateemail.com')) return 'Namecheap / PrivateEmail';
   if (url.includes('secureserver.net') || url.includes('godaddy.com')) return 'GoDaddy';
   if (url.includes('login.microsoftonline.com') || url.includes('outlook.office365.com') || url.includes('outlook.office.com')) {
-    return 'Microsoft 365';
+    return 'Microsoft 365 (Exchange Online)';
   }
   if (url.includes('accounts.google.com') || url.includes('mail.google.com')) {
     return 'Google Workspace';

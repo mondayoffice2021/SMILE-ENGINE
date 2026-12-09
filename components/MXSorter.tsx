@@ -34,6 +34,7 @@ import {
 import {
   detectMxProvider,
   getParentDomainIfSubdomain,
+  isEmailSecurityGateway,
   isGenericSelfHostedProvider
 } from '../services/mxProviderClassifier';
 import { CloudDbActionBar } from './CloudDbActionBar';
@@ -82,7 +83,14 @@ type ProviderColorStyle = { bg: string; border: string; text: string; badge: str
 const PROVIDER_COLORS: { [key: string]: ProviderColorStyle } = {
   'Google Workspace': { bg: 'bg-emerald-950/30', border: 'border-emerald-500/40', text: 'text-emerald-300', badge: 'bg-emerald-900/60 text-emerald-300 border-emerald-600/50' },
   'Microsoft 365': { bg: 'bg-blue-950/30', border: 'border-blue-500/40', text: 'text-blue-300', badge: 'bg-blue-900/60 text-blue-300 border-blue-600/50' },
+  'Microsoft 365 (Exchange Online)': { bg: 'bg-blue-950/30', border: 'border-blue-500/40', text: 'text-blue-300', badge: 'bg-blue-900/60 text-blue-300 border-blue-600/50' },
+  'Microsoft 365 / Hybrid Exchange': { bg: 'bg-blue-950/30', border: 'border-sky-500/40', text: 'text-sky-200', badge: 'bg-blue-900/60 text-sky-200 border-sky-500/50' },
+  'Microsoft 365 (US Gov / GCC High)': { bg: 'bg-indigo-950/30', border: 'border-indigo-400/40', text: 'text-indigo-200', badge: 'bg-indigo-900/60 text-indigo-200 border-indigo-500/50' },
+  'Microsoft 365 (Germany Cloud)': { bg: 'bg-blue-950/30', border: 'border-blue-400/40', text: 'text-blue-200', badge: 'bg-blue-900/60 text-blue-200 border-blue-500/50' },
+  'Microsoft 365 (China / 21Vianet)': { bg: 'bg-blue-950/30', border: 'border-blue-400/40', text: 'text-blue-200', badge: 'bg-blue-900/60 text-blue-200 border-blue-500/50' },
+  'Outlook.com / Hotmail (Consumer)': { bg: 'bg-sky-950/30', border: 'border-sky-400/40', text: 'text-sky-200', badge: 'bg-sky-900/60 text-sky-200 border-sky-500/50' },
   'Microsoft Exchange / OWA': { bg: 'bg-sky-950/30', border: 'border-sky-500/40', text: 'text-sky-300', badge: 'bg-sky-900/60 text-sky-300 border-sky-600/50' },
+  'Hosted Exchange / OWA': { bg: 'bg-cyan-950/30', border: 'border-cyan-500/40', text: 'text-cyan-200', badge: 'bg-cyan-900/60 text-cyan-200 border-cyan-600/50' },
   'Zoho Mail': { bg: 'bg-amber-950/30', border: 'border-amber-500/40', text: 'text-amber-300', badge: 'bg-amber-900/60 text-amber-300 border-amber-600/50' },
   'Loopia': { bg: 'bg-red-950/30', border: 'border-red-500/40', text: 'text-red-300', badge: 'bg-red-900/60 text-red-300 border-red-600/50' },
   'Loopia (Roundcube Webmail)': { bg: 'bg-red-950/30', border: 'border-red-500/40', text: 'text-red-300', badge: 'bg-red-900/60 text-red-300 border-red-600/50' },
@@ -135,6 +143,14 @@ function getProviderColor(provider: string): ProviderColorStyle {
   if (!provider) return DEFAULT_COLOR;
   const exact = PROVIDER_COLORS[provider];
   if (exact) return exact;
+  if (provider.startsWith('Hosted Exchange / OWA')) return PROVIDER_COLORS['Hosted Exchange / OWA'];
+  if (provider.startsWith('Microsoft Exchange / OWA')) return PROVIDER_COLORS['Microsoft Exchange / OWA'];
+  if (provider.startsWith('Microsoft 365')) return PROVIDER_COLORS['Microsoft 365 (Exchange Online)'];
+  const viaIdx = provider.indexOf(' (via ');
+  if (viaIdx > 0) {
+    const base = provider.slice(0, viaIdx);
+    if (PROVIDER_COLORS[base]) return PROVIDER_COLORS[base];
+  }
   let hash = 0;
   for (let i = 0; i < provider.length; i++) {
     hash = (hash * 31 + provider.charCodeAt(i)) >>> 0;
@@ -1039,7 +1055,11 @@ const MXSorter: React.FC<MXSorterProps> = ({
   ): string => {
     if (rawInput) {
       const rawClassified = detectMxProvider(mxRecords, domain, { hasMx, webmailHint, rawInput });
-      if (!isGenericSelfHostedProvider(rawClassified) && rawClassified !== 'No MX Record / Inactive') {
+      if (
+        !isGenericSelfHostedProvider(rawClassified) &&
+        rawClassified !== 'No MX Record / Inactive' &&
+        !(isEmailSecurityGateway(rawClassified) && serverProvider && !isEmailSecurityGateway(serverProvider))
+      ) {
         return rawClassified;
       }
     }

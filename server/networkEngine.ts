@@ -4,7 +4,10 @@ import { promisify } from 'util';
 import {
   MX_PROVIDER_PATTERNS,
   detectMxProvider,
+  detectProviderFromSpf,
+  detectProviderFromAutodiscoverHost,
   detectWebmailFromHttp,
+  isEmailSecurityGateway,
   isGenericSelfHostedProvider,
   getParentDomainIfSubdomain,
   extractRegistrableDomain,
@@ -13,6 +16,9 @@ import {
 
 const resolveMx = promisify(dns.resolveMx);
 const resolve4 = promisify(dns.resolve4);
+const resolveTxt = promisify(dns.resolveTxt);
+const resolveCname = promisify(dns.resolveCname);
+const resolveSrv = promisify(dns.resolveSrv);
 
 export interface MxCacheEntry {
   isLive: boolean;
@@ -23,6 +29,9 @@ export interface MxCacheEntry {
   provider: string;
   webmail?: string | null;
   webmailChecked?: boolean;
+  dnsBackendHint?: string | null;
+  dnsHintSource?: 'spf' | 'autodiscover' | null;
+  dnsHintChecked?: boolean;
   error?: string;
   expiresAt: number;
 }
@@ -194,10 +203,55 @@ async function resolveMxWithParentFallback(cleanDomain: string): Promise<dns.MxR
   return [];
 }
 
+/**
+ * Pure passive DNS inspection (TXT SPF + Autodiscover CNAME/SRV) to identify the
+ * underlying mail platform behind security gateways or generic own-domain MX hosts.
+ * Performs DNS lookups only (no HTTP requests) and returns only a category label.
+ */
+async function resolvePassiveDnsBackendHint(
+  cleanDomain: string
+): Promise<{ provider: string; source: 'spf' | 'autodiscover' } | null> {
+  if (!cleanDomain || !cleanDomain.includes('.') || isBlockedPrivateHost(cleanDomain)) {
+    return null;
+  }
+  const root = extractRegistrableDomain(cleanDomain) || cleanDomain;
+  const DNS_HINT_TIMEOUT_MS = 900;
+
+  const [cnameRes, srvRes, txtRes] = await Promise.allSettled([
+    withTimeout(resolveCname(`autodiscover.${root}`), DNS_HINT_TIMEOUT_MS, 'DNS CNAME timeout'),
+    withTimeout(resolveSrv(`_autodiscover._tcp.${root}`), DNS_HINT_TIMEOUT_MS, 'DNS SRV timeout'),
+    withTimeout(resolveTxt(cleanDomain), DNS_HINT_TIMEOUT_MS, 'DNS TXT timeout'),
+  ]);
+
+  if (cnameRes.status === 'fulfilled' && Array.isArray(cnameRes.value)) {
+    for (const target of cnameRes.value) {
+      const hint = detectProviderFromAutodiscoverHost(target, cleanDomain);
+      if (hint) return { provider: hint, source: 'autodiscover' };
+    }
+  }
+
+  if (srvRes.status === 'fulfilled' && Array.isArray(srvRes.value) && srvRes.value.length > 0) {
+    const sorted = [...srvRes.value].sort((a, b) => a.priority - b.priority);
+    for (const rec of sorted) {
+      const hint = detectProviderFromAutodiscoverHost(rec.name, cleanDomain);
+      if (hint) return { provider: hint, source: 'autodiscover' };
+    }
+  }
+
+  if (txtRes.status === 'fulfilled' && Array.isArray(txtRes.value)) {
+    const flatTxt = txtRes.value.map(chunks => (Array.isArray(chunks) ? chunks.join('') : String(chunks)));
+    const spfHint = detectProviderFromSpf(flatTxt, cleanDomain);
+    if (spfHint) return { provider: spfHint, source: 'spf' };
+  }
+
+  return null;
+}
+
 export async function resolveMxCached(
   domain: string,
   checkA = false,
-  detectWebmail = false
+  detectWebmail = false,
+  deepDns = false
 ): Promise<MxCacheEntry> {
   const cleanDomain = domain
     .toLowerCase()
@@ -209,12 +263,30 @@ export async function resolveMxCached(
     .trim();
   const now = Date.now();
   const cached = mxCache.get(cleanDomain);
+  const needsDeepDns = (entry: MxCacheEntry) =>
+    deepDns &&
+    !entry.dnsHintChecked &&
+    entry.hasMx &&
+    (isEmailSecurityGateway(entry.provider) || isGenericSelfHostedProvider(entry.provider));
   const needsWebmailProbe = (entry: MxCacheEntry) =>
     detectWebmail &&
     !entry.webmailChecked &&
     ((entry.hasMx && isGenericSelfHostedProvider(entry.provider)) || cleanDomain.startsWith('webmail.'));
 
   if (cached && cached.expiresAt > now && (!checkA || cached.hasMx || cached.hasA !== undefined)) {
+    if (needsDeepDns(cached)) {
+      const dnsHint = await resolvePassiveDnsBackendHint(cleanDomain);
+      cached.dnsHintChecked = true;
+      cached.dnsBackendHint = dnsHint?.provider || null;
+      cached.dnsHintSource = dnsHint?.source || null;
+      if (dnsHint) {
+        cached.provider = detectMxProvider(cached.mxRecords, cleanDomain, {
+          hasMx: cached.hasMx,
+          webmailHint: cached.webmail,
+          dnsBackendHint: dnsHint.provider,
+        });
+      }
+    }
     if (!needsWebmailProbe(cached)) {
       return cached;
     }
@@ -225,6 +297,7 @@ export async function resolveMxCached(
       cached.provider = detectMxProvider(cached.mxRecords, cleanDomain, {
         hasMx: cached.hasMx,
         webmailHint: hint,
+        dnsBackendHint: cached.dnsBackendHint,
       });
     }
     return cached;
@@ -289,6 +362,20 @@ export async function resolveMxCached(
     };
   }
 
+  if (needsDeepDns(entry)) {
+    const dnsHint = await resolvePassiveDnsBackendHint(cleanDomain);
+    entry.dnsHintChecked = true;
+    entry.dnsBackendHint = dnsHint?.provider || null;
+    entry.dnsHintSource = dnsHint?.source || null;
+    if (dnsHint) {
+      entry.provider = detectMxProvider(entry.mxRecords, cleanDomain, {
+        hasMx: entry.hasMx,
+        webmailHint: entry.webmail,
+        dnsBackendHint: dnsHint.provider,
+      });
+    }
+  }
+
   if (needsWebmailProbe(entry)) {
     const hint = await probeWebmailSoftware(cleanDomain);
     entry.webmail = hint;
@@ -297,6 +384,7 @@ export async function resolveMxCached(
       entry.provider = detectMxProvider(entry.mxRecords, cleanDomain, {
         hasMx: entry.hasMx,
         webmailHint: hint,
+        dnsBackendHint: entry.dnsBackendHint,
       });
     }
   }
