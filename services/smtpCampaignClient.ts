@@ -92,6 +92,7 @@ export interface SmtpCampaignMeta {
   cloudFileName: string;
   skipRoleBased: boolean;
   skipFreeProviders: boolean;
+  skipDeadDomains?: boolean;
   nameOrder?: NameOrderMode;
   subject: string;
   bodyMode: 'plain' | 'html';
@@ -114,6 +115,8 @@ export interface SmtpCampaignMeta {
   processedLines: number;
   duplicatesSkipped: number;
   invalidSkipped: number;
+  deadDomainsSkipped?: number;
+  botsSkipped?: number;
   filteredSkipped: number;
   sentCount: number;
   failedCount: number;
@@ -203,6 +206,7 @@ export interface CreateCampaignInput {
   autoTranslate: boolean;
   skipRoleBased: boolean;
   skipFreeProviders: boolean;
+  skipDeadDomains?: boolean;
   nameOrder?: NameOrderMode;
   headers: CampaignHeaderSettings;
   attachments?: EmailAttachment[];
@@ -344,17 +348,25 @@ export async function fetchCloudFileLeadsPreview(
     nameOrder?: NameOrderMode;
     skipRoleBased?: boolean;
     skipFreeProviders?: boolean;
+    skipDeadDomains?: boolean;
   }
 ): Promise<{
   leads: CloudRecipientRecord[];
   totalLines: number;
   truncated: boolean;
+  removedSummary?: {
+    bots: number;
+    invalid: number;
+    deadDomains: number;
+    duplicates: number;
+  };
 }> {
   const qs = new URLSearchParams();
   if (params?.limit) qs.set('limit', String(params.limit));
   if (params?.nameOrder) qs.set('nameOrder', params.nameOrder);
   if (params?.skipRoleBased) qs.set('skipRoleBased', 'true');
   if (params?.skipFreeProviders) qs.set('skipFreeProviders', 'true');
+  if (params?.skipDeadDomains === false) qs.set('skipDeadDomains', 'false');
   const query = qs.toString();
   return requestJson(`/api/cloud-files/${encodeURIComponent(fileId)}/leads-preview${query ? `?${query}` : ''}`);
 }

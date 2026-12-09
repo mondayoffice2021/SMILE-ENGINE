@@ -166,15 +166,17 @@ const FORBIDDEN_USERNAMES = new Set([
   'webmaster', 'postmaster', 'hostmaster', 'root', 'abuse', 'noc', 'security',
   'admin', 'administrator', 'helpdesk', 'mailer-daemon', 'mailerdaemon', 'daemon',
   'system', 'sysadmin', 'network', 'dns', 'server', 'ssl', 'cert', 'whois',
-  'contact-form', 'donotreply', 'do-not-reply', 'no-reply', 'noreply', 'bounce',
-  'bounces', 'bouncing', 'bounced', 'mailer', 'notification', 'notifications',
+  'contact-form', 'donotreply', 'do-not-reply', 'do_not_reply', 'no-reply', 'noreply', 'no_reply',
+  'bounce', 'bounces', 'bouncing', 'bounced', 'mailer', 'notification', 'notifications',
   'alert', 'alerts', 'newsletter', 'newsletters', 'marketing-automation',
-  'auto-confirm', 'autoconfirm', 'support-tickets', 'tickets', 'zendesk',
-  'jira', 'gitlab', 'github', 'bitbucket', 'tracking', 'spam', 'bulk',
-  'unsubscribe', 'optout', 'automatic', 'reply-to', 'null', 'devnull',
+  'auto-confirm', 'autoconfirm', 'auto-reply', 'autoreply', 'autoresponder', 'support-tickets',
+  'tickets', 'zendesk', 'jira', 'gitlab', 'github', 'bitbucket', 'tracking', 'spam', 'bulk',
+  'unsubscribe', 'optout', 'automatic', 'reply-to', 'null', 'devnull', 'void',
+  'bot', 'robot', 'crawler', 'spider', 'spamtrap', 'honeypot', 'trap', 'cron', 'webhook', 'webhooks',
   // User requested: "junk email like webmaster, user etc"
-  'user', 'users', 'username', 'user1', 'user2', 'test', 'testing', 'demo',
-  'sample', 'example', 'anonymous', 'dummy', 'fake', 'nobody', 'temp', 'placeholder'
+  'user', 'users', 'username', 'user1', 'user2', 'test', 'testing', 'testuser', 'demo',
+  'sample', 'example', 'anonymous', 'dummy', 'fake', 'fakemail', 'noemail', 'nobody', 'temp',
+  'placeholder', 'trash', 'junk', 'none'
 ]);
 
 const JUNK_USER_PATTERNS = [
@@ -196,21 +198,33 @@ const JUNK_USER_PATTERNS = [
 
 // 6. Disposable Domains
 const DISPOSABLE_DOMAINS = new Set([
-  'temp-mail.org', '10minutemail.com', 'guerrillamail.com', 'mailinator.com',
-  'sharklasers.com', 'dispostable.com', 'yopmail.com', 'throwawaymail.com',
-  'fakeinbox.com', 'trashmail.com', 'trashmail.net', 'tempmail.net',
-  'generator.email', 'crazymailing.com', 'inboxbear.com', 'emailondeck.com',
-  'burnermail.io', 'getnada.com', 'maildrop.cc', 'mohmal.com', 'getairmail.com',
-  'mytemp.email', 'tempail.com', 'trash-mail.com', 'trashinbox.com'
+  'temp-mail.org', 'tempmail.com', 'tempmail.net', '10minutemail.com', 'guerrillamail.com',
+  'guerrillamail.org', 'guerrillamail.net', 'mailinator.com', 'sharklasers.com', 'dispostable.com',
+  'yopmail.com', 'yopmail.fr', 'throwawaymail.com', 'fakeinbox.com', 'trashmail.com',
+  'trashmail.net', 'trashmail.org', 'generator.email', 'crazymailing.com', 'inboxbear.com',
+  'emailondeck.com', 'burnermail.io', 'getnada.com', 'maildrop.cc', 'mohmal.com', 'getairmail.com',
+  'mytemp.email', 'tempail.com', 'trash-mail.com', 'trashinbox.com', 'mailnesia.com', 'mintemail.com'
 ]);
 
-// 7. Common Webmail Typos (Malformed Domains)
+// 7. Common Webmail Typos & Placeholder Domains (Malformed / Fake Domains)
 const WEBMAIL_TYPOS = new Set([
-  'gamil.com', 'gmal.com', 'gmaill.com', 'gamil.co', 'gmaill.co', 'gamail.com',
-  'hotmial.com', 'hotmial.co', 'hotmaill.com', 'hotmil.com', 'hormail.com',
-  'outlok.com', 'outloo.com', 'outlock.com', 'outlok.co',
-  'yaho.com', 'yahou.com', 'yhaoo.com', 'yahooo.com', 'yhoo.com',
-  'icoud.com', 'iclud.com', 'prtonmail.com', 'prton.me'
+  'gamil.com', 'gmal.com', 'gmial.com', 'gmaul.com', 'gnail.com', 'gmaill.com', 'gamail.com',
+  'gamil.co', 'gmaill.co', 'gmal.co', 'gmail.con', 'gmail.cm', 'gmail.om', 'gmail.co',
+  'hotmial.com', 'hotmial.co', 'hotmaill.com', 'hotmil.com', 'hormail.com', 'hotmal.com',
+  'hotmai.com', 'hotmail.con',
+  'outlok.com', 'outloo.com', 'outlock.com', 'outllok.com', 'outlok.co', 'outlook.con',
+  'yaho.com', 'yahou.com', 'yhaoo.com', 'yahooo.com', 'yhoo.com', 'yahoo.con',
+  'icoud.com', 'iclud.com', 'iclould.com', 'prtonmail.com', 'prton.me', 'protonmail.con'
+]);
+
+const INVALID_PLACEHOLDER_DOMAINS = new Set([
+  'example.com', 'example.org', 'example.net', 'test.com', 'invalid.com', 'domain.com',
+  'email.com', 'yoursite.com', 'yourdomain.com', 'company.com', 'website.com', 'sample.com',
+  'localhost', 'sentry.io', 'ingest.sentry.io', 'wixpress.com', 'placeholder.com', 'none.com'
+]);
+
+const INVALID_TLDS = new Set([
+  'local', 'invalid', 'test', 'example', 'localhost', 'lan', 'home', 'internal', 'onion', 'arpa'
 ]);
 
 // Precompiled single-pass RegExes for O(1) keyword/pattern matching
@@ -231,7 +245,7 @@ const NEWS_KEYWORD_REGEX = new RegExp(`(?:${NEWS_DOMAIN_KEYWORDS.map(escapeRe).j
 
 const EMAIL_SYNTAX_REGEX = /^[a-zA-Z0-9.!#$%&'*+/=?^_`{|}~-]+@[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?(?:\.[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?)+$/;
 
-const BOT_USER_MARKER_REGEX = /(?:noreply|no-reply|no_reply|donotreply|do-not-reply|do_not_reply|newsletter|bounce|bounces|mailerdaemon|mailer-daemon|automated|auto-confirm|autoconfirm|auto-reply|autoreply|notification|notifications|unsubscribe|optout|system|sysadmin|postmaster|webmaster|hostmaster|^daemon)/i;
+const BOT_USER_MARKER_REGEX = /(?:noreply|no-reply|no_reply|donotreply|do-not-reply|do_not_reply|newsletter|bounce|bounces|mailerdaemon|mailer-daemon|automated|auto-confirm|autoconfirm|auto-reply|autoreply|autoresponder|notification|notifications|unsubscribe|optout|system|sysadmin|postmaster|webmaster|hostmaster|spamtrap|honeypot|^daemon)/i;
 const CLEAN_TARGET_BOT_REGEX = /(?:noreply|no-reply|donotreply|do-not-reply|newsletter|bounce|^daemon)/i;
 const JUNK_USER_COMBINED_REGEX = /^(?:image|part|attachment|frame|thumb|clip|img|file|document|scan|button|icon|logo|asset)\d+/i;
 
@@ -427,12 +441,26 @@ export function classifyBusinessEmail(
   const user = trimmed.slice(0, atIdx).trim().toLowerCase();
   const domain = trimmed.slice(atIdx + 1).trim().toLowerCase();
 
-  if (!user || !domain) {
-    return { isBusiness: false, category: 'invalid', reason: 'Empty username or domain' };
+  if (!user || !domain || trimmed.length > 254 || user.length > 64) {
+    return { isBusiness: false, category: 'invalid', reason: 'Empty or oversized email address' };
+  }
+
+  if (user.startsWith('.') || user.endsWith('.') || user.includes('..') || domain.includes('..')) {
+    return { isBusiness: false, category: 'invalid', reason: 'Malformed dots in email address' };
   }
 
   if (!domain.includes('.') || domain.startsWith('.') || domain.endsWith('.')) {
     return { isBusiness: false, category: 'invalid', reason: 'Invalid or missing domain TLD' };
+  }
+
+  const domainLabels = domain.split('.');
+  const lastTld = domainLabels[domainLabels.length - 1] || '';
+  if (
+    INVALID_TLDS.has(lastTld) ||
+    INVALID_PLACEHOLDER_DOMAINS.has(domain) ||
+    (!/^xn--[a-z0-9-]+$/i.test(lastTld) && !/^[a-z]{2,24}$/i.test(lastTld))
+  ) {
+    return { isBusiness: false, category: 'invalid', reason: `Invalid or placeholder domain (@${domain})` };
   }
 
   if (!EMAIL_SYNTAX_REGEX.test(trimmed)) {
@@ -1472,4 +1500,91 @@ export async function cleanAndDeduplicateTargetsAsync(
     counts
   };
 }
+
+export interface OutreachValidationResult {
+  valid: boolean;
+  reasonCategory?: 'wrong_syntax' | 'typo_domain' | 'disposable' | 'placeholder' | 'bot';
+  reason?: string;
+}
+
+/**
+ * Validates whether an email is suitable for campaign outreach (allows commercial role mailboxes like
+ * info@/sales@/office@ and optionally public webmail, while rejecting wrong syntax, typo domains,
+ * disposable/placeholder domains, and automated bot/daemon/hash/trace usernames).
+ */
+export function validateEmailForOutreach(rawEmail: string): OutreachValidationResult {
+  const email = (rawEmail || '').toLowerCase().trim();
+  if (!email || email.length > 254) {
+    return { valid: false, reasonCategory: 'wrong_syntax', reason: 'Empty or oversized email' };
+  }
+
+  const atIdx = email.indexOf('@');
+  if (atIdx <= 0 || email.indexOf('@', atIdx + 1) !== -1) {
+    return { valid: false, reasonCategory: 'wrong_syntax', reason: 'Malformed @ symbol' };
+  }
+
+  const user = email.slice(0, atIdx).trim();
+  const domain = email.slice(atIdx + 1).trim();
+
+  if (!user || !domain || user.length > 64) {
+    return { valid: false, reasonCategory: 'wrong_syntax', reason: 'Missing username or domain' };
+  }
+  if (user.startsWith('.') || user.endsWith('.') || user.includes('..') || domain.includes('..')) {
+    return { valid: false, reasonCategory: 'wrong_syntax', reason: 'Invalid consecutive or edge dots' };
+  }
+  if (!EMAIL_SYNTAX_REGEX.test(email)) {
+    return { valid: false, reasonCategory: 'wrong_syntax', reason: 'Invalid email characters' };
+  }
+
+  const labels = domain.split('.');
+  const lastTld = labels[labels.length - 1] || '';
+  if (labels.length < 2 || (!/^xn--[a-z0-9-]+$/i.test(lastTld) && !/^[a-z]{2,24}$/i.test(lastTld))) {
+    return { valid: false, reasonCategory: 'wrong_syntax', reason: 'Invalid domain extension' };
+  }
+  if (INVALID_TLDS.has(lastTld) || INVALID_PLACEHOLDER_DOMAINS.has(domain)) {
+    return { valid: false, reasonCategory: 'placeholder', reason: `Placeholder or non-routable domain (@${domain})` };
+  }
+  if (WEBMAIL_TYPOS.has(domain)) {
+    return { valid: false, reasonCategory: 'typo_domain', reason: `Misspelled domain (@${domain})` };
+  }
+  if (DISPOSABLE_DOMAINS.has(domain)) {
+    return { valid: false, reasonCategory: 'disposable', reason: `Disposable throwaway domain (@${domain})` };
+  }
+
+  // Bot / trace / automated address detection
+  if (URL_ENCODED_REGEX.test(user) || URL_ENCODED_REGEX.test(domain)) {
+    return { valid: false, reasonCategory: 'bot', reason: 'URL-encoded scraping artifact' };
+  }
+  if (isTicketingOrAutomatedDomain(domain)) {
+    return { valid: false, reasonCategory: 'bot', reason: `Automated ticketing/notification domain (@${domain})` };
+  }
+  if (MIGRATION_SCRIPT_USER_REGEX.test(user) || UUID_USER_REGEX.test(user)) {
+    return { valid: false, reasonCategory: 'bot', reason: 'Automated script/UUID token' };
+  }
+  if (MAIL_TRACE_SOFTWARE_REGEX.test(user) || UNIX_EPOCH_SEGMENT_REGEX.test(user) || MULTI_NUMERIC_TRACE_REGEX.test(user)) {
+    return { valid: false, reasonCategory: 'bot', reason: 'Mail trace or server log identifier' };
+  }
+
+  if (!isProtectedBusinessUser(user)) {
+    if (
+      FORBIDDEN_USERNAMES.has(user) ||
+      BOT_USER_MARKER_REGEX.test(user) ||
+      JUNK_USER_COMBINED_REGEX.test(user) ||
+      FILE_EXT_USER_REGEX.test(user) ||
+      DUMMY_ACCOUNT_REGEX.test(user) ||
+      PURE_NUMERIC_REGEX.test(user) ||
+      HEX_HASH_1.test(user) ||
+      HEX_HASH_2.test(user)
+    ) {
+      return { valid: false, reasonCategory: 'bot', reason: `Automated bot or system username (${user}@)` };
+    }
+    const segs = user.split(/[._-]/).filter(Boolean);
+    if (segs.some((s) => s === 'bot' || s === 'robot' || s === 'noreply' || s === 'donotreply' || s === 'daemon')) {
+      return { valid: false, reasonCategory: 'bot', reason: `Automated bot token (${user}@)` };
+    }
+  }
+
+  return { valid: true };
+}
+
 

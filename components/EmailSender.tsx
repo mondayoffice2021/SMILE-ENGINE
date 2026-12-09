@@ -48,6 +48,8 @@ import {
 } from '../services/nameParser';
 import { extractNormalizedEmailsFromText } from '../services/emailSanitizer';
 import { detectCountryAndLanguage } from '../services/countryLanguageDetector';
+import { classifyCountryOffline } from '../services/offlineClassifier';
+import { validateEmailForOutreach } from '../services/businessEmailFilter';
 import { safeFetchJson, safeJsonParse } from '../services/safeFetch';
 import {
   uploadToCloudFiles,
@@ -256,6 +258,7 @@ export const EmailSender: React.FC<EmailSenderProps> = ({
   const [pasteText, setPasteText] = useState<string>('');
   const [skipRoleBased, setSkipRoleBased] = useState<boolean>(false);
   const [skipFreeProviders, setSkipFreeProviders] = useState<boolean>(false);
+  const [skipDeadDomains, setSkipDeadDomains] = useState<boolean>(true);
   const [nameOrder, setNameOrder] = useState<NameOrderMode>(() => {
     const saved = localStorage.getItem('smtp_name_order');
     return saved === 'first_last' || saved === 'last_first' ? saved : 'auto';
@@ -353,6 +356,12 @@ export const EmailSender: React.FC<EmailSenderProps> = ({
   // Uploaded leads lightweight preview table state (Step 1 & Step 2)
   const [uploadedCloudLeads, setUploadedCloudLeads] = useState<CloudRecipientRecord[]>([]);
   const [uploadedCloudLeadsTruncated, setUploadedCloudLeadsTruncated] = useState<boolean>(false);
+  const [cloudLeadsRemovedSummary, setCloudLeadsRemovedSummary] = useState<{
+    bots: number;
+    invalid: number;
+    deadDomains: number;
+    duplicates: number;
+  } | null>(null);
   const [loadingCloudLeads, setLoadingCloudLeads] = useState<boolean>(false);
   const [uploadedLeadsSearch, setUploadedLeadsSearch] = useState<string>('');
   const singleLeadTranslationCacheRef = useRef<Map<string, RecipientPreviewResponse>>(new Map());
@@ -547,6 +556,7 @@ export const EmailSender: React.FC<EmailSenderProps> = ({
     if (!selectedCloudFile?.id) {
       setUploadedCloudLeads([]);
       setUploadedCloudLeadsTruncated(false);
+      setCloudLeadsRemovedSummary(null);
       return;
     }
     let cancelled = false;
@@ -556,16 +566,19 @@ export const EmailSender: React.FC<EmailSenderProps> = ({
       nameOrder,
       skipRoleBased,
       skipFreeProviders,
+      skipDeadDomains,
     })
       .then((res) => {
         if (cancelled) return;
         setUploadedCloudLeads(res.leads || []);
         setUploadedCloudLeadsTruncated(Boolean(res.truncated));
+        setCloudLeadsRemovedSummary(res.removedSummary || null);
       })
       .catch(() => {
         if (!cancelled) {
           setUploadedCloudLeads([]);
           setUploadedCloudLeadsTruncated(false);
+          setCloudLeadsRemovedSummary(null);
         }
       })
       .finally(() => {
@@ -574,7 +587,7 @@ export const EmailSender: React.FC<EmailSenderProps> = ({
     return () => {
       cancelled = true;
     };
-  }, [selectedCloudFile?.id, nameOrder, skipRoleBased, skipFreeProviders]);
+  }, [selectedCloudFile?.id, nameOrder, skipRoleBased, skipFreeProviders, skipDeadDomains]);
 
   // Lightweight browser preview parser for Paste Emails mode (capped at 80 rows)
   const pastedPreviewLeads = useMemo<CloudRecipientRecord[]>(() => {
@@ -604,6 +617,7 @@ export const EmailSender: React.FC<EmailSenderProps> = ({
 
       for (const em of found) {
         const emailLower = em.toLowerCase().trim();
+        if (!validateEmailForOutreach(emailLower).valid) continue;
         if (seen.has(emailLower)) continue;
         seen.add(emailLower);
         const domain = emailLower.split('@')[1] || '';
@@ -611,7 +625,21 @@ export const EmailSender: React.FC<EmailSenderProps> = ({
         if (skipFreeProviders && FREE_WEBMAIL_DOMAINS_SET.has(domain)) continue;
 
         const parsed = parseNameFromEmail(emailLower, rawName || undefined, nameOrder);
-        const langInfo = detectCountryAndLanguage(emailLower, rawCountry || undefined);
+        let langInfo = detectCountryAndLanguage(emailLower, rawCountry || undefined);
+        if (langInfo.country === 'International' && !rawCountry) {
+          try {
+            const offlineCountry = classifyCountryOffline(emailLower);
+            if (
+              offlineCountry &&
+              offlineCountry !== 'Global / International' &&
+              offlineCountry !== 'International' &&
+              offlineCountry !== 'Unknown' &&
+              offlineCountry !== 'N/A'
+            ) {
+              langInfo = detectCountryAndLanguage(emailLower, offlineCountry);
+            }
+          } catch {}
+        }
         const role = isRoleBasedEmail(emailLower)
           ? (() => {
               const tok = (emailLower.split('@')[0] || '').replace(/\d+$/g, '').split(/[._\-+]+/).find(Boolean);
@@ -1223,6 +1251,7 @@ export const EmailSender: React.FC<EmailSenderProps> = ({
         autoTranslate,
         skipRoleBased,
         skipFreeProviders,
+        skipDeadDomains,
         nameOrder,
         headers,
         attachments,
@@ -2071,18 +2100,44 @@ export const EmailSender: React.FC<EmailSenderProps> = ({
           {(selectedCloudFile || uploadedPreviewLeads.length > 0) && (
             <div className="border border-slate-800 rounded-xl overflow-hidden bg-slate-950/60">
               <div className="px-4 py-2.5 border-b border-slate-800 flex flex-col sm:flex-row sm:items-center justify-between gap-2">
-                <div className="flex items-center gap-2 text-xs text-slate-300 tabular-nums">
+                <div className="flex flex-wrap items-center gap-2 text-xs text-slate-300 tabular-nums">
                   <span className="font-medium text-white">Uploaded leads</span>
                   <span className="text-slate-600" aria-hidden="true">·</span>
                   <span className="text-slate-400">
                     {loadingCloudLeads
-                      ? 'Reading preview…'
+                      ? 'Reading & verifying preview…'
                       : `${filteredUploadedPreviewLeads.length.toLocaleString()} shown${
                           uploadedCloudLeadsTruncated && selectedCloudFile
                             ? ` of ${selectedCloudFile.totalLines.toLocaleString()} lines`
                             : ''
                         }`}
                   </span>
+                  {!loadingCloudLeads &&
+                    selectedCloudFile &&
+                    cloudLeadsRemovedSummary &&
+                    (cloudLeadsRemovedSummary.bots > 0 ||
+                      cloudLeadsRemovedSummary.deadDomains > 0 ||
+                      cloudLeadsRemovedSummary.invalid > 0) && (
+                      <>
+                        <span className="text-slate-600" aria-hidden="true">·</span>
+                        <span className="text-slate-500">
+                          Excluded{' '}
+                          {[
+                            cloudLeadsRemovedSummary.deadDomains > 0
+                              ? `${cloudLeadsRemovedSummary.deadDomains} dead domain`
+                              : '',
+                            cloudLeadsRemovedSummary.bots > 0
+                              ? `${cloudLeadsRemovedSummary.bots} bot`
+                              : '',
+                            cloudLeadsRemovedSummary.invalid > 0
+                              ? `${cloudLeadsRemovedSummary.invalid} invalid`
+                              : '',
+                          ]
+                            .filter(Boolean)
+                            .join(', ')}
+                        </span>
+                      </>
+                    )}
                 </div>
                 <div className="relative sm:w-64">
                   <Search className="w-3.5 h-3.5 text-slate-500 absolute left-2.5 top-1/2 -translate-y-1/2" />
@@ -2210,7 +2265,16 @@ export const EmailSender: React.FC<EmailSenderProps> = ({
               </div>
             </div>
 
-            <div className="flex flex-col sm:flex-row gap-4 sm:items-center text-sm text-slate-300">
+            <div className="flex flex-wrap gap-4 items-center text-sm text-slate-300">
+              <label className="inline-flex items-center gap-2 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={skipDeadDomains}
+                  onChange={(e) => setSkipDeadDomains(e.target.checked)}
+                  className="w-4 h-4 rounded border-slate-700 bg-slate-950 text-blue-600 focus:ring-blue-500"
+                />
+                <span>Skip dead domains (verify live DNS MX)</span>
+              </label>
               <label className="inline-flex items-center gap-2 cursor-pointer">
                 <input
                   type="checkbox"
@@ -2218,7 +2282,7 @@ export const EmailSender: React.FC<EmailSenderProps> = ({
                   onChange={(e) => setSkipRoleBased(e.target.checked)}
                   className="w-4 h-4 rounded border-slate-700 bg-slate-950 text-blue-600 focus:ring-blue-500"
                 />
-                <span>Skip generic role addresses (info@, support@, noreply@)</span>
+                <span>Skip generic role addresses (info@, support@, sales@)</span>
               </label>
               <label className="inline-flex items-center gap-2 cursor-pointer">
                 <input
@@ -2233,9 +2297,9 @@ export const EmailSender: React.FC<EmailSenderProps> = ({
           </div>
 
           {/* Step Footer */}
-          <div className="pt-4 border-t border-slate-800 flex items-center justify-between">
+          <div className="pt-4 border-t border-slate-800 flex items-center justify-between gap-4">
             <span className="text-xs text-slate-500">
-              Duplicates, broken brackets (&lt;&gt;), and U003 prefixes are cleaned automatically.
+              Duplicates, bot usernames (noreply, mailer-daemon), dead domains, and wrong/typo emails are filtered automatically.
             </span>
             <button
               type="button"
@@ -3457,10 +3521,21 @@ export const EmailSender: React.FC<EmailSenderProps> = ({
                         {activeCampaign.duplicatesSkipped.toLocaleString()} duplicates removed
                         <span className="mx-1.5 text-slate-600">·</span>
                         {activeCampaign.invalidSkipped.toLocaleString()} invalid skipped
-                        {activeCampaign.filteredSkipped > 0 && (
+                        {(activeCampaign.deadDomainsSkipped || 0) > 0 && (
+                          <>
+                            {' '}({activeCampaign.deadDomainsSkipped!.toLocaleString()} dead domain)
+                          </>
+                        )}
+                        {(activeCampaign.botsSkipped || 0) > 0 && (
                           <>
                             <span className="mx-1.5 text-slate-600">·</span>
-                            {activeCampaign.filteredSkipped.toLocaleString()} filtered out
+                            {activeCampaign.botsSkipped!.toLocaleString()} bots blocked
+                          </>
+                        )}
+                        {activeCampaign.filteredSkipped > (activeCampaign.botsSkipped || 0) && (
+                          <>
+                            <span className="mx-1.5 text-slate-600">·</span>
+                            {(activeCampaign.filteredSkipped - (activeCampaign.botsSkipped || 0)).toLocaleString()} filtered out
                           </>
                         )}
                       </>

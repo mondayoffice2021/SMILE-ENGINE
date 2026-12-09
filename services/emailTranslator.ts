@@ -1,8 +1,10 @@
+import { getLanguageForCountry } from './countryLanguageDetector';
+
 /**
  * Automated Country-Specific Email Translation Engine
  * 
  * Translates email subject and body into the formal business tone of the target country
- * (e.g. English -> German for German enterprises, English -> French for French organizations),
+ * (e.g. English -> German for German enterprises, English -> French for French/Moroccan organizations),
  * while keeping all HTML formatting, CSS styling, and {{template_variables}}
  * (like {{first_name}}, {{last_name}}, {{company}}, {{phone}}, {{country}}, {{unsubscribe_url}}) intact.
  */
@@ -499,14 +501,17 @@ const LANGUAGE_CODE_MAP: Record<string, string> = {
   'deutsch': 'de',
   'french': 'fr',
   'français': 'fr',
+  'francais': 'fr',
   'spanish': 'es',
   'español': 'es',
+  'espanol': 'es',
   'italian': 'it',
   'italiano': 'it',
   'dutch': 'nl',
   'nederlands': 'nl',
   'portuguese': 'pt',
   'português': 'pt',
+  'portugues': 'pt',
   'polish': 'pl',
   'polski': 'pl',
   'swedish': 'sv',
@@ -517,34 +522,96 @@ const LANGUAGE_CODE_MAP: Record<string, string> = {
   'dansk': 'da',
   'finnish': 'fi',
   'suomi': 'fi',
+  'icelandic': 'is',
+  'íslenska': 'is',
   'russian': 'ru',
   'ukrainian': 'uk',
+  'belarusian': 'be',
   'japanese': 'ja',
   'chinese': 'zh-CN',
+  'mandarin': 'zh-CN',
   'korean': 'ko',
   'arabic': 'ar',
   'turkish': 'tr',
+  'türkçe': 'tr',
   'czech': 'cs',
   'greek': 'el',
   'hungarian': 'hu',
   'romanian': 'ro',
   'bulgarian': 'bg',
   'slovak': 'sk',
+  'croatian': 'hr',
+  'serbian': 'sr',
+  'slovenian': 'sl',
+  'bosnian': 'bs',
+  'macedonian': 'mk',
+  'albanian': 'sq',
+  'estonian': 'et',
+  'latvian': 'lv',
+  'lithuanian': 'lt',
+  'georgian': 'ka',
+  'armenian': 'hy',
+  'azerbaijani': 'az',
+  'kazakh': 'kk',
+  'uzbek': 'uz',
+  'tajik': 'tg',
+  'turkmen': 'tk',
+  'catalan': 'ca',
+  'maltese': 'mt',
   'vietnamese': 'vi',
   'thai': 'th',
   'indonesian': 'id',
+  'malay': 'ms',
+  'bahasa melayu': 'ms',
+  'persian': 'fa',
+  'farsi': 'fa',
+  'urdu': 'ur',
+  'bengali': 'bn',
+  'sinhala': 'si',
+  'nepali': 'ne',
+  'khmer': 'km',
+  'lao': 'lo',
+  'burmese': 'my',
+  'mongolian': 'mn',
+  'amharic': 'am',
+  'somali': 'so',
+  'swahili': 'sw',
+  'afrikaans': 'af',
+  'filipino': 'tl',
+  'tagalog': 'tl',
   'hebrew': 'he',
   'hindi': 'hi',
   'english': 'en'
 };
 
+const VALID_ISO_CODES = new Set(Object.values(LANGUAGE_CODE_MAP).map((c) => c.toLowerCase()));
+
 export function getLanguageCode(langOrCountry: string): string {
   if (!langOrCountry) return 'en';
   const norm = langOrCountry.toLowerCase().trim();
   if (LANGUAGE_CODE_MAP[norm]) return LANGUAGE_CODE_MAP[norm];
-  for (const [key, code] of Object.entries(LANGUAGE_CODE_MAP)) {
-    if (norm.includes(key) || key.includes(norm)) return code;
+
+  // If caller passed a raw ISO language code like "fr", "hr", "ar", "zh-cn"
+  if (VALID_ISO_CODES.has(norm)) {
+    return norm === 'zh-cn' ? 'zh-CN' : norm;
   }
+
+  // Whole-word match against known language names (prevents substring false positives like "ar" in "hungarian")
+  for (const [key, code] of Object.entries(LANGUAGE_CODE_MAP)) {
+    if (key.length < 3) continue;
+    const escaped = key.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    if (new RegExp(`(?:^|\\b)${escaped}(?:\\b|$)`, 'i').test(norm)) {
+      return code;
+    }
+  }
+
+  // Fallback: if input is a country name (e.g. "Morocco"), resolve its business language
+  const mappedLang = getLanguageForCountry(langOrCountry);
+  if (mappedLang) {
+    const code = LANGUAGE_CODE_MAP[mappedLang.toLowerCase()];
+    if (code) return code;
+  }
+
   return 'en';
 }
 
@@ -589,13 +656,18 @@ async function translateTextWithTokens(text: string, targetLangCode: string, tar
 
   // --- TIER 1: Google GTX Neural Translation ---
   try {
-    const gtxUrl = `https://translate.googleapis.com/translate_a/single?client=gtx&sl=auto&tl=${targetLangCode}&dt=t&q=${encodeURIComponent(protectedWithTags)}`;
+    const usePost = protectedWithTags.length > 1500;
+    const gtxBase = `https://translate.googleapis.com/translate_a/single?client=gtx&sl=auto&tl=${encodeURIComponent(targetLangCode)}&dt=t`;
+    const gtxUrl = usePost ? gtxBase : `${gtxBase}&q=${encodeURIComponent(protectedWithTags)}`;
     const res = await fetch(gtxUrl, {
+      method: usePost ? 'POST' : 'GET',
       headers: {
         'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36',
-        'Accept': 'application/json, text/plain, */*'
+        'Accept': 'application/json, text/plain, */*',
+        ...(usePost ? { 'Content-Type': 'application/x-www-form-urlencoded;charset=UTF-8' } : {})
       },
-      signal: AbortSignal.timeout(4500)
+      ...(usePost ? { body: new URLSearchParams({ q: protectedWithTags }).toString() } : {}),
+      signal: AbortSignal.timeout(5500)
     });
 
     if (res.ok) {
@@ -689,8 +761,16 @@ function cacheEmailTranslation(key: string, value: TranslationResult): void {
 export async function translateEmailContent(req: TranslationRequest): Promise<TranslationResult> {
   const { subject, body, targetLanguage, targetCountry } = req;
 
-  // If already English or target is English, return original
-  if (!targetLanguage || targetLanguage.toLowerCase() === 'english') {
+  let effectiveLanguage = (targetLanguage || '').trim();
+  if ((!effectiveLanguage || effectiveLanguage.toLowerCase() === 'english') && targetCountry) {
+    const countryLang = getLanguageForCountry(targetCountry);
+    if (countryLang && countryLang.toLowerCase() !== 'english') {
+      effectiveLanguage = countryLang;
+    }
+  }
+
+  // If already English or target resolves to English, return original
+  if (!effectiveLanguage || effectiveLanguage.toLowerCase() === 'english') {
     return {
       success: true,
       translatedSubject: subject,
@@ -701,19 +781,19 @@ export async function translateEmailContent(req: TranslationRequest): Promise<Tr
     };
   }
 
-  const fullCacheKey = `${targetLanguage.trim().toLowerCase()}::${(targetCountry || '').trim().toLowerCase()}::${subject}:::${body}`;
+  const fullCacheKey = `${effectiveLanguage.toLowerCase()}::${(targetCountry || '').trim().toLowerCase()}::${subject}:::${body}`;
   const cached = EMAIL_TRANSLATION_CACHE.get(fullCacheKey);
   if (cached) {
     return cached;
   }
 
   // 1. Keyless Multilingual Translation Cascade (GTX -> Lingva -> MyMemory -> Offline Dictionary)
-  const langCode = getLanguageCode(targetLanguage || targetCountry || '');
+  const langCode = getLanguageCode(effectiveLanguage || targetCountry || '');
   if (langCode && langCode !== 'en') {
     try {
       const [translatedSubj, translatedBody] = await Promise.all([
-        subject ? translateTextWithTokens(subject, langCode, targetLanguage) : Promise.resolve(subject),
-        body ? translateTextWithTokens(body, langCode, targetLanguage) : Promise.resolve(body)
+        subject ? translateTextWithTokens(subject, langCode, effectiveLanguage) : Promise.resolve(subject),
+        body ? translateTextWithTokens(body, langCode, effectiveLanguage) : Promise.resolve(body)
       ]);
 
       if (translatedSubj || translatedBody) {
@@ -721,9 +801,9 @@ export async function translateEmailContent(req: TranslationRequest): Promise<Tr
           success: true,
           translatedSubject: translatedSubj || subject,
           translatedBody: translatedBody || body,
-          targetLanguage,
+          targetLanguage: effectiveLanguage,
           targetCountry,
-          note: `Automated ${targetLanguage} localization applied.`
+          note: `Automated ${effectiveLanguage} localization applied.`
         };
         cacheEmailTranslation(fullCacheKey, out);
         return out;
@@ -734,14 +814,14 @@ export async function translateEmailContent(req: TranslationRequest): Promise<Tr
   }
 
   // 2. Built-in offline rule-based multilingual B2B profile fallback
-  const ruleResult = translateWithLanguageProfile(subject, body, targetLanguage, targetCountry);
+  const ruleResult = translateWithLanguageProfile(subject, body, effectiveLanguage, targetCountry);
   const out: TranslationResult = {
     success: true,
     translatedSubject: ruleResult.subject,
     translatedBody: ruleResult.body,
-    targetLanguage,
+    targetLanguage: effectiveLanguage,
     targetCountry,
-    note: `Built-in offline ${targetLanguage} business profile applied.`
+    note: `Built-in offline ${effectiveLanguage} business profile applied.`
   };
   cacheEmailTranslation(fullCacheKey, out);
   return out;

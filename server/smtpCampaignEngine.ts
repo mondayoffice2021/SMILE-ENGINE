@@ -17,9 +17,89 @@ import {
 } from '../services/nameParser';
 import { detectCountryAndLanguage } from '../services/countryLanguageDetector';
 import { classifyCountryOffline } from '../services/offlineClassifier';
+import { detectCountryFromPhone, type DomainCountryResolution } from '../services/countryDetector';
+import { resolveDomainDeeply, getCachedDomainCountry } from '../services/deepCountryResolver';
 import { translateEmailContent } from '../services/emailTranslator';
 import { substituteTemplateVariables } from '../services/emailDeliverabilityService';
 import { evaluateGMergeTemplate } from '../services/gmergeEngine';
+import { validateEmailForOutreach } from '../services/businessEmailFilter';
+import { resolveMxCached, runWithConcurrency } from './networkEngine';
+
+function applyResolvedDomainResult(
+  emailLower: string,
+  resolved: DomainCountryResolution | null
+): { country: string; language: string } | null {
+  if (!resolved) return null;
+  if (resolved.country && resolved.country !== 'Unknown' && resolved.country !== 'International') {
+    const info = detectCountryAndLanguage(emailLower, resolved.country);
+    if (info.language && info.language.toLowerCase() !== 'english') {
+      return { country: info.country || resolved.country, language: info.language };
+    }
+    if (resolved.detectedLanguage && resolved.detectedLanguage.toLowerCase() !== 'english') {
+      return { country: info.country || resolved.country, language: resolved.detectedLanguage };
+    }
+    return { country: info.country || resolved.country, language: info.language || 'English' };
+  }
+  if (resolved.detectedLanguage && resolved.detectedLanguage.toLowerCase() !== 'english') {
+    return { country: 'International', language: resolved.detectedLanguage };
+  }
+  return null;
+}
+
+function resolveLeadCountryLanguageOffline(
+  emailLower: string,
+  rawCountry?: string,
+  rawPhone?: string
+): { country: string; language: string } {
+  const cleanHint =
+    rawCountry &&
+    rawCountry !== 'N/A' &&
+    rawCountry !== 'International' &&
+    rawCountry !== 'Global / International' &&
+    rawCountry !== 'Unknown'
+      ? rawCountry.trim()
+      : '';
+
+  let langInfo = detectCountryAndLanguage(emailLower, cleanHint || undefined);
+
+  if (langInfo.country === 'International' && !cleanHint && rawPhone) {
+    const phoneCountry = detectCountryFromPhone(rawPhone);
+    if (phoneCountry) {
+      langInfo = detectCountryAndLanguage(emailLower, phoneCountry);
+    }
+  }
+
+  if (langInfo.country === 'International' && !cleanHint) {
+    try {
+      const offlineCountry = classifyCountryOffline(emailLower);
+      if (
+        offlineCountry &&
+        offlineCountry !== 'Global / International' &&
+        offlineCountry !== 'International' &&
+        offlineCountry !== 'Unknown' &&
+        offlineCountry !== 'N/A'
+      ) {
+        langInfo = detectCountryAndLanguage(emailLower, offlineCountry);
+      }
+    } catch {
+      // Keep default
+    }
+  }
+
+  if (langInfo.country === 'International' && !cleanHint) {
+    const domain = emailLower.split('@')[1] || '';
+    if (domain && !FREE_WEBMAIL_DOMAINS_SET.has(domain)) {
+      const cached = getCachedDomainCountry(domain);
+      const mapped = applyResolvedDomainResult(emailLower, cached);
+      if (mapped) return mapped;
+    }
+  }
+
+  return {
+    country: langInfo.country || 'International',
+    language: langInfo.language || 'English',
+  };
+}
 
 const DATA_DIR = path.join(process.cwd(), 'data');
 const CAMPAIGNS_DIR = path.resolve(DATA_DIR, 'smtp_campaigns');
@@ -142,6 +222,7 @@ export interface SmtpCampaignMeta {
   // Filtering & parsing options
   skipRoleBased: boolean;
   skipFreeProviders: boolean;
+  skipDeadDomains?: boolean;
   nameOrder: NameOrderMode;
 
   // Master email content
@@ -173,6 +254,8 @@ export interface SmtpCampaignMeta {
   duplicatesSkipped: number;
   invalidSkipped: number;
   filteredSkipped: number;
+  deadDomainsSkipped?: number;
+  botsSkipped?: number;
   sentCount: number;
   failedCount: number;
   pendingCount: number;
@@ -742,6 +825,8 @@ async function runCampaignProcessing(campaignId: string): Promise<void> {
     meta.duplicatesSkipped = 0;
     meta.invalidSkipped = 0;
     meta.filteredSkipped = 0;
+    meta.deadDomainsSkipped = 0;
+    meta.botsSkipped = 0;
     meta.sentCount = 0;
     meta.failedCount = 0;
     meta.pendingCount = 0;
@@ -857,11 +942,14 @@ async function runCampaignProcessing(campaignId: string): Promise<void> {
 
       for (const em of foundEmails) {
         const emailLower = em.toLowerCase().trim();
-        if (
-          emailLower.length > 254 ||
-          !/^[a-z0-9._%+-]+@[a-z0-9.-]+\.[a-z]{2,}$/.test(emailLower)
-        ) {
-          meta.invalidSkipped++;
+        const validation = validateEmailForOutreach(emailLower);
+        if (!validation.valid) {
+          if (validation.reasonCategory === 'bot') {
+            meta.botsSkipped = (meta.botsSkipped || 0) + 1;
+            meta.filteredSkipped++;
+          } else {
+            meta.invalidSkipped++;
+          }
           continue;
         }
         if (seen.has(emailLower)) {
@@ -891,27 +979,12 @@ async function runCampaignProcessing(campaignId: string): Promise<void> {
         const company = rawCompany || generateCompanyFromDomain(emailLower);
         const role = deriveLeadRoleLabel(emailLower, rawRole);
 
-        // Detect country & language (explicit country hint -> ccTLD/domain map -> offline domain classifier)
-        let langInfo = detectCountryAndLanguage(emailLower, rawCountry || undefined);
-        if (langInfo.country === 'International' && !rawCountry) {
-          try {
-            const offlineCountry = classifyCountryOffline(emailLower);
-            if (
-              offlineCountry &&
-              offlineCountry !== 'Global / International' &&
-              offlineCountry !== 'International' &&
-              offlineCountry !== 'Unknown' &&
-              offlineCountry !== 'N/A'
-            ) {
-              langInfo = detectCountryAndLanguage(emailLower, offlineCountry);
-            }
-          } catch {
-            // Keep default English
-          }
-        }
-
-        const assignedLang = langInfo.language || 'English';
-        const assignedCountry = langInfo.country || 'International';
+        // Detect country & language (explicit country -> phone dialing code -> ccTLD/corporate/keyword -> live cache)
+        const { country: assignedCountry, language: assignedLang } = resolveLeadCountryLanguageOffline(
+          emailLower,
+          rawCountry || undefined,
+          rawPhone || undefined
+        );
 
         recipients.push({
           idx: recipients.length,
@@ -960,6 +1033,147 @@ async function runCampaignProcessing(campaignId: string): Promise<void> {
       saveMeta(meta);
       emitUpdate(meta, true);
       return;
+    }
+
+    // Phase 1.25: Live DNS MX verification to drop dead domains before web scraping & translation
+    if (meta.skipDeadDomains !== false && recipients.length > 0 && !ctrl.shouldStop) {
+      const uniqueVerifyDomains = Array.from(
+        new Set(
+          recipients
+            .map((r) => (r.email.split('@')[1] || '').toLowerCase())
+            .filter((d) => d && !FREE_WEBMAIL_DOMAINS_SET.has(d))
+        )
+      ).slice(0, 1500);
+
+      if (uniqueVerifyDomains.length > 0) {
+        meta.statusText = `Verifying DNS MX records for ${uniqueVerifyDomains.length.toLocaleString()} domain(s)...`;
+        emitUpdate(meta);
+
+        const deadDomains = new Set<string>();
+        const verifyDeadline = Date.now() + 20000;
+
+        await runWithConcurrency(uniqueVerifyDomains, 50, async (dom) => {
+          if (ctrl.shouldStop || Date.now() > verifyDeadline) return;
+          try {
+            const mxRes = await resolveMxCached(dom, true);
+            const errLower = String(mxRes.error || '').toLowerCase();
+            if (!mxRes.hasMx && !errLower.includes('timeout')) {
+              deadDomains.add(dom);
+            }
+          } catch {
+            // Keep domain on transient lookup exception
+          }
+        });
+
+        if (deadDomains.size > 0) {
+          let writeIdx = 0;
+          let droppedCount = 0;
+          languageCounts.clear();
+          for (let i = 0; i < recipients.length; i++) {
+            const rec = recipients[i];
+            const dom = (rec.email.split('@')[1] || '').toLowerCase();
+            if (deadDomains.has(dom)) {
+              droppedCount++;
+              continue;
+            }
+            rec.idx = writeIdx;
+            recipients[writeIdx++] = rec;
+            languageCounts.set(rec.language, (languageCounts.get(rec.language) || 0) + 1);
+          }
+          recipients.length = writeIdx;
+
+          if (droppedCount > 0) {
+            meta.deadDomainsSkipped = (meta.deadDomainsSkipped || 0) + droppedCount;
+            meta.invalidSkipped += droppedCount;
+            pushFeed(
+              meta,
+              'process',
+              `Removed ${droppedCount.toLocaleString()} lead(s) across ${deadDomains.size.toLocaleString()} dead/no-MX domain(s).`,
+              'warn'
+            );
+          }
+        }
+      }
+
+      if (recipients.length === 0) {
+        meta.status = 'failed';
+        meta.error = 'No valid live email addresses found after verifying domain DNS/MX records.';
+        meta.statusText = meta.error;
+        pushFeed(meta, 'process', meta.error, 'bad');
+        saveMeta(meta);
+        emitUpdate(meta, true);
+        return;
+      }
+    }
+
+    // Phase 1.5: Live deep resolution for unresolved generic TLD corporate domains (.com/.org/.net/etc.)
+    const unresolvedGenericDomains: string[] = [];
+    const seenGenericDomain = new Set<string>();
+    for (const r of recipients) {
+      if (r.country === 'International') {
+        const dom = (r.email.split('@')[1] || '').toLowerCase();
+        if (dom && !FREE_WEBMAIL_DOMAINS_SET.has(dom) && !seenGenericDomain.has(dom)) {
+          seenGenericDomain.add(dom);
+          unresolvedGenericDomains.push(dom);
+        }
+      }
+    }
+
+    if (unresolvedGenericDomains.length > 0 && !ctrl.shouldStop) {
+      const domainsToResolve = unresolvedGenericDomains.slice(0, 120);
+      const resolvedDomainMap = new Map<string, DomainCountryResolution>();
+      const batchStartMs = Date.now();
+      const BATCH_DEADLINE_MS = 15000;
+      let domainIdx = 0;
+      let resolvedCount = 0;
+
+      meta.statusText = `Resolving ${domainsToResolve.length} generic (.com/.org/.net) company domain(s)...`;
+      emitUpdate(meta);
+
+      const workerCount = Math.min(12, domainsToResolve.length);
+      await Promise.all(
+        Array.from({ length: workerCount }, async () => {
+          while (!ctrl.shouldStop && Date.now() - batchStartMs < BATCH_DEADLINE_MS) {
+            const cur = domainIdx++;
+            if (cur >= domainsToResolve.length) break;
+            const dom = domainsToResolve[cur];
+            try {
+              const res = await Promise.race([
+                resolveDomainDeeply(dom),
+                new Promise<null>((resolve) => setTimeout(() => resolve(null), 4000)),
+              ]);
+              if (res && ((res.country && res.country !== 'Unknown') || res.detectedLanguage)) {
+                resolvedDomainMap.set(dom, res);
+                resolvedCount++;
+              }
+            } catch {
+              // Ignore domain probe failure
+            }
+          }
+        })
+      );
+
+      if (resolvedDomainMap.size > 0) {
+        languageCounts.clear();
+        for (const r of recipients) {
+          if (r.country === 'International') {
+            const dom = (r.email.split('@')[1] || '').toLowerCase();
+            const deepRes = resolvedDomainMap.get(dom);
+            const mapped = applyResolvedDomainResult(r.email, deepRes || null);
+            if (mapped) {
+              r.country = mapped.country;
+              r.language = mapped.language;
+            }
+          }
+          languageCounts.set(r.language, (languageCounts.get(r.language) || 0) + 1);
+        }
+        pushFeed(
+          meta,
+          'process',
+          `Resolved ${resolvedCount.toLocaleString()} generic corporate domain(s) (.com/.org/.net) via live website, phone code & DNS MX lookup.`,
+          'info'
+        );
+      }
     }
 
     meta.totalRecipients = recipients.length;
@@ -1593,6 +1807,7 @@ export function registerSmtpCampaignRoutes(app: express.Express): void {
         autoTranslate = true,
         skipRoleBased = false,
         skipFreeProviders = false,
+        skipDeadDomains = true,
         nameOrder = 'auto',
         headers = {},
         attachments = [],
@@ -1679,6 +1894,7 @@ export function registerSmtpCampaignRoutes(app: express.Express): void {
         cloudFileName: resolvedFileName,
         skipRoleBased: Boolean(skipRoleBased),
         skipFreeProviders: Boolean(skipFreeProviders),
+        skipDeadDomains: skipDeadDomains !== false,
         nameOrder: normalizeNameOrder(nameOrder),
         subject: cleanSubject,
         bodyMode: bodyMode === 'html' ? 'html' : 'plain',
@@ -1707,6 +1923,8 @@ export function registerSmtpCampaignRoutes(app: express.Express): void {
         duplicatesSkipped: 0,
         invalidSkipped: 0,
         filteredSkipped: 0,
+        deadDomainsSkipped: 0,
+        botsSkipped: 0,
         sentCount: 0,
         failedCount: 0,
         pendingCount: 0,
@@ -1846,12 +2064,18 @@ export function registerSmtpCampaignRoutes(app: express.Express): void {
     }
 
     const limit = Math.max(10, Math.min(150, parseInt(String(req.query.limit || '80'), 10) || 80));
+    const candidateCap = Math.min(180, Math.ceil(limit * 1.5));
     const nameOrder = normalizeNameOrder(req.query.nameOrder);
     const skipRoleBased = req.query.skipRoleBased === 'true' || req.query.skipRoleBased === '1';
     const skipFreeProviders = req.query.skipFreeProviders === 'true' || req.query.skipFreeProviders === '1';
+    const skipDeadDomains = req.query.skipDeadDomains !== 'false' && req.query.skipDeadDomains !== '0';
 
     const seen = new Set<string>();
-    const leads: CloudRecipientRecord[] = [];
+    let leads: CloudRecipientRecord[] = [];
+    let botsRemoved = 0;
+    let invalidRemoved = 0;
+    let dupesRemoved = 0;
+    let deadDomainsRemoved = 0;
     let headerChecked = false;
     let delimiter = ',';
     let colEmail = -1;
@@ -1936,13 +2160,21 @@ export function registerSmtpCampaignRoutes(app: express.Express): void {
           }
         }
 
+        if (foundEmails.length === 0) {
+          invalidRemoved++;
+          continue;
+        }
+
         for (const em of foundEmails) {
           const emailLower = em.toLowerCase().trim();
-          if (
-            emailLower.length > 254 ||
-            !/^[a-z0-9._%+-]+@[a-z0-9.-]+\.[a-z]{2,}$/.test(emailLower) ||
-            seen.has(emailLower)
-          ) {
+          const validation = validateEmailForOutreach(emailLower);
+          if (!validation.valid) {
+            if (validation.reasonCategory === 'bot') botsRemoved++;
+            else invalidRemoved++;
+            continue;
+          }
+          if (seen.has(emailLower)) {
+            dupesRemoved++;
             continue;
           }
           seen.add(emailLower);
@@ -1961,23 +2193,11 @@ export function registerSmtpCampaignRoutes(app: express.Express): void {
           const company = rawCompany || generateCompanyFromDomain(emailLower);
           const role = deriveLeadRoleLabel(emailLower, rawRole);
 
-          let langInfo = detectCountryAndLanguage(emailLower, rawCountry || undefined);
-          if (langInfo.country === 'International' && !rawCountry) {
-            try {
-              const offlineCountry = classifyCountryOffline(emailLower);
-              if (
-                offlineCountry &&
-                offlineCountry !== 'Global / International' &&
-                offlineCountry !== 'International' &&
-                offlineCountry !== 'Unknown' &&
-                offlineCountry !== 'N/A'
-              ) {
-                langInfo = detectCountryAndLanguage(emailLower, offlineCountry);
-              }
-            } catch {
-              // fallback English
-            }
-          }
+          const { country: assignedCountry, language: assignedLang } = resolveLeadCountryLanguageOffline(
+            emailLower,
+            rawCountry || undefined,
+            rawPhone || undefined
+          );
 
           leads.push({
             idx: leads.length,
@@ -1988,15 +2208,15 @@ export function registerSmtpCampaignRoutes(app: express.Express): void {
             fullName,
             company,
             phone: rawPhone,
-            country: langInfo.country || 'International',
-            language: langInfo.language || 'English',
+            country: assignedCountry,
+            language: assignedLang,
             status: 'pending',
           });
 
-          if (leads.length >= limit) break;
+          if (leads.length >= candidateCap) break;
         }
 
-        if (leads.length >= limit || scannedLines >= limit * 15) {
+        if (leads.length >= candidateCap || scannedLines >= limit * 15) {
           rl.close();
           stream.destroy();
           break;
@@ -2007,11 +2227,104 @@ export function registerSmtpCampaignRoutes(app: express.Express): void {
       stream.destroy();
     }
 
+    // Bounded live DNS MX verification (max 1.4s) to filter out dead domains from preview
+    if (skipDeadDomains && leads.length > 0) {
+      const uniquePreviewDomains = Array.from(
+        new Set(
+          leads
+            .map((l) => (l.email.split('@')[1] || '').toLowerCase())
+            .filter((d) => d && !FREE_WEBMAIL_DOMAINS_SET.has(d))
+        )
+      ).slice(0, 60);
+
+      if (uniquePreviewDomains.length > 0) {
+        const deadDomains = new Set<string>();
+        await Promise.race([
+          runWithConcurrency(uniquePreviewDomains, 25, async (dom) => {
+            try {
+              const mxRes = await resolveMxCached(dom, false);
+              const errLower = String(mxRes.error || '').toLowerCase();
+              if (!mxRes.hasMx && !errLower.includes('timeout')) {
+                deadDomains.add(dom);
+              }
+            } catch {}
+          }),
+          new Promise((resolve) => setTimeout(resolve, 1400)),
+        ]);
+
+        if (deadDomains.size > 0) {
+          const filteredLive: CloudRecipientRecord[] = [];
+          for (const lead of leads) {
+            const dom = (lead.email.split('@')[1] || '').toLowerCase();
+            if (deadDomains.has(dom)) {
+              deadDomainsRemoved++;
+            } else {
+              filteredLive.push(lead);
+            }
+          }
+          leads = filteredLive;
+        }
+      }
+    }
+
+    if (leads.length > limit) {
+      leads = leads.slice(0, limit);
+    }
+    leads.forEach((l, i) => {
+      l.idx = i;
+    });
+
+    // Quick bounded enrichment (max 1.8s) for up to 20 generic .com/.org corporate domains in the preview table
+    const previewGenericDomains = Array.from(
+      new Set(
+        leads
+          .filter((l) => l.country === 'International')
+          .map((l) => (l.email.split('@')[1] || '').toLowerCase())
+          .filter((d) => d && !FREE_WEBMAIL_DOMAINS_SET.has(d))
+      )
+    ).slice(0, 20);
+
+    if (previewGenericDomains.length > 0) {
+      const domainResults = new Map<string, DomainCountryResolution>();
+      await Promise.race([
+        Promise.allSettled(
+          previewGenericDomains.map(async (dom) => {
+            try {
+              const res = await resolveDomainDeeply(dom);
+              if (res && ((res.country && res.country !== 'Unknown') || res.detectedLanguage)) {
+                domainResults.set(dom, res);
+              }
+            } catch {}
+          })
+        ),
+        new Promise((resolve) => setTimeout(resolve, 1800)),
+      ]);
+
+      if (domainResults.size > 0) {
+        for (const lead of leads) {
+          if (lead.country === 'International') {
+            const dom = (lead.email.split('@')[1] || '').toLowerCase();
+            const mapped = applyResolvedDomainResult(lead.email, domainResults.get(dom) || null);
+            if (mapped) {
+              lead.country = mapped.country;
+              lead.language = mapped.language;
+            }
+          }
+        }
+      }
+    }
+
     res.json({
       success: true,
       leads,
       totalLines: resolved.totalLines || leads.length,
       truncated: (resolved.totalLines || 0) > leads.length,
+      removedSummary: {
+        bots: botsRemoved,
+        invalid: invalidRemoved,
+        deadDomains: deadDomainsRemoved,
+        duplicates: dupesRemoved,
+      },
     });
   });
 
@@ -2039,21 +2352,58 @@ export function registerSmtpCampaignRoutes(app: express.Express): void {
       listUnsubscribe: stripHeaderCrlf(reqHeaders.listUnsubscribe),
     };
 
+    const recEmail = String(rawRecipient.email).toLowerCase().trim();
+    const rawCountry = typeof rawRecipient.country === 'string' && rawRecipient.country ? rawRecipient.country : '';
+    const rawPhone = typeof rawRecipient.phone === 'string' ? rawRecipient.phone : '';
+    let resolvedLang = typeof bodyData.targetLanguage === 'string' && bodyData.targetLanguage.trim()
+      ? bodyData.targetLanguage.trim()
+      : typeof rawRecipient.language === 'string' && rawRecipient.language.trim()
+      ? rawRecipient.language.trim()
+      : 'English';
+    let resolvedCountry = rawCountry || 'International';
+
+    if (resolvedLang.toLowerCase() === 'english') {
+      const offline = resolveLeadCountryLanguageOffline(recEmail, rawCountry || undefined, rawPhone || undefined);
+      if (offline.language && offline.language.toLowerCase() !== 'english') {
+        resolvedLang = offline.language;
+      }
+      if (resolvedCountry === 'International' && offline.country !== 'International') {
+        resolvedCountry = offline.country;
+      }
+
+      // Live gTLD lookup if still ambiguous corporate .com/.org/.net domain
+      const recDomain = recEmail.split('@')[1] || '';
+      if (
+        resolvedLang.toLowerCase() === 'english' &&
+        resolvedCountry === 'International' &&
+        recDomain &&
+        !FREE_WEBMAIL_DOMAINS_SET.has(recDomain)
+      ) {
+        try {
+          const deepRes = await Promise.race([
+            resolveDomainDeeply(recDomain),
+            new Promise<null>((resolve) => setTimeout(() => resolve(null), 3500)),
+          ]);
+          const mapped = applyResolvedDomainResult(recEmail, deepRes);
+          if (mapped) {
+            resolvedCountry = mapped.country;
+            resolvedLang = mapped.language;
+          }
+        } catch {}
+      }
+    }
+
     const rec: CloudRecipientRecord = {
       idx: typeof rawRecipient.idx === 'number' ? rawRecipient.idx : 0,
-      email: String(rawRecipient.email).toLowerCase().trim(),
-      role: typeof rawRecipient.role === 'string' ? rawRecipient.role : deriveLeadRoleLabel(String(rawRecipient.email).toLowerCase()),
+      email: recEmail,
+      role: typeof rawRecipient.role === 'string' ? rawRecipient.role : deriveLeadRoleLabel(recEmail),
       firstName: typeof rawRecipient.firstName === 'string' ? rawRecipient.firstName : '',
       lastName: typeof rawRecipient.lastName === 'string' ? rawRecipient.lastName : '',
       fullName: typeof rawRecipient.fullName === 'string' ? rawRecipient.fullName : '',
       company: typeof rawRecipient.company === 'string' ? rawRecipient.company : '',
-      phone: typeof rawRecipient.phone === 'string' ? rawRecipient.phone : '',
-      country: typeof rawRecipient.country === 'string' && rawRecipient.country ? rawRecipient.country : 'International',
-      language: typeof bodyData.targetLanguage === 'string' && bodyData.targetLanguage.trim()
-        ? bodyData.targetLanguage.trim()
-        : typeof rawRecipient.language === 'string' && rawRecipient.language.trim()
-        ? rawRecipient.language.trim()
-        : 'English',
+      phone: rawPhone,
+      country: resolvedCountry,
+      language: resolvedLang,
       status: 'pending',
     };
 
@@ -2123,17 +2473,50 @@ export function registerSmtpCampaignRoutes(app: express.Express): void {
     if (!rec) return res.status(404).json({ success: false, error: 'Recipient not found' });
 
     const forceTranslate = req.query.translate === 'true' || req.query.translate === '1';
-    const original = buildOriginalPreviewEmail(meta, rec, meta.relays[0]);
+    let effectiveRec = rec;
+    if (!rec.language || rec.language.toLowerCase() === 'english') {
+      const offline = resolveLeadCountryLanguageOffline(
+        rec.email,
+        rec.country && rec.country !== 'International' ? rec.country : undefined,
+        rec.phone || undefined
+      );
+      if (offline.language && offline.language.toLowerCase() !== 'english') {
+        effectiveRec = {
+          ...rec,
+          language: offline.language,
+          country: rec.country === 'International' && offline.country ? offline.country : rec.country,
+        };
+      } else if (forceTranslate && rec.country === 'International') {
+        const recDomain = rec.email.split('@')[1] || '';
+        if (recDomain && !FREE_WEBMAIL_DOMAINS_SET.has(recDomain)) {
+          try {
+            const deepRes = await Promise.race([
+              resolveDomainDeeply(recDomain),
+              new Promise<null>((resolve) => setTimeout(() => resolve(null), 3500)),
+            ]);
+            const mapped = applyResolvedDomainResult(rec.email, deepRes);
+            if (mapped) {
+              effectiveRec = {
+                ...rec,
+                country: mapped.country,
+                language: mapped.language,
+              };
+            }
+          } catch {}
+        }
+      }
+    }
+    const original = buildOriginalPreviewEmail(meta, effectiveRec, meta.relays[0]);
 
-    if (forceTranslate && rec.language && rec.language.toLowerCase() !== 'english') {
-      const existing = meta.translations[rec.language];
+    if (forceTranslate && effectiveRec.language && effectiveRec.language.toLowerCase() !== 'english') {
+      const existing = meta.translations[effectiveRec.language];
       if (!existing || (existing.status !== 'translated' && existing.status !== 'edited')) {
         try {
           const tr = await translateEmailContent({
             subject: meta.subject,
             body: meta.body,
-            targetLanguage: rec.language,
-            targetCountry: rec.country,
+            targetLanguage: effectiveRec.language,
+            targetCountry: effectiveRec.country,
           });
           const transSubject = tr.translatedSubject || meta.subject;
           const transBody = tr.translatedBody || meta.body;
@@ -2141,18 +2524,18 @@ export function registerSmtpCampaignRoutes(app: express.Express): void {
             transSubject,
             transBody,
             meta.bodyMode,
-            rec,
+            effectiveRec,
             meta.headers,
             meta.relays[0]
           );
           return res.json({
             success: true,
-            recipient: rec,
+            recipient: effectiveRec,
             bodyMode: meta.bodyMode,
             ...transFormatted,
-            assignedLanguage: rec.language,
+            assignedLanguage: effectiveRec.language,
             translated: true,
-            note: tr.note || `Translated independently into ${rec.language}.`,
+            note: tr.note || `Translated independently into ${effectiveRec.language}.`,
             original,
           });
         } catch {
@@ -2161,13 +2544,13 @@ export function registerSmtpCampaignRoutes(app: express.Express): void {
       }
     }
 
-    const rendered = buildPersonalizedEmail(meta, rec, meta.relays[0]);
+    const rendered = buildPersonalizedEmail(meta, effectiveRec, meta.relays[0]);
     res.json({
       success: true,
-      recipient: rec,
+      recipient: effectiveRec,
       bodyMode: meta.bodyMode,
       ...rendered,
-      note: meta.translations[rec.language]?.note,
+      note: meta.translations[effectiveRec.language]?.note,
       original,
     });
   });
@@ -2204,11 +2587,12 @@ export function registerSmtpCampaignRoutes(app: express.Express): void {
       return res.status(409).json({ success: false, error: 'Campaign is currently running. Pause or stop it first.' });
     }
 
-    const { subject, body, bodyMode, autoTranslate, nameOrder, autoStartSend, dispatchMode, rotationStrategy, delayMs, dailyLimit, relays, headers } = req.body || {};
+    const { subject, body, bodyMode, autoTranslate, skipDeadDomains, nameOrder, autoStartSend, dispatchMode, rotationStrategy, delayMs, dailyLimit, relays, headers } = req.body || {};
     if (typeof subject === 'string') meta.subject = subject.trim();
     if (typeof body === 'string') meta.body = body.trim();
     if (bodyMode === 'html' || bodyMode === 'plain') meta.bodyMode = bodyMode;
     if (typeof autoTranslate === 'boolean') meta.autoTranslate = autoTranslate;
+    if (typeof skipDeadDomains === 'boolean') meta.skipDeadDomains = skipDeadDomains;
     if (nameOrder !== undefined) meta.nameOrder = normalizeNameOrder(nameOrder);
     if (typeof autoStartSend === 'boolean') meta.autoStartSend = autoStartSend;
     if (dispatchMode === 'smtp' || dispatchMode === 'logger') meta.dispatchMode = dispatchMode;

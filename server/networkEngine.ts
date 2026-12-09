@@ -306,19 +306,35 @@ export async function resolveMxCached(
   let entry: MxCacheEntry;
   try {
     const records = await resolveMxWithParentFallback(cleanDomain);
-    if (records && records.length > 0) {
-      records.sort((a, b) => a.priority - b.priority);
-      const mxRecords = records.map(r => r.exchange.toLowerCase().replace(/\.+$/, ''));
+    const validRecords = (records || []).filter((r) => {
+      const ex = (r.exchange || '').toLowerCase().replace(/\.+$/, '').trim();
+      return ex.length > 0 && ex.includes('.') && ex !== 'localhost' && ex !== '0.0.0.0' && ex !== '127.0.0.1';
+    });
+    if (validRecords.length > 0) {
+      validRecords.sort((a, b) => a.priority - b.priority);
+      const mxRecords = validRecords.map(r => r.exchange.toLowerCase().replace(/\.+$/, ''));
       const provider = detectMxProvider(mxRecords, cleanDomain, { hasMx: true });
       entry = {
         isLive: true,
         hasMx: true,
         hasA: true,
-        mxHost: records[0].exchange.replace(/\.+$/, ''),
+        mxHost: mxRecords[0],
         mxRecords,
         provider,
         webmail: null,
         webmailChecked: false,
+        expiresAt: now + MX_CACHE_TTL_MS,
+      };
+    } else if (records && records.length > 0) {
+      entry = {
+        isLive: false,
+        hasMx: false,
+        hasA: false,
+        mxRecords: [],
+        provider: 'None / Null MX',
+        webmail: null,
+        webmailChecked: false,
+        error: 'Domain publishes Null MX record (does not accept email)',
         expiresAt: now + MX_CACHE_TTL_MS,
       };
     } else {

@@ -24,9 +24,10 @@ export interface DomainCountryResolution {
   domain: string;
   country: string;
   confidence: number; // 0 to 100
-  method: 'cctld' | 'corporate_registry' | 'contact_page_address' | 'phone_code' | 'jsonld_schema' | 'meta_geotag' | 'impressum' | 'search_engine' | 'ai_grounding' | 'domain_pattern' | 'unknown';
+  method: 'cctld' | 'corporate_registry' | 'contact_page_address' | 'phone_code' | 'jsonld_schema' | 'meta_geotag' | 'impressum' | 'search_engine' | 'ai_grounding' | 'domain_pattern' | 'html_lang' | 'unknown';
   evidence?: string;
   flag?: string;
+  detectedLanguage?: string;
 }
 
 // Global Country Database with Flags, Dialing Codes, Major Cities, and Legal Forms
@@ -399,8 +400,355 @@ export const GLOBAL_COUNTRIES: Record<string, CountryInfo> = {
     majorCities: ['Prague', 'Praha', 'Brno', 'Ostrava', 'Plzeň', 'Liberec', 'Olomouc'],
     legalForms: ['s.r.o.', 'a.s.', 'v.o.s.'],
     languages: ['cs', 'cs-CZ']
+  },
+  'Morocco': {
+    name: 'Morocco',
+    code: 'MA',
+    flag: '🇲🇦',
+    cctld: 'ma',
+    phoneCodes: ['+212'],
+    majorCities: ['Casablanca', 'Rabat', 'Marrakech', 'Marrakesh', 'Tangier', 'Tanger', 'Fes', 'Fez', 'Agadir', 'Meknes', 'Oujda', 'Kenitra', 'Tetouan'],
+    statesOrRegions: ['Casablanca-Settat', 'Rabat-Salé-Kénitra', 'Marrakesh-Safi', 'Tanger-Tétouan-Al Hoceïma'],
+    legalForms: ['SARL', 'S.A.R.L.', 'SARL AU', 'SA', 'S.A.'],
+    languages: ['fr-MA', 'fr', 'ar-MA']
+  },
+  'Algeria': {
+    name: 'Algeria',
+    code: 'DZ',
+    flag: '🇩🇿',
+    cctld: 'dz',
+    phoneCodes: ['+213'],
+    majorCities: ['Algiers', 'Alger', 'Oran', 'Constantine', 'Annaba', 'Setif', 'Blida'],
+    legalForms: ['SARL', 'EURL', 'SPA'],
+    languages: ['fr-DZ', 'fr', 'ar-DZ']
+  },
+  'Tunisia': {
+    name: 'Tunisia',
+    code: 'TN',
+    flag: '🇹🇳',
+    cctld: 'tn',
+    phoneCodes: ['+216'],
+    majorCities: ['Tunis', 'Sfax', 'Sousse', 'Bizerte', 'Ariana', 'Nabeul'],
+    legalForms: ['SARL', 'SUARL', 'SA'],
+    languages: ['fr-TN', 'fr', 'ar-TN']
+  },
+  'Egypt': {
+    name: 'Egypt',
+    code: 'EG',
+    flag: '🇪🇬',
+    cctld: 'eg',
+    phoneCodes: ['+20'],
+    majorCities: ['Cairo', 'Alexandria', 'Giza', 'Port Said', 'Suez', 'Mansoura'],
+    legalForms: ['S.A.E.', 'SAE', 'LLC'],
+    languages: ['ar-EG', 'ar']
+  },
+  'Nigeria': {
+    name: 'Nigeria',
+    code: 'NG',
+    flag: '🇳🇬',
+    cctld: 'ng',
+    phoneCodes: ['+234'],
+    majorCities: ['Lagos', 'Abuja', 'Kano', 'Ibadan', 'Port Harcourt'],
+    legalForms: ['Ltd', 'PLC'],
+    languages: ['en-NG']
+  },
+  'Kenya': {
+    name: 'Kenya',
+    code: 'KE',
+    flag: '🇰🇪',
+    cctld: 'ke',
+    phoneCodes: ['+254'],
+    majorCities: ['Nairobi', 'Mombasa', 'Kisumu', 'Nakuru', 'Eldoret'],
+    legalForms: ['Ltd', 'Limited'],
+    languages: ['en-KE', 'sw']
+  },
+  'Senegal': {
+    name: 'Senegal',
+    code: 'SN',
+    flag: '🇸🇳',
+    cctld: 'sn',
+    phoneCodes: ['+221'],
+    majorCities: ['Dakar', 'Touba', 'Thies'],
+    legalForms: ['SARL', 'SA'],
+    languages: ['fr-SN', 'fr']
+  },
+  'Ivory Coast': {
+    name: 'Ivory Coast',
+    code: 'CI',
+    flag: '🇨🇮',
+    cctld: 'ci',
+    phoneCodes: ['+225'],
+    majorCities: ['Abidjan', 'Bouake', 'Yamoussoukro'],
+    legalForms: ['SARL', 'SA'],
+    languages: ['fr-CI', 'fr']
+  },
+  'Cameroon': {
+    name: 'Cameroon',
+    code: 'CM',
+    flag: '🇨🇲',
+    cctld: 'cm',
+    phoneCodes: ['+237'],
+    majorCities: ['Douala', 'Yaounde', 'Yaoundé'],
+    legalForms: ['SARL', 'SA'],
+    languages: ['fr-CM', 'fr']
+  },
+  'Romania': {
+    name: 'Romania',
+    code: 'RO',
+    flag: '🇷🇴',
+    cctld: 'ro',
+    phoneCodes: ['+40'],
+    majorCities: ['Bucharest', 'București', 'Cluj-Napoca', 'Timisoara', 'Timișoara', 'Iasi', 'Iași', 'Constanta', 'Brasov'],
+    legalForms: ['S.R.L.', 'SRL', 'S.A.'],
+    languages: ['ro', 'ro-RO']
+  },
+  'Greece': {
+    name: 'Greece',
+    code: 'GR',
+    flag: '🇬🇷',
+    cctld: 'gr',
+    phoneCodes: ['+30'],
+    majorCities: ['Athens', 'Thessaloniki', 'Patras', 'Heraklion', 'Piraeus'],
+    legalForms: ['S.A.', 'A.E.', 'I.K.E.', 'E.P.E.'],
+    languages: ['el', 'el-GR']
+  },
+  'Hungary': {
+    name: 'Hungary',
+    code: 'HU',
+    flag: '🇭🇺',
+    cctld: 'hu',
+    phoneCodes: ['+36'],
+    majorCities: ['Budapest', 'Debrecen', 'Szeged', 'Miskolc', 'Pecs'],
+    legalForms: ['Kft.', 'Zrt.', 'Nyrt.', 'Bt.'],
+    languages: ['hu', 'hu-HU']
+  },
+  'Bulgaria': {
+    name: 'Bulgaria',
+    code: 'BG',
+    flag: '🇧🇬',
+    cctld: 'bg',
+    phoneCodes: ['+359'],
+    majorCities: ['Sofia', 'Plovdiv', 'Varna', 'Burgas'],
+    legalForms: ['EOOD', 'OOD', 'AD'],
+    languages: ['bg', 'bg-BG']
+  },
+  'Croatia': {
+    name: 'Croatia',
+    code: 'HR',
+    flag: '🇭🇷',
+    cctld: 'hr',
+    phoneCodes: ['+385'],
+    majorCities: ['Zagreb', 'Rijeka', 'Osijek', 'Zadar'],
+    legalForms: ['d.o.o.', 'd.d.', 'j.d.o.o.'],
+    languages: ['hr', 'hr-HR']
+  },
+  'Serbia': {
+    name: 'Serbia',
+    code: 'RS',
+    flag: '🇷🇸',
+    cctld: 'rs',
+    phoneCodes: ['+381'],
+    majorCities: ['Belgrade', 'Beograd', 'Novi Sad', 'Nis'],
+    legalForms: ['d.o.o.', 'a.d.'],
+    languages: ['sr', 'sr-RS']
+  },
+  'Slovakia': {
+    name: 'Slovakia',
+    code: 'SK',
+    flag: '🇸🇰',
+    cctld: 'sk',
+    phoneCodes: ['+421'],
+    majorCities: ['Bratislava', 'Kosice', 'Košice', 'Zilina'],
+    legalForms: ['s.r.o.', 'a.s.'],
+    languages: ['sk', 'sk-SK']
+  },
+  'Russia': {
+    name: 'Russia',
+    code: 'RU',
+    flag: '🇷🇺',
+    cctld: 'ru',
+    phoneCodes: ['+7'],
+    majorCities: ['Moscow', 'Moskva', 'Saint Petersburg', 'Novosibirsk', 'Yekaterinburg', 'Kazan'],
+    legalForms: ['OOO', 'PAO', 'ZAO'],
+    languages: ['ru', 'ru-RU']
+  },
+  'Ukraine': {
+    name: 'Ukraine',
+    code: 'UA',
+    flag: '🇺🇦',
+    cctld: 'ua',
+    phoneCodes: ['+380'],
+    majorCities: ['Kyiv', 'Kiev', 'Kharkiv', 'Odesa', 'Odessa', 'Dnipro', 'Lviv'],
+    legalForms: ['TOV', 'LLC'],
+    languages: ['uk', 'uk-UA']
+  },
+  'Malaysia': {
+    name: 'Malaysia',
+    code: 'MY',
+    flag: '🇲🇾',
+    cctld: 'my',
+    phoneCodes: ['+60'],
+    majorCities: ['Kuala Lumpur', 'George Town', 'Penang', 'Johor Bahru', 'Ipoh', 'Shah Alam'],
+    legalForms: ['Sdn Bhd', 'Sdn. Bhd.', 'Berhad', 'Bhd'],
+    languages: ['ms', 'ms-MY']
+  },
+  'Indonesia': {
+    name: 'Indonesia',
+    code: 'ID',
+    flag: '🇮🇩',
+    cctld: 'id',
+    phoneCodes: ['+62'],
+    majorCities: ['Jakarta', 'Surabaya', 'Bandung', 'Medan', 'Semarang', 'Denpasar'],
+    legalForms: ['PT', 'CV'],
+    languages: ['id', 'id-ID']
+  },
+  'Thailand': {
+    name: 'Thailand',
+    code: 'TH',
+    flag: '🇹🇭',
+    cctld: 'th',
+    phoneCodes: ['+66'],
+    majorCities: ['Bangkok', 'Chiang Mai', 'Phuket', 'Pattaya', 'Nonthaburi'],
+    legalForms: ['Co., Ltd.'],
+    languages: ['th', 'th-TH']
+  },
+  'Vietnam': {
+    name: 'Vietnam',
+    code: 'VN',
+    flag: '🇻🇳',
+    cctld: 'vn',
+    phoneCodes: ['+84'],
+    majorCities: ['Ho Chi Minh City', 'Hanoi', 'Da Nang', 'Hai Phong', 'Can Tho'],
+    legalForms: ['JSC', 'Co., Ltd.'],
+    languages: ['vi', 'vi-VN']
+  },
+  'Argentina': {
+    name: 'Argentina',
+    code: 'AR',
+    flag: '🇦🇷',
+    cctld: 'ar',
+    phoneCodes: ['+54'],
+    majorCities: ['Buenos Aires', 'Cordoba', 'Córdoba', 'Rosario', 'Mendoza', 'La Plata'],
+    legalForms: ['S.A.', 'S.R.L.'],
+    languages: ['es-AR']
+  },
+  'Chile': {
+    name: 'Chile',
+    code: 'CL',
+    flag: '🇨🇱',
+    cctld: 'cl',
+    phoneCodes: ['+56'],
+    majorCities: ['Santiago', 'Valparaiso', 'Valparaíso', 'Concepcion', 'Concepción'],
+    legalForms: ['SpA', 'Ltda.', 'S.A.'],
+    languages: ['es-CL']
+  },
+  'Colombia': {
+    name: 'Colombia',
+    code: 'CO',
+    flag: '🇨🇴',
+    cctld: 'co',
+    phoneCodes: ['+57'],
+    majorCities: ['Bogota', 'Bogotá', 'Medellin', 'Medellín', 'Cali', 'Barranquilla', 'Cartagena'],
+    legalForms: ['S.A.S.', 'S.A.', 'Ltda.'],
+    languages: ['es-CO']
+  },
+  'Peru': {
+    name: 'Peru',
+    code: 'PE',
+    flag: '🇵🇪',
+    cctld: 'pe',
+    phoneCodes: ['+51'],
+    majorCities: ['Lima', 'Arequipa', 'Trujillo', 'Cusco'],
+    legalForms: ['S.A.C.', 'S.A.', 'S.R.L.'],
+    languages: ['es-PE']
+  },
+  'Qatar': {
+    name: 'Qatar',
+    code: 'QA',
+    flag: '🇶🇦',
+    cctld: 'qa',
+    phoneCodes: ['+974'],
+    majorCities: ['Doha', 'Al Wakrah', 'Al Khor'],
+    legalForms: ['W.L.L.', 'Q.S.C.'],
+    languages: ['ar-QA']
+  },
+  'Luxembourg': {
+    name: 'Luxembourg',
+    code: 'LU',
+    flag: '🇱🇺',
+    cctld: 'lu',
+    phoneCodes: ['+352'],
+    majorCities: ['Luxembourg City', 'Esch-sur-Alzette'],
+    legalForms: ['S.à r.l.', 'SARL', 'SA'],
+    languages: ['fr-LU', 'de-LU']
   }
 };
+
+// Pre-computed longest-prefix-first international dialing code lookup (excluding shared +1)
+const SORTED_PHONE_COUNTRIES: Array<{ phoneCode: string; country: string }> = Object.entries(GLOBAL_COUNTRIES)
+  .flatMap(([country, info]) =>
+    info.phoneCodes
+      .filter((p) => p !== '+1')
+      .map((phoneCode) => ({ phoneCode, country }))
+  )
+  .sort((a, b) => b.phoneCode.length - a.phoneCode.length);
+
+// Bare ISO 639-1 language code -> default B2B language & fallback country
+const HTML_LANG_FALLBACK: Record<string, { language: string; country: string }> = {
+  fr: { language: 'French', country: 'France' },
+  de: { language: 'German', country: 'Germany' },
+  es: { language: 'Spanish', country: 'Spain' },
+  it: { language: 'Italian', country: 'Italy' },
+  pt: { language: 'Portuguese', country: 'Portugal' },
+  nl: { language: 'Dutch', country: 'Netherlands' },
+  pl: { language: 'Polish', country: 'Poland' },
+  ru: { language: 'Russian', country: 'Russia' },
+  uk: { language: 'Ukrainian', country: 'Ukraine' },
+  ja: { language: 'Japanese', country: 'Japan' },
+  ko: { language: 'Korean', country: 'South Korea' },
+  zh: { language: 'Chinese', country: 'China' },
+  ar: { language: 'Arabic', country: 'Saudi Arabia' },
+  tr: { language: 'Turkish', country: 'Turkey' },
+  ro: { language: 'Romanian', country: 'Romania' },
+  el: { language: 'Greek', country: 'Greece' },
+  hu: { language: 'Hungarian', country: 'Hungary' },
+  bg: { language: 'Bulgarian', country: 'Bulgaria' },
+  hr: { language: 'Croatian', country: 'Croatia' },
+  sr: { language: 'Serbian', country: 'Serbia' },
+  cs: { language: 'Czech', country: 'Czech Republic' },
+  sk: { language: 'Slovak', country: 'Slovakia' },
+  sv: { language: 'Swedish', country: 'Sweden' },
+  da: { language: 'Danish', country: 'Denmark' },
+  no: { language: 'Norwegian', country: 'Norway' },
+  nb: { language: 'Norwegian', country: 'Norway' },
+  fi: { language: 'Finnish', country: 'Finland' },
+  vi: { language: 'Vietnamese', country: 'Vietnam' },
+  th: { language: 'Thai', country: 'Thailand' },
+  id: { language: 'Indonesian', country: 'Indonesia' },
+  ms: { language: 'Malay', country: 'Malaysia' },
+  he: { language: 'Hebrew', country: 'Israel' },
+  hi: { language: 'Hindi', country: 'India' }
+};
+
+/**
+ * Resolve country from an international telephone string (e.g. "+212 522...", "0033 1...", "+49...")
+ */
+export function detectCountryFromPhone(rawPhone?: string): string | null {
+  if (!rawPhone || typeof rawPhone !== 'string') return null;
+  let cleaned = rawPhone.replace(/[^0-9+]/g, '');
+  if (!cleaned) return null;
+  if (cleaned.startsWith('00')) {
+    cleaned = '+' + cleaned.slice(2);
+  }
+  if (!cleaned.startsWith('+') || cleaned.length < 7) return null;
+
+  for (const entry of SORTED_PHONE_COUNTRIES) {
+    if (cleaned.startsWith(entry.phoneCode)) {
+      return entry.country;
+    }
+  }
+  return null;
+}
 
 /**
  * Return appropriate country emoji flag
@@ -451,7 +799,11 @@ export function cleanDomainName(raw: string): string {
  * 7. Distinct national legal entity forms (GmbH, SAS, B.V., S.L., Pty Ltd, etc.)
  * 8. Physical address and headquarters keywords
  */
-export function analyzeWebsiteHtmlForCountry(html: string, domain: string, url: string = ''): { country: string; method: DomainCountryResolution['method']; evidence: string; confidence: number } | null {
+export function analyzeWebsiteHtmlForCountry(
+  html: string,
+  domain: string,
+  url: string = ''
+): { country: string; method: DomainCountryResolution['method']; evidence: string; confidence: number; detectedLanguage?: string } | null {
   if (!html || html.length < 50) return null;
 
   // Sanitize text for text-based checks to eliminate script coordinates, SVG numbers, and CSS
@@ -501,24 +853,36 @@ export function analyzeWebsiteHtmlForCountry(html: string, domain: string, url: 
     }
   } catch {}
 
-  // 2. Direct <a href="tel:..."> links with international dialing codes (High precision)
+  // 2. Direct <a href="tel:..."> & visible contact phone international dialing codes (longest prefix first)
   const telLinks = Array.from(html.matchAll(/href=["']tel:([^"']+)["']/gi))
     .map(m => m[1].replace(/[^0-9+]/g, ''))
+    .map(p => (p.startsWith('00') ? `+${p.slice(2)}` : p))
     .filter(p => p.startsWith('+') && p.length >= 7);
 
-  if (telLinks.length > 0) {
-    for (const phone of telLinks) {
-      for (const [name, info] of Object.entries(GLOBAL_COUNTRIES)) {
-        for (const pCode of info.phoneCodes) {
-          if (pCode !== '+1' && phone.startsWith(pCode)) {
-            return {
-              country: name,
-              method: 'phone_code',
-              evidence: `Direct tel link dialing code: ${pCode} (${phone.slice(0, 14)})`,
-              confidence: 95
-            };
-          }
-        }
+  for (const phone of telLinks) {
+    const matchedCountry = detectCountryFromPhone(phone);
+    if (matchedCountry) {
+      return {
+        country: matchedCountry,
+        method: 'phone_code',
+        evidence: `Direct tel link dialing code matched ${matchedCountry} (${phone.slice(0, 14)})`,
+        confidence: 95
+      };
+    }
+  }
+
+  // Also scan explicit "+CCC ..." contact numbers in sanitized footer/contact text
+  const textPhoneMatches = sanitizedText.match(/(?:\+|00)(?:212|213|216|221|225|234|237|254|351|352|353|358|359|380|381|385|420|421|852|886|966|971|972|974|20|27|30|31|32|33|34|36|39|40|41|43|44|45|46|47|48|49|51|52|54|55|56|57|60|61|62|64|65|66|81|82|84|86|90|91)[\s.-]?\d[\d\s.-]{5,12}/g);
+  if (textPhoneMatches) {
+    for (const rawMatch of textPhoneMatches.slice(0, 4)) {
+      const matchedCountry = detectCountryFromPhone(rawMatch);
+      if (matchedCountry) {
+        return {
+          country: matchedCountry,
+          method: 'phone_code',
+          evidence: `Contact phone dialing code matched ${matchedCountry} (${rawMatch.trim().slice(0, 16)})`,
+          confidence: 92
+        };
       }
     }
   }
@@ -667,16 +1031,45 @@ export function analyzeWebsiteHtmlForCountry(html: string, domain: string, url: 
     }
   }
 
+  // 6b. Regional locale tags (<html lang="fr-MA"> / <meta property="og:locale" content="fr_MA"> / <meta name="language">)
+  const localeCandidates: string[] = [];
+  const htmlLangMatch = html.match(/<html[^>]+lang=["']([a-zA-Z]{2,3}(?:[-_][a-zA-Z]{2})?)["']/i);
+  if (htmlLangMatch?.[1]) localeCandidates.push(htmlLangMatch[1]);
+  const ogLocaleMatch = html.match(/<meta[^>]+(?:property|name)=["']og:locale["'][^>]+content=["']([a-zA-Z]{2,3}(?:[-_][a-zA-Z]{2})?)["']/i)
+    || html.match(/<meta[^>]+content=["']([a-zA-Z]{2,3}(?:[-_][a-zA-Z]{2})?)["'][^>]+(?:property|name)=["']og:locale["']/i);
+  if (ogLocaleMatch?.[1]) localeCandidates.push(ogLocaleMatch[1]);
+
+  for (const loc of localeCandidates) {
+    const regionParts = loc.split(/[-_]/);
+    if (regionParts.length === 2) {
+      const langPart = regionParts[0].toLowerCase();
+      const isoRegion = regionParts[1].toUpperCase();
+      for (const [name, info] of Object.entries(GLOBAL_COUNTRIES)) {
+        if (info.code === isoRegion) {
+          return {
+            country: name,
+            method: 'meta_geotag',
+            evidence: `HTML locale tag with region: "${loc}"`,
+            confidence: 89,
+            detectedLanguage: HTML_LANG_FALLBACK[langPart]?.language
+          };
+        }
+      }
+    }
+  }
+
   // 7. Distinct National Legal Entity Forms in footer or about text
   const legalTests: Array<{ regex: RegExp; country: string; confidence: number }> = [
     { regex: /\b(?:gmbh\s*&\s*co\.?\s*kg|aktiengesellschaft)\b/i, country: 'Germany', confidence: 91 },
-    { regex: /\b(?:s\.?a\.?s\.?|sasu|société par actions simplifiée)\b/i, country: 'France', confidence: 90 },
+    { regex: /\b(?:s\.?a\.?s\.?u?\.?|société par actions simplifiée)\b/i, country: 'France', confidence: 90 },
     { regex: /\b(?:pty\.?\s+ltd\.?|proprietary\s+limited)\b/i, country: 'Australia', confidence: 92 },
     { regex: /\b(?:besloten\s+vennootschap)\b/i, country: 'Netherlands', confidence: 92 },
     { regex: /\b(?:sp\.?\s+z\s+o\.?o\.?|spółka\s+z\s+o\.?o\.?)\b/i, country: 'Poland', confidence: 93 },
     { regex: /\b(?:s\.?l\.?u\.?|sociedad\s+limitada)\b/i, country: 'Spain', confidence: 89 },
     { regex: /\b(?:s\.?r\.?l\.?|società\s+a\s+responsabilità\s+limitata)\b/i, country: 'Italy', confidence: 89 },
     { regex: /\b(?:aktiebolag|ab\s+publ)\b/i, country: 'Sweden', confidence: 89 },
+    { regex: /\b(?:sdn\.?\s+bhd\.?|sendirian\s+berhad)\b/i, country: 'Malaysia', confidence: 92 },
+    { regex: /\b(?:d\.?o\.?o\.?)\b/i, country: 'Croatia', confidence: 86 },
     { regex: /\b(?:pvt\.?\s+ltd\.?|private\s+limited)\b/i, country: 'India', confidence: 88 }
   ];
 
@@ -721,6 +1114,21 @@ export function analyzeWebsiteHtmlForCountry(html: string, domain: string, url: 
     }
   }
 
+  // 9. Fallback: explicit non-English HTML lang / og:locale attribute on generic domains (.com/.org/.net)
+  for (const loc of localeCandidates) {
+    const langOnly = loc.split(/[-_]/)[0].toLowerCase();
+    if (langOnly && langOnly !== 'en' && HTML_LANG_FALLBACK[langOnly]) {
+      const fb = HTML_LANG_FALLBACK[langOnly];
+      return {
+        country: fb.country,
+        method: 'html_lang',
+        evidence: `Website primary HTML language tag: "${loc}" -> ${fb.language}`,
+        confidence: 82,
+        detectedLanguage: fb.language
+      };
+    }
+  }
+
   return null;
 }
 
@@ -731,7 +1139,7 @@ export function analyzeSearchSnippetForCountry(snippet: string, title: string = 
   if (!snippet && !title) return null;
   const combined = `${title} ${snippet}`.toLowerCase();
 
-  // Check national demonym descriptors (e.g. "an Australian software company", "a Canadian multinational", "a German manufacturer")
+  // Check national demonym descriptors (e.g. "an Australian software company", "a Moroccan industrial group")
   const demonymMap: Record<string, string> = {
     'american': 'United States',
     'german': 'Germany',
@@ -762,7 +1170,35 @@ export function analyzeSearchSnippetForCountry(snippet: string, title: string = 
     'estonian': 'Estonia',
     'singaporean': 'Singapore',
     'new zealand': 'New Zealand',
-    'south african': 'South Africa'
+    'south african': 'South Africa',
+    'moroccan': 'Morocco',
+    'algerian': 'Algeria',
+    'tunisian': 'Tunisia',
+    'egyptian': 'Egypt',
+    'nigerian': 'Nigeria',
+    'kenyan': 'Kenya',
+    'romanian': 'Romania',
+    'greek': 'Greece',
+    'hungarian': 'Hungary',
+    'bulgarian': 'Bulgaria',
+    'croatian': 'Croatia',
+    'serbian': 'Serbia',
+    'russian': 'Russia',
+    'ukrainian': 'Ukraine',
+    'turkish': 'Turkey',
+    'portuguese': 'Portugal',
+    'malaysian': 'Malaysia',
+    'indonesian': 'Indonesia',
+    'thai': 'Thailand',
+    'vietnamese': 'Vietnam',
+    'argentine': 'Argentina',
+    'argentinian': 'Argentina',
+    'colombian': 'Colombia',
+    'chilean': 'Chile',
+    'peruvian': 'Peru',
+    'emirati': 'United Arab Emirates',
+    'saudi': 'Saudi Arabia',
+    'qatari': 'Qatar'
   };
 
   for (const [demonym, country] of Object.entries(demonymMap)) {

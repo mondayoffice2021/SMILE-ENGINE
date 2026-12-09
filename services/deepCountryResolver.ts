@@ -18,7 +18,8 @@ import {
   analyzeSearchSnippetForCountry,
   type DomainCountryResolution 
 } from './countryDetector';
-import { classifyCountryOffline, GLOBAL_CORPORATE_DOMAINS, DOMAIN_LOCATION_HINTS } from './offlineClassifier';
+import { classifyCountryOffline, GLOBAL_CORPORATE_DOMAINS, DOMAIN_LOCATION_HINTS, TLD_TO_COUNTRY } from './offlineClassifier';
+import { CCTLD_LANGUAGE_MAP } from './countryLanguageDetector';
 
 const resolveMx = promisify(dns.resolveMx);
 
@@ -79,7 +80,8 @@ async function crawlWebsiteForCountry(domain: string): Promise<DomainCountryReso
         confidence: homeAnalysis.confidence,
         method: homeAnalysis.method,
         evidence: homeAnalysis.evidence,
-        flag: getCountryFlag(homeAnalysis.country)
+        flag: getCountryFlag(homeAnalysis.country),
+        detectedLanguage: homeAnalysis.detectedLanguage
       };
     }
 
@@ -126,7 +128,8 @@ async function crawlWebsiteForCountry(domain: string): Promise<DomainCountryReso
             confidence: contactAnalysis.confidence,
             method: contactAnalysis.method,
             evidence: `${contactAnalysis.evidence} (verified on ${shortPath})`,
-            flag: getCountryFlag(contactAnalysis.country)
+            flag: getCountryFlag(contactAnalysis.country),
+            detectedLanguage: contactAnalysis.detectedLanguage
           } as DomainCountryResolution;
         })
       );
@@ -145,7 +148,8 @@ async function crawlWebsiteForCountry(domain: string): Promise<DomainCountryReso
         confidence: homeAnalysis.confidence,
         method: homeAnalysis.method,
         evidence: homeAnalysis.evidence,
-        flag: getCountryFlag(homeAnalysis.country)
+        flag: getCountryFlag(homeAnalysis.country),
+        detectedLanguage: homeAnalysis.detectedLanguage
       };
     }
   }
@@ -268,34 +272,92 @@ async function checkDnsMxCountry(domain: string): Promise<DomainCountryResolutio
     if (mxRecords && mxRecords.length > 0) {
       mxRecords.sort((a, b) => a.priority - b.priority);
       for (const record of mxRecords.slice(0, 2)) {
-        const mxHost = record.exchange.toLowerCase();
+        const mxHost = record.exchange.toLowerCase().replace(/\.$/, '');
         const parts = mxHost.split('.');
         const lastPart = parts[parts.length - 1];
-        
-        // Check regional hosting giants
-        if (mxHost.includes('ovh.net') || mxHost.includes('ovh.com')) {
+
+        // Check regional hosting & telecom mail providers
+        if (mxHost.includes('iam.net.ma') || mxHost.includes('menara.ma') || mxHost.includes('genious.ma') || mxHost.includes('inwi.ma')) {
+          return {
+            domain: cleanDomain,
+            country: 'Morocco',
+            confidence: 88,
+            method: 'cctld',
+            evidence: `Moroccan MX mail provider: ${record.exchange}`,
+            flag: getCountryFlag('Morocco'),
+            detectedLanguage: 'French'
+          };
+        }
+        if (mxHost.includes('ovh.net') || mxHost.includes('ovh.com') || mxHost.includes('gandi.net')) {
           return {
             domain: cleanDomain,
             country: 'France',
             confidence: 82,
             method: 'cctld',
             evidence: `Regional French MX mail provider: ${record.exchange}`,
-            flag: getCountryFlag('France')
+            flag: getCountryFlag('France'),
+            detectedLanguage: 'French'
           };
         }
-        if (mxHost.includes('hetzner')) {
+        if (mxHost.includes('hetzner') || mxHost.includes('strato.de') || mxHost.includes('ionos.de')) {
           return {
             domain: cleanDomain,
             country: 'Germany',
             confidence: 82,
             method: 'cctld',
             evidence: `Regional German MX infrastructure: ${record.exchange}`,
-            flag: getCountryFlag('Germany')
+            flag: getCountryFlag('Germany'),
+            detectedLanguage: 'German'
+          };
+        }
+        if (mxHost.includes('aruba.it') || mxHost.includes('register.it')) {
+          return {
+            domain: cleanDomain,
+            country: 'Italy',
+            confidence: 84,
+            method: 'cctld',
+            evidence: `Regional Italian MX infrastructure: ${record.exchange}`,
+            flag: getCountryFlag('Italy'),
+            detectedLanguage: 'Italian'
+          };
+        }
+        if (mxHost.includes('transip.nl')) {
+          return {
+            domain: cleanDomain,
+            country: 'Netherlands',
+            confidence: 84,
+            method: 'cctld',
+            evidence: `Regional Dutch MX infrastructure: ${record.exchange}`,
+            flag: getCountryFlag('Netherlands'),
+            detectedLanguage: 'Dutch'
           };
         }
 
-        // Check if MX host has a distinct ccTLD (.de, .fr, .it, .uk, .jp, .ch, .ca, .au, etc.)
-        if (!['com', 'net', 'org', 'io'].includes(lastPart)) {
+        // Check if MX host has any distinct ccTLD (.de, .fr, .ma, .dz, .tn, .it, .uk, .jp, .ro, etc.)
+        if (!['com', 'net', 'org', 'io', 'co', 'ai', 'app', 'dev', 'cloud'].includes(lastPart)) {
+          const langMatch = CCTLD_LANGUAGE_MAP[lastPart];
+          if (langMatch) {
+            return {
+              domain: cleanDomain,
+              country: langMatch.country,
+              confidence: 85,
+              method: 'cctld',
+              evidence: `Official MX mail server registered under .${lastPart} (${record.exchange})`,
+              flag: getCountryFlag(langMatch.country),
+              detectedLanguage: langMatch.language
+            };
+          }
+          const tldCountry = TLD_TO_COUNTRY[lastPart];
+          if (tldCountry && tldCountry !== 'European Union') {
+            return {
+              domain: cleanDomain,
+              country: tldCountry,
+              confidence: 84,
+              method: 'cctld',
+              evidence: `Official MX mail server registered under .${lastPart} (${record.exchange})`,
+              flag: getCountryFlag(tldCountry)
+            };
+          }
           for (const [countryName, info] of Object.entries(GLOBAL_COUNTRIES)) {
             if (info.cctld === lastPart) {
               return {
@@ -314,6 +376,14 @@ async function checkDnsMxCountry(domain: string): Promise<DomainCountryResolutio
   } catch {}
 
   return null;
+}
+
+/**
+ * Synchronous lookup of already-resolved generic domains in memory cache
+ */
+export function getCachedDomainCountry(domain: string): DomainCountryResolution | null {
+  const clean = cleanDomainName(domain);
+  return clean ? (resolutionCache.get(clean) || null) : null;
 }
 
 /**
