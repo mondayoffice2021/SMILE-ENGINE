@@ -27,9 +27,103 @@ export interface CloudFileLinesChunk {
   nextOffset: number;
 }
 
-export async function uploadToCloudFiles(
+const CHUNK_SIZE_BYTES = 2 * 1024 * 1024; // 2 MB chunks (well below 32 MB Cloud Run / proxy limit)
+const CHUNK_THRESHOLD_BYTES = 2 * 1024 * 1024;
+
+export async function uploadFileInChunks<T = any>(
   file: File,
-  sourceTab: string = 'global',
+  options: {
+    kind?: 'cloud' | 'temp' | 'ephemeral';
+    sourceTab?: string;
+    clearPreviousDb?: boolean;
+    onProgress?: (percent: number) => void;
+  } = {}
+): Promise<T> {
+  const kind = options.kind || 'cloud';
+  const chunkSize = CHUNK_SIZE_BYTES;
+  const totalChunks = Math.max(1, Math.ceil(file.size / chunkSize));
+
+  const initRes = await fetch('/api/cloud-files/upload-chunk/init', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      filename: file.name,
+      fileSize: file.size,
+      totalChunks,
+      chunkSize,
+      sourceTab: options.sourceTab || 'global',
+      clearPreviousDb: Boolean(options.clearPreviousDb),
+      kind
+    })
+  });
+  const initData = await initRes.json().catch(() => ({}));
+  if (!initRes.ok || !initData?.success || !initData?.sessionId) {
+    throw new Error(initData?.error || `Failed to start chunk upload (status ${initRes.status})`);
+  }
+
+  const sessionId = String(initData.sessionId);
+
+  for (let idx = 0; idx < totalChunks; idx++) {
+    const start = idx * chunkSize;
+    const end = Math.min(file.size, start + chunkSize);
+    const slice = file.slice(start, end);
+
+    let uploaded = false;
+    let lastErr: any = null;
+    for (let attempt = 0; attempt < 3; attempt++) {
+      try {
+        const chunkRes = await fetch(
+          `/api/cloud-files/upload-chunk/${encodeURIComponent(sessionId)}?index=${idx}&offset=${start}`,
+          {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/octet-stream',
+              'X-Chunk-Index': String(idx),
+              'X-Chunk-Offset': String(start)
+            },
+            body: slice
+          }
+        );
+        const chunkData = await chunkRes.json().catch(() => ({}));
+        if (chunkRes.ok && chunkData?.success) {
+          uploaded = true;
+          break;
+        }
+        const retryable = chunkRes.status === 429 || chunkRes.status >= 500;
+        lastErr = new Error(chunkData?.error || `Chunk ${idx + 1}/${totalChunks} failed (status ${chunkRes.status})`);
+        if (!retryable) break;
+      } catch (err: any) {
+        lastErr = new Error(err?.message || `Network error on chunk ${idx + 1}/${totalChunks}`);
+      }
+      await new Promise((r) => setTimeout(r, 400 * (attempt + 1)));
+    }
+
+    if (!uploaded) {
+      throw lastErr || new Error(`Failed uploading chunk ${idx + 1} of ${totalChunks}`);
+    }
+
+    options.onProgress?.(Math.min(99, Math.round(((idx + 1) / totalChunks) * 100)));
+  }
+
+  const completeRes = await fetch(`/api/cloud-files/upload-chunk/${encodeURIComponent(sessionId)}/complete`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' }
+  });
+  const completeData = await completeRes.json().catch(() => ({}));
+  if (!completeRes.ok || !completeData?.success) {
+    throw new Error(completeData?.error || `Failed finalizing upload (status ${completeRes.status})`);
+  }
+
+  options.onProgress?.(100);
+  if (kind === 'cloud') {
+    window.dispatchEvent(new CustomEvent('smile-storage-updated'));
+  }
+  return completeData as T;
+}
+
+function uploadSingleShotXhr(
+  file: File,
+  sourceTab: string,
   onProgress?: (percent: number) => void,
   clearPreviousDb: boolean = false
 ): Promise<CloudFileRecord> {
@@ -65,17 +159,58 @@ export async function uploadToCloudFiles(
       } else {
         try {
           const errRes = JSON.parse(xhr.responseText);
-          reject(new Error(errRes.error || `Upload failed with status ${xhr.status}`));
+          const err: any = new Error(errRes.error || `Upload failed with status ${xhr.status}`);
+          err.status = xhr.status;
+          reject(err);
         } catch {
-          reject(new Error(`Upload failed with status ${xhr.status}`));
+          const err: any = new Error(`Upload failed with status ${xhr.status}`);
+          err.status = xhr.status;
+          reject(err);
         }
       }
     };
 
-    xhr.onerror = () => reject(new Error('Network error uploading file to cloud'));
+    xhr.onerror = () => {
+      const err: any = new Error('Network error uploading file to cloud');
+      err.isNetworkError = true;
+      reject(err);
+    };
     xhr.open('POST', '/api/cloud-files/upload');
     xhr.send(formData);
   });
+}
+
+export async function uploadToCloudFiles(
+  file: File,
+  sourceTab: string = 'global',
+  onProgress?: (percent: number) => void,
+  clearPreviousDb: boolean = false
+): Promise<CloudFileRecord> {
+  if (file.size >= CHUNK_THRESHOLD_BYTES) {
+    const res = await uploadFileInChunks<{ success: boolean; file: CloudFileRecord }>(file, {
+      kind: 'cloud',
+      sourceTab,
+      clearPreviousDb,
+      onProgress,
+    });
+    return res.file;
+  }
+
+  try {
+    return await uploadSingleShotXhr(file, sourceTab, onProgress, clearPreviousDb);
+  } catch (err: any) {
+    const status = Number(err?.status || 0);
+    if (err?.isNetworkError || status === 413 || status >= 500 || status === 0) {
+      const res = await uploadFileInChunks<{ success: boolean; file: CloudFileRecord }>(file, {
+        kind: 'cloud',
+        sourceTab,
+        clearPreviousDb,
+        onProgress,
+      });
+      return res.file;
+    }
+    throw err;
+  }
 }
 
 export async function uploadTextToCloudFiles(
@@ -84,17 +219,34 @@ export async function uploadTextToCloudFiles(
   filename?: string,
   clearPreviousDb: boolean = false
 ): Promise<CloudFileRecord> {
-  const res = await fetch('/api/cloud-files/upload-text', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ content, sourceTab, filename, clearPreviousDb })
-  });
-  const data = await res.json().catch(() => ({}));
-  if (!res.ok || !data?.success || !data?.file) {
-    throw new Error(data?.error || `Text upload failed with status ${res.status}`);
+  const safeName = (filename && filename.trim()) || `pasted_${sourceTab || 'leads'}_${new Date().toISOString().slice(0, 10)}.txt`;
+  if (content.length >= CHUNK_THRESHOLD_BYTES) {
+    const file = new File([content], safeName, { type: 'text/plain' });
+    return uploadToCloudFiles(file, sourceTab, undefined, clearPreviousDb);
   }
-  window.dispatchEvent(new CustomEvent('smile-storage-updated'));
-  return data.file as CloudFileRecord;
+
+  try {
+    const res = await fetch('/api/cloud-files/upload-text', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ content, sourceTab, filename: safeName, clearPreviousDb })
+    });
+    const data = await res.json().catch(() => ({}));
+    if (res.ok && data?.success && data?.file) {
+      window.dispatchEvent(new CustomEvent('smile-storage-updated'));
+      return data.file as CloudFileRecord;
+    }
+    if (res.status !== 413 && res.status < 500) {
+      throw new Error(data?.error || `Text upload failed with status ${res.status}`);
+    }
+  } catch (err: any) {
+    if (err?.message && !/fetch|network|status 413|status 5\d\d/i.test(err.message)) {
+      throw err;
+    }
+  }
+
+  const fallbackFile = new File([content], safeName, { type: 'text/plain' });
+  return uploadToCloudFiles(fallbackFile, sourceTab, undefined, clearPreviousDb);
 }
 
 export async function listCloudFiles(): Promise<CloudFileRecord[]> {

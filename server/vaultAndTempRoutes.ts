@@ -1,9 +1,64 @@
 import fs from 'fs';
 import path from 'path';
+import crypto from 'crypto';
 import multer from 'multer';
-import type express from 'express';
+import express from 'express';
 import { dbSecretVault, dbTempStorage, dbCloudFiles, dbCheckpoints, dbMaintenance, TEMP_STORAGE_DIR, CLOUD_FILES_DIR } from './db';
 import type { AuthRequest } from './auth';
+
+interface ChunkUploadSession {
+  id: string;
+  originalName: string;
+  fileSize: number;
+  totalChunks: number;
+  chunkSize: number;
+  sourceTab: string;
+  clearPreviousDb: boolean;
+  kind: 'cloud' | 'temp' | 'ephemeral';
+  userId: string;
+  partPath: string;
+  receivedChunks: Set<number>;
+  createdAtMs: number;
+  updatedAtMs: number;
+}
+
+interface EphemeralStagedFile {
+  token: string;
+  filePath: string;
+  originalName: string;
+  createdAtMs: number;
+}
+
+const chunkUploadSessions = new Map<string, ChunkUploadSession>();
+const ephemeralStagedFiles = new Map<string, EphemeralStagedFile>();
+
+function cleanupStaleChunkState() {
+  const cutoff = Date.now() - 2 * 60 * 60 * 1000;
+  for (const [id, sess] of chunkUploadSessions.entries()) {
+    if (sess.updatedAtMs < cutoff) {
+      chunkUploadSessions.delete(id);
+      if (fs.existsSync(sess.partPath)) {
+        try { fs.unlinkSync(sess.partPath); } catch {}
+      }
+    }
+  }
+  for (const [token, item] of ephemeralStagedFiles.entries()) {
+    if (item.createdAtMs < cutoff) {
+      ephemeralStagedFiles.delete(token);
+      if (fs.existsSync(item.filePath)) {
+        try { fs.unlinkSync(item.filePath); } catch {}
+      }
+    }
+  }
+}
+
+export function consumeEphemeralStagedFile(token: string): { filePath: string; originalName: string } | undefined {
+  const rec = ephemeralStagedFiles.get(token);
+  if (!rec) return undefined;
+  ephemeralStagedFiles.delete(token);
+  if (!fs.existsSync(rec.filePath)) return undefined;
+  return { filePath: rec.filePath, originalName: rec.originalName };
+}
 
 // Multer storage for zero-RAM cloud temporary uploads
 const tempStorageEngine = multer.diskStorage({
@@ -51,11 +106,16 @@ export function registerVaultAndTempRoutes(app: express.Application) {
   // --- Zero-RAM Cloud Temp Storage Routes ---
 
   // Upload file directly to server disk
-  app.post('/api/cloud-temp/upload', tempUpload.single('file'), async (req: AuthRequest, res) => {
-    try {
-      if (!req.file) {
-        return res.status(400).json({ error: 'No file uploaded' });
+  app.post('/api/cloud-temp/upload', (req: AuthRequest, res) => {
+    tempUpload.single('file')(req as any, res as any, async (uploadErr: any) => {
+      if (uploadErr) {
+        console.error('[Cloud Temp Storage] Multer Error:', uploadErr?.message || uploadErr);
+        return res.status(400).json({ error: uploadErr?.message || 'File upload rejected by server' });
       }
+      try {
+        if (!req.file) {
+          return res.status(400).json({ error: 'No file uploaded' });
+        }
 
       const originalName = req.file.originalname || 'uploaded_data.txt';
       const diskFilePath = req.file.path;
@@ -76,10 +136,11 @@ export function registerVaultAndTempRoutes(app: express.Application) {
         totalLines: record.totalLines,
         previewLines: record.previewLines
       });
-    } catch (err: any) {
-      console.error('[Cloud Temp Storage] Upload Error:', err?.message || err);
-      res.status(500).json({ error: err?.message || 'Failed to save temporary file to cloud' });
-    }
+      } catch (err: any) {
+        console.error('[Cloud Temp Storage] Upload Error:', err?.message || err);
+        res.status(500).json({ error: err?.message || 'Failed to save temporary file to cloud' });
+      }
+    });
   });
 
   // Read a chunk of lines from temp file without loading whole file into memory
@@ -197,31 +258,208 @@ export function registerVaultAndTempRoutes(app: express.Application) {
   // --- Persistent Cloud File Hub Routes ---
 
   // Upload file to persistent Cloud File Hub
-  app.post('/api/cloud-files/upload', cloudFileUpload.single('file'), async (req: AuthRequest, res) => {
+  app.post('/api/cloud-files/upload', (req: AuthRequest, res) => {
+    cloudFileUpload.single('file')(req as any, res as any, async (uploadErr: any) => {
+      if (uploadErr) {
+        console.error('[Cloud File Hub] Multer Error:', uploadErr?.message || uploadErr);
+        return res.status(400).json({ error: uploadErr?.message || 'File upload rejected by server' });
+      }
+      try {
+        if (!req.file) {
+          return res.status(400).json({ error: 'No file uploaded' });
+        }
+
+        const originalName = req.file.originalname || 'uploaded_leads.txt';
+        const diskFilePath = req.file.path;
+        const sourceTab = req.body?.sourceTab || 'global';
+        const userId = req.user?.id || 'anonymous';
+        const clearPreviousDb = req.body?.clearPreviousDb === true || req.body?.clearPreviousDb === 'true';
+
+        if (clearPreviousDb) {
+          dbMaintenance.clearLeadDatabase({ excludeDiskPath: diskFilePath });
+        }
+
+        const record = await dbCloudFiles.registerCloudFile(originalName, diskFilePath, sourceTab, userId);
+
+        res.json({
+          success: true,
+          file: record
+        });
+      } catch (err: any) {
+        console.error('[Cloud File Hub] Upload Error:', err?.message || err);
+        res.status(500).json({ error: err?.message || 'Failed to register cloud file' });
+      }
+    });
+  });
+
+  // Chunked Binary Upload Pipeline (bypasses proxy 32MB request limits & handles transient drops)
+  app.post('/api/cloud-files/upload-chunk/init', (req: AuthRequest, res) => {
     try {
-      if (!req.file) {
-        return res.status(400).json({ error: 'No file uploaded' });
+      cleanupStaleChunkState();
+      const { filename, fileSize, totalChunks, chunkSize, sourceTab, clearPreviousDb, kind } = req.body || {};
+      const cleanOrig = (typeof filename === 'string' && filename.trim()) ? filename.trim() : 'uploaded_leads.txt';
+      const safeFileSize = Math.max(0, Number(fileSize) || 0);
+      const safeTotalChunks = Math.max(1, Math.min(4000, Math.floor(Number(totalChunks) || 1)));
+      const safeChunkSize = Math.max(64 * 1024, Math.min(10 * 1024 * 1024, Math.floor(Number(chunkSize) || 2 * 1024 * 1024)));
+      const normalizedKind: ChunkUploadSession['kind'] =
+        kind === 'temp' ? 'temp' : kind === 'ephemeral' ? 'ephemeral' : 'cloud';
+
+      if (safeFileSize > 1024 * 1024 * 500) {
+        return res.status(413).json({ error: 'File exceeds maximum 500 MB upload limit' });
       }
 
-      const originalName = req.file.originalname || 'uploaded_leads.txt';
-      const diskFilePath = req.file.path;
-      const sourceTab = req.body?.sourceTab || 'global';
-      const userId = req.user?.id || 'anonymous';
-      const clearPreviousDb = req.body?.clearPreviousDb === true || req.body?.clearPreviousDb === 'true';
-
-      if (clearPreviousDb) {
-        dbMaintenance.clearLeadDatabase({ excludeDiskPath: diskFilePath });
+      if (!fs.existsSync(TEMP_STORAGE_DIR)) {
+        fs.mkdirSync(TEMP_STORAGE_DIR, { recursive: true });
       }
 
-      const record = await dbCloudFiles.registerCloudFile(originalName, diskFilePath, sourceTab, userId);
+      const sessionId = `chk_${crypto.randomUUID().slice(0, 14)}`;
+      const safeExtName = cleanOrig.replace(/[^a-zA-Z0-9.-]/g, '_');
+      const partPath = path.join(TEMP_STORAGE_DIR, `${sessionId}_${safeExtName}`);
+      fs.writeFileSync(partPath, Buffer.alloc(0));
 
-      res.json({
+      chunkUploadSessions.set(sessionId, {
+        id: sessionId,
+        originalName: cleanOrig,
+        fileSize: safeFileSize,
+        totalChunks: safeTotalChunks,
+        chunkSize: safeChunkSize,
+        sourceTab: typeof sourceTab === 'string' && sourceTab.trim() ? sourceTab.trim() : 'global',
+        clearPreviousDb: clearPreviousDb === true || clearPreviousDb === 'true',
+        kind: normalizedKind,
+        userId: req.user?.id || 'anonymous',
+        partPath,
+        receivedChunks: new Set<number>(),
+        createdAtMs: Date.now(),
+        updatedAtMs: Date.now(),
+      });
+
+      res.json({ success: true, sessionId, totalChunks: safeTotalChunks, chunkSize: safeChunkSize });
+    } catch (err: any) {
+      console.error('[Chunk Upload] Init error:', err?.message || err);
+      res.status(500).json({ error: err?.message || 'Failed to initialize chunk upload' });
+    }
+  });
+
+  app.post(
+    '/api/cloud-files/upload-chunk/:sessionId',
+    express.raw({ type: '*/*', limit: '12mb' }),
+    async (req: AuthRequest, res) => {
+      try {
+        const sessionId = String(req.params.sessionId || '');
+        const session = chunkUploadSessions.get(sessionId);
+        if (!session) {
+          return res.status(404).json({ error: 'Upload session not found or expired' });
+        }
+
+        const idxRaw = req.headers['x-chunk-index'] ?? req.query.index;
+        const offsetRaw = req.headers['x-chunk-offset'] ?? req.query.offset;
+        const chunkIndex = parseInt(String(idxRaw ?? ''), 10);
+        const byteOffset = Number.isFinite(Number(offsetRaw))
+          ? Math.max(0, Math.floor(Number(offsetRaw)))
+          : chunkIndex * session.chunkSize;
+
+        if (!Number.isFinite(chunkIndex) || chunkIndex < 0 || chunkIndex >= session.totalChunks) {
+          return res.status(400).json({ error: 'Invalid chunk index' });
+        }
+
+        const payload = Buffer.isBuffer(req.body) ? req.body : Buffer.from(req.body || '');
+        if (payload.length === 0 && session.fileSize > 0) {
+          return res.status(400).json({ error: 'Empty chunk payload' });
+        }
+
+        const handle = await fs.promises.open(session.partPath, 'r+');
+        try {
+          await handle.write(payload, 0, payload.length, byteOffset);
+        } finally {
+          await handle.close();
+        }
+
+        session.receivedChunks.add(chunkIndex);
+        session.updatedAtMs = Date.now();
+
+        res.json({
+          success: true,
+          chunkIndex,
+          receivedCount: session.receivedChunks.size,
+          totalChunks: session.totalChunks,
+        });
+      } catch (err: any) {
+        console.error('[Chunk Upload] Write chunk error:', err?.message || err);
+        res.status(500).json({ error: err?.message || 'Failed to write upload chunk' });
+      }
+    }
+  );
+
+  app.post('/api/cloud-files/upload-chunk/:sessionId/complete', async (req: AuthRequest, res) => {
+    const sessionId = String(req.params.sessionId || '');
+    const session = chunkUploadSessions.get(sessionId);
+    if (!session) {
+      return res.status(404).json({ error: 'Upload session not found or expired' });
+    }
+
+    try {
+      if (session.receivedChunks.size < session.totalChunks) {
+        return res.status(400).json({
+          error: `Incomplete upload: received ${session.receivedChunks.size} of ${session.totalChunks} chunks`
+        });
+      }
+
+      chunkUploadSessions.delete(sessionId);
+
+      if (session.kind === 'temp') {
+        const record = await dbTempStorage.registerTempFile(session.originalName, session.partPath);
+        const sizeKb = (record.fileSizeBytes / 1024).toFixed(1);
+        const sizeFormatted = record.fileSizeBytes > 1024 * 1024
+          ? `${(record.fileSizeBytes / (1024 * 1024)).toFixed(2)} MB`
+          : `${sizeKb} KB`;
+        return res.json({
+          success: true,
+          tempId: record.id,
+          filename: record.originalName,
+          fileSizeBytes: record.fileSizeBytes,
+          sizeFormatted,
+          totalLines: record.totalLines,
+          previewLines: record.previewLines
+        });
+      }
+
+      if (session.kind === 'ephemeral') {
+        const token = `ephtok_${crypto.randomUUID().slice(0, 14)}`;
+        ephemeralStagedFiles.set(token, {
+          token,
+          filePath: session.partPath,
+          originalName: session.originalName,
+          createdAtMs: Date.now()
+        });
+        return res.json({
+          success: true,
+          ephemeralFileToken: token,
+          filename: session.originalName
+        });
+      }
+
+      if (session.clearPreviousDb) {
+        dbMaintenance.clearLeadDatabase({ excludeDiskPath: session.partPath });
+      }
+
+      const record = await dbCloudFiles.registerCloudFile(
+        session.originalName,
+        session.partPath,
+        session.sourceTab,
+        session.userId
+      );
+
+      return res.json({
         success: true,
         file: record
       });
     } catch (err: any) {
-      console.error('[Cloud File Hub] Upload Error:', err?.message || err);
-      res.status(500).json({ error: err?.message || 'Failed to register cloud file' });
+      console.error('[Chunk Upload] Complete error:', err?.message || err);
+      if (fs.existsSync(session.partPath)) {
+        try { fs.unlinkSync(session.partPath); } catch {}
+      }
+      chunkUploadSessions.delete(sessionId);
+      res.status(500).json({ error: err?.message || 'Failed to finalize uploaded file' });
     }
   });
 

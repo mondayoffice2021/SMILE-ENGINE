@@ -3,6 +3,7 @@
  * Offloads bulky file reading from browser memory to server disk.
  * Prevents browser tabs from hanging, freezing or crashing during massive file operations.
  */
+import { uploadFileInChunks } from './cloudFilesClient';
 
 export interface CloudTempUploadResult {
   success: boolean;
@@ -24,7 +25,9 @@ export interface CloudTempChunk {
   nextOffset: number;
 }
 
-export async function uploadFileToCloudTemp(
+const TEMP_CHUNK_THRESHOLD = 2 * 1024 * 1024;
+
+function uploadTempSingleShotXhr(
   file: File,
   onProgress?: (progressPercent: number) => void
 ): Promise<CloudTempUploadResult> {
@@ -51,20 +54,51 @@ export async function uploadFileToCloudTemp(
       } else {
         try {
           const errRes = JSON.parse(xhr.responseText);
-          reject(new Error(errRes.error || `Upload failed with status ${xhr.status}`));
+          const err: any = new Error(errRes.error || `Upload failed with status ${xhr.status}`);
+          err.status = xhr.status;
+          reject(err);
         } catch {
-          reject(new Error(`Upload failed with status ${xhr.status}`));
+          const err: any = new Error(`Upload failed with status ${xhr.status}`);
+          err.status = xhr.status;
+          reject(err);
         }
       }
     };
 
     xhr.onerror = () => {
-      reject(new Error('Network error during temporary cloud file upload'));
+      const err: any = new Error('Network error during temporary cloud file upload');
+      err.isNetworkError = true;
+      reject(err);
     };
 
     xhr.open('POST', '/api/cloud-temp/upload');
     xhr.send(formData);
   });
+}
+
+export async function uploadFileToCloudTemp(
+  file: File,
+  onProgress?: (progressPercent: number) => void
+): Promise<CloudTempUploadResult> {
+  if (file.size >= TEMP_CHUNK_THRESHOLD) {
+    return uploadFileInChunks<CloudTempUploadResult>(file, {
+      kind: 'temp',
+      onProgress,
+    });
+  }
+
+  try {
+    return await uploadTempSingleShotXhr(file, onProgress);
+  } catch (err: any) {
+    const status = Number(err?.status || 0);
+    if (err?.isNetworkError || status === 413 || status >= 500 || status === 0) {
+      return uploadFileInChunks<CloudTempUploadResult>(file, {
+        kind: 'temp',
+        onProgress,
+      });
+    }
+    throw err;
+  }
 }
 
 export async function fetchLinesFromCloudTemp(

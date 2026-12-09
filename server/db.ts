@@ -1330,31 +1330,54 @@ export const dbCloudFiles = {
 
     if (isExcel) {
       // Parse Excel spreadsheets cleanly into UTF-8 line records on disk for zero-RAM streaming & server processing
-      const workbook = XLSX.readFile(diskFilePath, { raw: false });
-      const extractedLines: string[] = [];
-      for (const sheetName of workbook.SheetNames) {
-        const sheet = workbook.Sheets[sheetName];
-        if (!sheet) continue;
-        const rows = XLSX.utils.sheet_to_json<any[]>(sheet, { header: 1, blankrows: false });
-        for (const row of rows) {
-          if (!Array.isArray(row)) continue;
-          const cells = row
-            .map((cell) => (cell === null || cell === undefined ? '' : String(cell).trim()))
-            .filter(Boolean);
-          if (cells.length > 0) {
-            extractedLines.push(cells.join(' '));
+      const workbook = XLSX.readFile(diskFilePath, {
+        raw: false,
+        cellFormula: false,
+        cellHTML: false,
+        cellStyles: false,
+      });
+      const fd = fs.openSync(destPath, 'w');
+      try {
+        let buffer: string[] = [];
+        let wroteAny = false;
+        const flush = () => {
+          if (buffer.length === 0) return;
+          const chunk = (wroteAny ? '\n' : '') + buffer.join('\n');
+          fs.writeSync(fd, chunk, null, 'utf-8');
+          wroteAny = true;
+          buffer = [];
+        };
+        for (const sheetName of workbook.SheetNames) {
+          const sheet = workbook.Sheets[sheetName];
+          if (!sheet) continue;
+          const rows = XLSX.utils.sheet_to_json<any[]>(sheet, { header: 1, blankrows: false });
+          for (const row of rows) {
+            if (!Array.isArray(row)) continue;
+            const cells = row
+              .map((cell) => (cell === null || cell === undefined ? '' : String(cell).trim()))
+              .filter(Boolean);
+            if (cells.length > 0) {
+              buffer.push(cells.join(' '));
+              if (buffer.length >= 4000) flush();
+            }
           }
         }
+        flush();
+      } finally {
+        fs.closeSync(fd);
       }
-      fs.writeFileSync(destPath, extractedLines.join('\n'), 'utf-8');
       if (diskFilePath !== destPath && fs.existsSync(diskFilePath)) {
         try { fs.unlinkSync(diskFilePath); } catch {}
       }
       stat = fs.statSync(destPath);
     } else if (diskFilePath !== destPath) {
-      fs.copyFileSync(diskFilePath, destPath);
-      if (fs.existsSync(diskFilePath)) {
-        try { fs.unlinkSync(diskFilePath); } catch {}
+      try {
+        fs.renameSync(diskFilePath, destPath);
+      } catch {
+        fs.copyFileSync(diskFilePath, destPath);
+        if (fs.existsSync(diskFilePath)) {
+          try { fs.unlinkSync(diskFilePath); } catch {}
+        }
       }
     }
 

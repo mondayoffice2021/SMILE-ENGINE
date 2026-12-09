@@ -6,6 +6,7 @@ import multer from 'multer';
 import * as XLSX from 'xlsx';
 import type express from 'express';
 import { dbCloudFiles, dbMaintenance, TEMP_STORAGE_DIR } from './db';
+import { consumeEphemeralStagedFile } from './vaultAndTempRoutes';
 import { resolveMxCached, validateSmtp, isPort25Blocked } from './networkEngine';
 import { detectMxProvider, isEmailSecurityGateway, isGenericSelfHostedProvider } from '../services/mxProviderClassifier';
 import {
@@ -1346,7 +1347,7 @@ function createTaskRecord(
 export function registerServerProcessRoutes(app: express.Application) {
   app.post('/api/server-process/start', async (req: any, res) => {
     try {
-      const { mode, fileId, rawText, filename, sourceTab, options } = req.body || {};
+      const { mode, fileId, ephemeralFileToken, rawText, filename, sourceTab, options } = req.body || {};
       if (!mode || !['clean', 'mx-sort', 'validate', 'country-sort'].includes(mode)) {
         return res.status(400).json({ error: 'Valid processing mode is required' });
       }
@@ -1358,8 +1359,24 @@ export function registerServerProcessRoutes(app: express.Application) {
       let resolvedPathInfo = resolvedFileId ? dbCloudFiles.getResolvedPath(resolvedFileId) : undefined;
       let ephemeralDiskPath: string | null = null;
 
+      if (!resolvedPathInfo && typeof ephemeralFileToken === 'string' && ephemeralFileToken.trim()) {
+        const staged = consumeEphemeralStagedFile(ephemeralFileToken.trim());
+        if (staged) {
+          ephemeralDiskPath = staged.filePath;
+          resolvedFileId = '';
+          resolvedPathInfo = {
+            filePath: staged.filePath,
+            originalName: staged.originalName,
+            totalLines: 0
+          };
+        }
+      }
+
       if (clearPreviousDb) {
-        dbMaintenance.clearLeadDatabase({ keepFileId: resolvedFileId || undefined });
+        dbMaintenance.clearLeadDatabase({
+          keepFileId: resolvedFileId || undefined,
+          excludeDiskPath: ephemeralDiskPath || undefined
+        });
         pruneCompletedServerTasks();
       } else {
         pruneCompletedServerTasks();
@@ -1465,11 +1482,16 @@ export function registerServerProcessRoutes(app: express.Application) {
   });
   const ephUpload = multer({ storage: ephStorage, limits: { fileSize: 1024 * 1024 * 500 } });
 
-  app.post('/api/server-process/start-file', ephUpload.single('file'), async (req: any, res) => {
-    try {
-      if (!req.file) {
-        return res.status(400).json({ error: 'File is required' });
+  app.post('/api/server-process/start-file', (req: any, res) => {
+    ephUpload.single('file')(req, res, async (uploadErr: any) => {
+      if (uploadErr) {
+        console.error('[Server Processor] Ephemeral Multer Error:', uploadErr?.message || uploadErr);
+        return res.status(400).json({ error: uploadErr?.message || 'File upload rejected by server' });
       }
+      try {
+        if (!req.file) {
+          return res.status(400).json({ error: 'File is required' });
+        }
       const mode = req.body?.mode as ServerProcessMode;
       if (!mode || !['clean', 'mx-sort', 'validate', 'country-sort'].includes(mode)) {
         try { fs.unlinkSync(req.file.path); } catch {}
@@ -1530,9 +1552,13 @@ export function registerServerProcessRoutes(app: express.Application) {
         success: true,
         task: serializeTask(task, true, true)
       });
-    } catch (err: any) {
-      res.status(500).json({ error: err?.message || 'Failed to start ephemeral file process' });
-    }
+      } catch (err: any) {
+        if (req.file?.path && fs.existsSync(req.file.path)) {
+          try { fs.unlinkSync(req.file.path); } catch {}
+        }
+        res.status(500).json({ error: err?.message || 'Failed to start ephemeral file process' });
+      }
+    });
   });
 
   // Real-time Server-Sent Events (SSE) live feed stream

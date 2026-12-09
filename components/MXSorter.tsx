@@ -194,6 +194,7 @@ const MXSorter: React.FC<MXSorterProps> = ({
 
   // File & Folder Upload State
   const [isReadingFile, setIsReadingFile] = useState(false);
+  const [fileUploadProgress, setFileUploadProgress] = useState<number>(0);
   const [isScanningFolder, setIsScanningFolder] = useState(false);
   const [folderScanProgress, setFolderScanProgress] = useState<{ current: number; total: number; emailsCount: number; currentFileName: string } | null>(null);
   const [uploadedFile, setUploadedFile] = useState<MXFileExtractResult | null>(null);
@@ -634,13 +635,17 @@ const MXSorter: React.FC<MXSorterProps> = ({
 
   const executeFileUpload = async (file: File, shouldUploadToServer: boolean, clearPreviousDb: boolean) => {
     setIsReadingFile(true);
+    setFileUploadProgress(0);
     setStatusText(shouldUploadToServer ? `Uploading ${file.name} to Cloud Server Repository...` : `Reading ${file.name} locally...`);
     try {
       if (shouldUploadToServer) {
         const cloudRes = await uploadToCloudFiles(
           file,
           'mx-sorter',
-          (pct) => setStatusText(`Uploading ${file.name} to Cloud Server Repository (${pct}%)...`),
+          (pct) => {
+            setFileUploadProgress(pct);
+            setStatusText(`Uploading ${file.name} to Cloud Server Repository (${pct}%)...`);
+          },
           clearPreviousDb
         );
 
@@ -669,15 +674,23 @@ const MXSorter: React.FC<MXSorterProps> = ({
       }
       setTempFileId(null);
       setTempFilename(null);
-      const isPlainTextFile = /\.(txt|csv|tsv|log|json)$/i.test(file.name);
+      const isSupportedServerFile = /\.(txt|csv|cvs|tsv|log|json|xlsx|xls)$/i.test(file.name);
 
-      if (isPlainTextFile && file.size > 15 * 1024 * 1024) {
+      if (isSupportedServerFile && file.size > 15 * 1024 * 1024) {
+        const lowerName = file.name.toLowerCase();
+        const fType = lowerName.endsWith('.xlsx') || lowerName.endsWith('.xls')
+          ? 'excel'
+          : lowerName.endsWith('.csv') || lowerName.endsWith('.cvs')
+          ? 'csv'
+          : 'txt';
         setUploadedFile({
+          fileName: file.name,
+          fileSize: file.size,
           items: [],
           emailsCount: 0,
           domainsCount: 0,
           totalUnique: 0,
-          fileType: file.name.endsWith('.csv') ? 'csv' : 'txt',
+          fileType: fType,
           rawFile: file
         } as any);
         setUploadedFolder(null);
@@ -693,6 +706,7 @@ const MXSorter: React.FC<MXSorterProps> = ({
       }
 
       const extracted = await extractTargetsForMXFromFile(file, (stats) => {
+        setFileUploadProgress(stats.percent || 0);
         setStatusText(stats.status || `Reading ${file.name} (${stats.percent}%)...`);
       });
       if (extracted.items.length === 0) {
@@ -724,9 +738,14 @@ const MXSorter: React.FC<MXSorterProps> = ({
       showToast(`Loaded ${extracted.totalUnique.toLocaleString()} targets locally from ${file.name} (not saved to DB).`);
     } catch (err: any) {
       if (shouldUploadToServer) {
-        console.warn("Cloud upload fallback to local file reader:", err);
+        console.warn("Cloud upload failed, attempting local file reader:", err);
+        if (file.size > 25 * 1024 * 1024) {
+          showToast(err?.message || `Failed uploading ${file.name} to Cloud Server.`);
+          return;
+        }
         try {
           const extracted = await extractTargetsForMXFromFile(file, (stats) => {
+            setFileUploadProgress(stats.percent || 0);
             setStatusText(stats.status || `Reading ${file.name} (${stats.percent}%)...`);
           });
           if (extracted.items.length === 0) {
@@ -734,7 +753,7 @@ const MXSorter: React.FC<MXSorterProps> = ({
             return;
           }
 
-          setUploadedFile(extracted);
+          setUploadedFile({ ...extracted, rawFile: file } as any);
           setUploadedFolder(null);
 
           const isLarge = file.size > 80 * 1024 || extracted.items.length > 400;
@@ -757,13 +776,14 @@ const MXSorter: React.FC<MXSorterProps> = ({
 
           showToast(`Loaded ${extracted.totalUnique.toLocaleString()} targets from ${file.name}`);
         } catch (innerErr: any) {
-          showToast(innerErr?.message || `Failed to process ${file.name}`);
+          showToast(innerErr?.message || err?.message || `Failed to process ${file.name}`);
         }
       } else {
         showToast(err?.message || `Failed to process ${file.name}`);
       }
     } finally {
       setIsReadingFile(false);
+      setFileUploadProgress(0);
       setStatusText('Idle');
       if (fileInputRef.current) fileInputRef.current.value = '';
     }
@@ -2146,7 +2166,23 @@ const MXSorter: React.FC<MXSorterProps> = ({
               className="hidden"
             />
 
-            {isScanningFolder ? (
+            {isReadingFile ? (
+              <div className="flex flex-col items-center gap-2 p-2" onClick={(e) => e.stopPropagation()}>
+                <div className="flex items-center gap-2 text-blue-300 font-bold text-sm">
+                  <ArrowPathIcon className="w-5 h-5 text-blue-400 animate-spin" />
+                  <span>Uploading / Reading File ({fileUploadProgress}%)</span>
+                </div>
+                <p className="text-[11px] text-gray-300 truncate max-w-[290px]">
+                  {statusText}
+                </p>
+                <div className="w-full bg-gray-800 rounded-full h-1.5 mt-1 overflow-hidden">
+                  <div
+                    className="bg-blue-500 h-1.5 rounded-full transition-all duration-150"
+                    style={{ width: `${Math.max(4, fileUploadProgress)}%` }}
+                  />
+                </div>
+              </div>
+            ) : isScanningFolder ? (
               <div className="flex flex-col items-center gap-2 p-1" onClick={(e) => e.stopPropagation()}>
                 <div className="flex items-center gap-2 text-teal-300 font-bold text-sm animate-pulse">
                   <FolderOpenIcon className="w-5 h-5 text-teal-400 animate-bounce" />

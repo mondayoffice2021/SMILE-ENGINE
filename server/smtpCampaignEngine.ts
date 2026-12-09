@@ -110,6 +110,7 @@ export interface CampaignFeedItem {
 export interface CloudRecipientRecord {
   idx: number;
   email: string;
+  role?: string;
   firstName: string;
   lastName: string;
   fullName: string;
@@ -626,6 +627,58 @@ function renderTemplateText(
   return out;
 }
 
+function deriveLeadRoleLabel(emailLower: string, rawRole?: string): string {
+  const cleaned = (rawRole || '').trim();
+  if (cleaned) return cleaned;
+  if (isRoleBasedEmail(emailLower)) {
+    const local = emailLower.split('@')[0] || '';
+    const token = local.replace(/\d+$/g, '').split(/[._\-+]+/).find(Boolean);
+    return token ? `Role (${token})` : 'Role inbox';
+  }
+  return 'Personal';
+}
+
+function formatRenderedEmailContent(
+  rawSubject: string,
+  rawBody: string,
+  bodyMode: 'plain' | 'html',
+  rec: CloudRecipientRecord,
+  headers: CampaignHeaderSettings,
+  relay?: SafeRelayMeta
+): { subject: string; text?: string; html?: string } {
+  const senderName = headers.senderName || relay?.senderName || '';
+  const senderFrom = headers.fromEmail || relay?.fromEmail || relay?.user || '';
+  const senderOrg = headers.organization || '';
+  const unsub = headers.listUnsubscribe || (senderFrom ? `mailto:${senderFrom}?subject=Unsubscribe` : '');
+
+  const subject = stripHeaderCrlf(
+    renderTemplateText(rawSubject || '(No Subject)', rec, senderName, senderFrom, senderOrg, unsub)
+  );
+  const bodyRendered = renderTemplateText(rawBody || '', rec, senderName, senderFrom, senderOrg, unsub);
+
+  if (bodyMode === 'html') {
+    const plainFallback = bodyRendered
+      .replace(/<style[\s\S]*?<\/style>/gi, '')
+      .replace(/<script[\s\S]*?<\/script>/gi, '')
+      .replace(/<br\s*\/?>/gi, '\n')
+      .replace(/<\/(p|div|tr|h[1-6]|li)>/gi, '\n')
+      .replace(/<[^>]+>/g, ' ')
+      .replace(/[ \t]+\n/g, '\n')
+      .replace(/\n{3,}/g, '\n\n')
+      .trim();
+    return {
+      subject,
+      html: bodyRendered,
+      text: plainFallback || undefined,
+    };
+  }
+
+  return {
+    subject,
+    text: bodyRendered,
+  };
+}
+
 function buildPersonalizedEmail(
   meta: SmtpCampaignMeta,
   rec: CloudRecipientRecord,
@@ -640,40 +693,23 @@ function buildPersonalizedEmail(
   const rawSubject = useTranslated && transEntry ? transEntry.subject : meta.subject;
   const rawBody = useTranslated && transEntry ? transEntry.body : meta.body;
 
-  const senderName = meta.headers.senderName || relay?.senderName || '';
-  const senderFrom = meta.headers.fromEmail || relay?.fromEmail || relay?.user || '';
-  const senderOrg = meta.headers.organization || '';
-  const unsub = meta.headers.listUnsubscribe || (senderFrom ? `mailto:${senderFrom}?subject=Unsubscribe` : '');
-
-  const subject = stripHeaderCrlf(
-    renderTemplateText(rawSubject || '(No Subject)', rec, senderName, senderFrom, senderOrg, unsub)
-  );
-  const bodyRendered = renderTemplateText(rawBody || '', rec, senderName, senderFrom, senderOrg, unsub);
-
-  if (meta.bodyMode === 'html') {
-    const plainFallback = bodyRendered
-      .replace(/<style[\s\S]*?<\/style>/gi, '')
-      .replace(/<script[\s\S]*?<\/script>/gi, '')
-      .replace(/<br\s*\/?>/gi, '\n')
-      .replace(/<\/(p|div|tr|h[1-6]|li)>/gi, '\n')
-      .replace(/<[^>]+>/g, ' ')
-      .replace(/[ \t]+\n/g, '\n')
-      .replace(/\n{3,}/g, '\n\n')
-      .trim();
-    return {
-      subject,
-      html: bodyRendered,
-      text: plainFallback || undefined,
-      assignedLanguage: rec.language,
-      translated: useTranslated,
-    };
-  }
-
+  const formatted = formatRenderedEmailContent(rawSubject, rawBody, meta.bodyMode, rec, meta.headers, relay);
   return {
-    subject,
-    text: bodyRendered,
+    ...formatted,
     assignedLanguage: rec.language,
     translated: useTranslated,
+  };
+}
+
+function buildOriginalPreviewEmail(
+  meta: SmtpCampaignMeta,
+  rec: CloudRecipientRecord,
+  relay?: SafeRelayMeta
+): { subject: string; text?: string; html?: string; assignedLanguage: string } {
+  const formatted = formatRenderedEmailContent(meta.subject, meta.body, meta.bodyMode, rec, meta.headers, relay);
+  return {
+    ...formatted,
+    assignedLanguage: 'English',
   };
 }
 
@@ -726,6 +762,7 @@ async function runCampaignProcessing(campaignId: string): Promise<void> {
     let headerChecked = false;
     let delimiter = ',';
     let colEmail = -1;
+    let colRole = -1;
     let colName = -1;
     let colFirst = -1;
     let colLast = -1;
@@ -760,11 +797,12 @@ async function runCampaignProcessing(campaignId: string): Promise<void> {
 
         const cols = splitCsvLine(line, delimiter).map((c) => c.toLowerCase().replace(/[^a-z0-9_]/g, ''));
         const looksLikeHeader = !line.includes('@') && cols.some((c) =>
-          c === 'email' || c === 'emails' || c === 'emailaddress' || c === 'mail' || c === 'country' || c === 'company'
+          c === 'email' || c === 'emails' || c === 'emailaddress' || c === 'mail' || c === 'country' || c === 'company' || c === 'role' || c === 'title'
         );
         if (looksLikeHeader) {
           cols.forEach((c, idx) => {
             if (colEmail === -1 && (c === 'email' || c === 'emails' || c === 'emailaddress' || c === 'mail' || c === 'e_mail')) colEmail = idx;
+            else if (colRole === -1 && (c === 'role' || c === 'jobtitle' || c === 'job_title' || c === 'title' || c === 'position' || c === 'department' || c === 'dept')) colRole = idx;
             else if (colFirst === -1 && (c === 'firstname' || c === 'first_name' || c === 'fname')) colFirst = idx;
             else if (colLast === -1 && (c === 'lastname' || c === 'last_name' || c === 'lname')) colLast = idx;
             else if (colName === -1 && (c === 'name' || c === 'fullname' || c === 'full_name' || c === 'contact' || c === 'contactperson')) colName = idx;
@@ -777,6 +815,7 @@ async function runCampaignProcessing(campaignId: string): Promise<void> {
       }
 
       let foundEmails: string[] = [];
+      let rawRole = '';
       let rawName = '';
       let rawFirst = '';
       let rawLast = '';
@@ -790,6 +829,7 @@ async function runCampaignProcessing(campaignId: string): Promise<void> {
         const cleaned = normalizeEmailToken(cell);
         if (cleaned?.email && cleaned.email.includes('@')) foundEmails = [cleaned.email];
         else foundEmails = extractNormalizedEmailsFromText(line).emails;
+        if (colRole >= 0) rawRole = (cols[colRole] || '').trim();
         if (colFirst >= 0) rawFirst = (cols[colFirst] || '').trim();
         if (colLast >= 0) rawLast = (cols[colLast] || '').trim();
         if (colName >= 0) rawName = (cols[colName] || '').trim();
@@ -849,6 +889,7 @@ async function runCampaignProcessing(campaignId: string): Promise<void> {
           ? `${rawFirst} ${rawLast}`
           : parsedName.fullName || explicitFull || '';
         const company = rawCompany || generateCompanyFromDomain(emailLower);
+        const role = deriveLeadRoleLabel(emailLower, rawRole);
 
         // Detect country & language (explicit country hint -> ccTLD/domain map -> offline domain classifier)
         let langInfo = detectCountryAndLanguage(emailLower, rawCountry || undefined);
@@ -875,6 +916,7 @@ async function runCampaignProcessing(campaignId: string): Promise<void> {
         recipients.push({
           idx: recipients.length,
           email: emailLower,
+          role,
           firstName,
           lastName,
           fullName,
@@ -1795,8 +1837,282 @@ export function registerSmtpCampaignRoutes(app: express.Express): void {
     });
   });
 
-  // Preview exact assigned, personalized, translated message for a single recipient
-  app.get('/api/smtp-campaigns/:id/recipients/:idx/preview', (req: AuthRequest, res) => {
+  // Lightweight streaming preview of an uploaded cloud file's parsed leads (zero full-file RAM load)
+  app.get('/api/cloud-files/:id/leads-preview', async (req: AuthRequest, res) => {
+    const fileId = asParam(req.params.id);
+    const resolved = dbCloudFiles.getResolvedPath(fileId);
+    if (!resolved || !fs.existsSync(resolved.filePath)) {
+      return res.status(404).json({ success: false, error: 'Cloud file not found' });
+    }
+
+    const limit = Math.max(10, Math.min(150, parseInt(String(req.query.limit || '80'), 10) || 80));
+    const nameOrder = normalizeNameOrder(req.query.nameOrder);
+    const skipRoleBased = req.query.skipRoleBased === 'true' || req.query.skipRoleBased === '1';
+    const skipFreeProviders = req.query.skipFreeProviders === 'true' || req.query.skipFreeProviders === '1';
+
+    const seen = new Set<string>();
+    const leads: CloudRecipientRecord[] = [];
+    let headerChecked = false;
+    let delimiter = ',';
+    let colEmail = -1;
+    let colRole = -1;
+    let colName = -1;
+    let colFirst = -1;
+    let colLast = -1;
+    let colCompany = -1;
+    let colCountry = -1;
+    let colPhone = -1;
+    let scannedLines = 0;
+
+    const stream = fs.createReadStream(resolved.filePath, { encoding: 'utf8', highWaterMark: 64 * 1024 });
+    const rl = readline.createInterface({ input: stream, crlfDelay: Infinity });
+
+    try {
+      for await (const rawLine of rl) {
+        const line = rawLine.trim();
+        if (!line) continue;
+        scannedLines++;
+
+        if (!headerChecked) {
+          headerChecked = true;
+          const tabCount = (line.match(/\t/g) || []).length;
+          const semiCount = (line.match(/;/g) || []).length;
+          const commaCount = (line.match(/,/g) || []).length;
+          if (tabCount >= commaCount && tabCount >= semiCount && tabCount > 0) delimiter = '\t';
+          else if (semiCount > commaCount && semiCount > 0) delimiter = ';';
+          else delimiter = ',';
+
+          const cols = splitCsvLine(line, delimiter).map((c) => c.toLowerCase().replace(/[^a-z0-9_]/g, ''));
+          const looksLikeHeader = !line.includes('@') && cols.some((c) =>
+            c === 'email' || c === 'emails' || c === 'emailaddress' || c === 'mail' || c === 'country' || c === 'company' || c === 'role' || c === 'title'
+          );
+          if (looksLikeHeader) {
+            cols.forEach((c, idx) => {
+              if (colEmail === -1 && (c === 'email' || c === 'emails' || c === 'emailaddress' || c === 'mail' || c === 'e_mail')) colEmail = idx;
+              else if (colRole === -1 && (c === 'role' || c === 'jobtitle' || c === 'job_title' || c === 'title' || c === 'position' || c === 'department' || c === 'dept')) colRole = idx;
+              else if (colFirst === -1 && (c === 'firstname' || c === 'first_name' || c === 'fname')) colFirst = idx;
+              else if (colLast === -1 && (c === 'lastname' || c === 'last_name' || c === 'lname')) colLast = idx;
+              else if (colName === -1 && (c === 'name' || c === 'fullname' || c === 'full_name' || c === 'contact' || c === 'contactperson')) colName = idx;
+              else if (colCompany === -1 && (c === 'company' || c === 'companyname' || c === 'company_name' || c === 'organization' || c === 'org')) colCompany = idx;
+              else if (colCountry === -1 && (c === 'country' || c === 'nation' || c === 'location' || c === 'region')) colCountry = idx;
+              else if (colPhone === -1 && (c === 'phone' || c === 'tel' || c === 'telephone' || c === 'mobile')) colPhone = idx;
+            });
+            continue;
+          }
+        }
+
+        let foundEmails: string[] = [];
+        let rawRole = '';
+        let rawName = '';
+        let rawFirst = '';
+        let rawLast = '';
+        let rawCompany = '';
+        let rawCountry = '';
+        let rawPhone = '';
+
+        if (colEmail >= 0) {
+          const cols = splitCsvLine(line, delimiter);
+          const cell = cols[colEmail] || '';
+          const cleaned = normalizeEmailToken(cell);
+          if (cleaned?.email && cleaned.email.includes('@')) foundEmails = [cleaned.email];
+          else foundEmails = extractNormalizedEmailsFromText(line).emails;
+          if (colRole >= 0) rawRole = (cols[colRole] || '').trim();
+          if (colFirst >= 0) rawFirst = (cols[colFirst] || '').trim();
+          if (colLast >= 0) rawLast = (cols[colLast] || '').trim();
+          if (colName >= 0) rawName = (cols[colName] || '').trim();
+          if (colCompany >= 0) rawCompany = (cols[colCompany] || '').trim();
+          if (colCountry >= 0) rawCountry = (cols[colCountry] || '').trim();
+          if (colPhone >= 0) rawPhone = (cols[colPhone] || '').trim();
+        } else {
+          foundEmails = extractNormalizedEmailsFromText(line).emails;
+          if (foundEmails.length === 1 && (line.includes(',') || line.includes('\t') || line.includes(';'))) {
+            const cols = splitCsvLine(line, delimiter);
+            if (cols.length >= 2) {
+              const nonEmailCols = cols.filter((c) => !c.includes('@') && c.length > 0 && c.length < 80);
+              if (nonEmailCols[0] && !/^\+?\d[\d\s\-()]{5,}$/.test(nonEmailCols[0])) rawName = nonEmailCols[0];
+              if (nonEmailCols[1]) rawCompany = nonEmailCols[1];
+              if (nonEmailCols[2]) rawCountry = nonEmailCols[2];
+            }
+          }
+        }
+
+        for (const em of foundEmails) {
+          const emailLower = em.toLowerCase().trim();
+          if (
+            emailLower.length > 254 ||
+            !/^[a-z0-9._%+-]+@[a-z0-9.-]+\.[a-z]{2,}$/.test(emailLower) ||
+            seen.has(emailLower)
+          ) {
+            continue;
+          }
+          seen.add(emailLower);
+
+          const domain = emailLower.split('@')[1] || '';
+          if (skipRoleBased && isRoleBasedEmail(emailLower)) continue;
+          if (skipFreeProviders && FREE_WEBMAIL_DOMAINS_SET.has(domain)) continue;
+
+          const explicitFull = rawName || [rawFirst, rawLast].filter(Boolean).join(' ');
+          const parsedName = parseNameFromEmail(emailLower, explicitFull || undefined, nameOrder);
+          const firstName = rawFirst || parsedName.firstName || '';
+          const lastName = rawLast || parsedName.lastName || '';
+          const fullName = rawFirst && rawLast
+            ? `${rawFirst} ${rawLast}`
+            : parsedName.fullName || explicitFull || '';
+          const company = rawCompany || generateCompanyFromDomain(emailLower);
+          const role = deriveLeadRoleLabel(emailLower, rawRole);
+
+          let langInfo = detectCountryAndLanguage(emailLower, rawCountry || undefined);
+          if (langInfo.country === 'International' && !rawCountry) {
+            try {
+              const offlineCountry = classifyCountryOffline(emailLower);
+              if (
+                offlineCountry &&
+                offlineCountry !== 'Global / International' &&
+                offlineCountry !== 'International' &&
+                offlineCountry !== 'Unknown' &&
+                offlineCountry !== 'N/A'
+              ) {
+                langInfo = detectCountryAndLanguage(emailLower, offlineCountry);
+              }
+            } catch {
+              // fallback English
+            }
+          }
+
+          leads.push({
+            idx: leads.length,
+            email: emailLower,
+            role,
+            firstName,
+            lastName,
+            fullName,
+            company,
+            phone: rawPhone,
+            country: langInfo.country || 'International',
+            language: langInfo.language || 'English',
+            status: 'pending',
+          });
+
+          if (leads.length >= limit) break;
+        }
+
+        if (leads.length >= limit || scannedLines >= limit * 15) {
+          rl.close();
+          stream.destroy();
+          break;
+        }
+      }
+    } finally {
+      rl.close();
+      stream.destroy();
+    }
+
+    res.json({
+      success: true,
+      leads,
+      totalLines: resolved.totalLines || leads.length,
+      truncated: (resolved.totalLines || 0) > leads.length,
+    });
+  });
+
+  // Independent per-lead translation + original preview (keyless, works before or during campaign)
+  app.post('/api/smtp/preview-lead-translation', async (req: AuthRequest, res) => {
+    const bodyData = req.body || {};
+    const rawRecipient = bodyData.recipient;
+    if (!rawRecipient || typeof rawRecipient.email !== 'string' || !rawRecipient.email.includes('@')) {
+      return res.status(400).json({ success: false, error: 'Valid recipient email is required.' });
+    }
+
+    const masterSubject = typeof bodyData.subject === 'string' && bodyData.subject.trim()
+      ? bodyData.subject
+      : '(No Subject)';
+    const masterBody = typeof bodyData.body === 'string' ? bodyData.body : '';
+    const mode: 'plain' | 'html' = bodyData.bodyMode === 'html' ? 'html' : 'plain';
+    const shouldTranslate = bodyData.translate !== false;
+
+    const reqHeaders = bodyData.headers && typeof bodyData.headers === 'object' ? bodyData.headers : {};
+    const safeHeaders: CampaignHeaderSettings = {
+      senderName: stripHeaderCrlf(reqHeaders.senderName),
+      fromEmail: stripHeaderCrlf(reqHeaders.fromEmail),
+      replyTo: stripHeaderCrlf(reqHeaders.replyTo),
+      organization: stripHeaderCrlf(reqHeaders.organization),
+      listUnsubscribe: stripHeaderCrlf(reqHeaders.listUnsubscribe),
+    };
+
+    const rec: CloudRecipientRecord = {
+      idx: typeof rawRecipient.idx === 'number' ? rawRecipient.idx : 0,
+      email: String(rawRecipient.email).toLowerCase().trim(),
+      role: typeof rawRecipient.role === 'string' ? rawRecipient.role : deriveLeadRoleLabel(String(rawRecipient.email).toLowerCase()),
+      firstName: typeof rawRecipient.firstName === 'string' ? rawRecipient.firstName : '',
+      lastName: typeof rawRecipient.lastName === 'string' ? rawRecipient.lastName : '',
+      fullName: typeof rawRecipient.fullName === 'string' ? rawRecipient.fullName : '',
+      company: typeof rawRecipient.company === 'string' ? rawRecipient.company : '',
+      phone: typeof rawRecipient.phone === 'string' ? rawRecipient.phone : '',
+      country: typeof rawRecipient.country === 'string' && rawRecipient.country ? rawRecipient.country : 'International',
+      language: typeof bodyData.targetLanguage === 'string' && bodyData.targetLanguage.trim()
+        ? bodyData.targetLanguage.trim()
+        : typeof rawRecipient.language === 'string' && rawRecipient.language.trim()
+        ? rawRecipient.language.trim()
+        : 'English',
+      status: 'pending',
+    };
+
+    const originalFormatted = formatRenderedEmailContent(masterSubject, masterBody, mode, rec, safeHeaders);
+    const original = {
+      ...originalFormatted,
+      assignedLanguage: 'English',
+    };
+
+    const isEnglish = rec.language.toLowerCase() === 'english';
+    if (!shouldTranslate || isEnglish) {
+      return res.json({
+        success: true,
+        recipient: rec,
+        bodyMode: mode,
+        ...originalFormatted,
+        assignedLanguage: rec.language,
+        translated: false,
+        note: isEnglish ? 'Recipient country uses English.' : 'Showing previous original message.',
+        original,
+      });
+    }
+
+    try {
+      const tr = await translateEmailContent({
+        subject: masterSubject,
+        body: masterBody,
+        targetLanguage: rec.language,
+        targetCountry: rec.country,
+      });
+      const transSubject = tr.translatedSubject || masterSubject;
+      const transBody = tr.translatedBody || masterBody;
+      const translatedFormatted = formatRenderedEmailContent(transSubject, transBody, mode, rec, safeHeaders);
+      return res.json({
+        success: true,
+        recipient: rec,
+        bodyMode: mode,
+        ...translatedFormatted,
+        assignedLanguage: rec.language,
+        translated: true,
+        note: tr.note || `Translated independently into ${rec.language}.`,
+        original,
+      });
+    } catch (err: any) {
+      return res.json({
+        success: true,
+        recipient: rec,
+        bodyMode: mode,
+        ...originalFormatted,
+        assignedLanguage: rec.language,
+        translated: false,
+        note: `Fallback to original (${err?.message || 'translation error'}).`,
+        original,
+      });
+    }
+  });
+
+  // Preview exact assigned, personalized, translated message (+ previous original) for a single recipient
+  app.get('/api/smtp-campaigns/:id/recipients/:idx/preview', async (req: AuthRequest, res) => {
     const meta = loadMeta(asParam(req.params.id));
     if (!meta) return res.status(404).json({ success: false, error: 'Campaign not found' });
     if (!canAccessCampaign(req, meta)) return res.status(403).json({ success: false, error: 'Access denied' });
@@ -1806,12 +2122,53 @@ export function registerSmtpCampaignRoutes(app: express.Express): void {
     const rec = Number.isInteger(idx) && idx >= 0 && idx < all.length ? all[idx] : undefined;
     if (!rec) return res.status(404).json({ success: false, error: 'Recipient not found' });
 
+    const forceTranslate = req.query.translate === 'true' || req.query.translate === '1';
+    const original = buildOriginalPreviewEmail(meta, rec, meta.relays[0]);
+
+    if (forceTranslate && rec.language && rec.language.toLowerCase() !== 'english') {
+      const existing = meta.translations[rec.language];
+      if (!existing || (existing.status !== 'translated' && existing.status !== 'edited')) {
+        try {
+          const tr = await translateEmailContent({
+            subject: meta.subject,
+            body: meta.body,
+            targetLanguage: rec.language,
+            targetCountry: rec.country,
+          });
+          const transSubject = tr.translatedSubject || meta.subject;
+          const transBody = tr.translatedBody || meta.body;
+          const transFormatted = formatRenderedEmailContent(
+            transSubject,
+            transBody,
+            meta.bodyMode,
+            rec,
+            meta.headers,
+            meta.relays[0]
+          );
+          return res.json({
+            success: true,
+            recipient: rec,
+            bodyMode: meta.bodyMode,
+            ...transFormatted,
+            assignedLanguage: rec.language,
+            translated: true,
+            note: tr.note || `Translated independently into ${rec.language}.`,
+            original,
+          });
+        } catch {
+          // fall through to normal buildPersonalizedEmail
+        }
+      }
+    }
+
     const rendered = buildPersonalizedEmail(meta, rec, meta.relays[0]);
     res.json({
       success: true,
       recipient: rec,
       bodyMode: meta.bodyMode,
       ...rendered,
+      note: meta.translations[rec.language]?.note,
+      original,
     });
   });
 

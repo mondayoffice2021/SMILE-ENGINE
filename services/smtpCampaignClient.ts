@@ -64,6 +64,7 @@ export interface CampaignFeedItem {
 export interface CloudRecipientRecord {
   idx: number;
   email: string;
+  role?: string;
   firstName: string;
   lastName: string;
   fullName: string;
@@ -144,6 +145,13 @@ export interface RecipientPreviewResponse {
   html?: string;
   assignedLanguage: string;
   translated: boolean;
+  note?: string;
+  original?: {
+    subject: string;
+    text?: string;
+    html?: string;
+    assignedLanguage: string;
+  };
 }
 
 function getAuthHeaders(extra?: Record<string, string>): Record<string, string> {
@@ -318,10 +326,52 @@ export async function fetchCampaignRecipients(
   return requestJson(`/api/smtp-campaigns/${encodeURIComponent(id)}/recipients?${qs.toString()}`);
 }
 
-export async function fetchRecipientPreview(id: string, idx: number): Promise<RecipientPreviewResponse> {
+export async function fetchRecipientPreview(
+  id: string,
+  idx: number,
+  translate = false
+): Promise<RecipientPreviewResponse> {
+  const qs = translate ? '?translate=true' : '';
   return requestJson<RecipientPreviewResponse>(
-    `/api/smtp-campaigns/${encodeURIComponent(id)}/recipients/${idx}/preview`
+    `/api/smtp-campaigns/${encodeURIComponent(id)}/recipients/${idx}/preview${qs}`
   );
+}
+
+export async function fetchCloudFileLeadsPreview(
+  fileId: string,
+  params?: {
+    limit?: number;
+    nameOrder?: NameOrderMode;
+    skipRoleBased?: boolean;
+    skipFreeProviders?: boolean;
+  }
+): Promise<{
+  leads: CloudRecipientRecord[];
+  totalLines: number;
+  truncated: boolean;
+}> {
+  const qs = new URLSearchParams();
+  if (params?.limit) qs.set('limit', String(params.limit));
+  if (params?.nameOrder) qs.set('nameOrder', params.nameOrder);
+  if (params?.skipRoleBased) qs.set('skipRoleBased', 'true');
+  if (params?.skipFreeProviders) qs.set('skipFreeProviders', 'true');
+  const query = qs.toString();
+  return requestJson(`/api/cloud-files/${encodeURIComponent(fileId)}/leads-preview${query ? `?${query}` : ''}`);
+}
+
+export async function previewLeadTranslation(input: {
+  subject: string;
+  body: string;
+  bodyMode: 'plain' | 'html';
+  targetLanguage?: string;
+  translate?: boolean;
+  recipient: Partial<CloudRecipientRecord> & { email: string };
+  headers?: CampaignHeaderSettings;
+}): Promise<RecipientPreviewResponse> {
+  return requestJson<RecipientPreviewResponse>('/api/smtp/preview-lead-translation', {
+    method: 'POST',
+    body: JSON.stringify(input),
+  });
 }
 
 export async function downloadCampaignReportCsv(id: string, status: 'all' | 'sent' | 'failed' = 'all', name?: string): Promise<void> {

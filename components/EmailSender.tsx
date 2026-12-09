@@ -40,7 +40,14 @@ import {
   substituteTemplateVariables,
 } from '../services/emailDeliverabilityService';
 import { evaluateGMergeTemplate } from '../services/gmergeEngine';
-import { parseNameFromEmail, generateCompanyFromDomain } from '../services/nameParser';
+import {
+  parseNameFromEmail,
+  generateCompanyFromDomain,
+  isRoleBasedEmail,
+  FREE_WEBMAIL_DOMAINS_SET,
+} from '../services/nameParser';
+import { extractNormalizedEmailsFromText } from '../services/emailSanitizer';
+import { detectCountryAndLanguage } from '../services/countryLanguageDetector';
 import { safeFetchJson, safeJsonParse } from '../services/safeFetch';
 import {
   uploadToCloudFiles,
@@ -61,6 +68,8 @@ import {
   updateCampaignTranslation,
   fetchCampaignRecipients,
   fetchRecipientPreview,
+  fetchCloudFileLeadsPreview,
+  previewLeadTranslation,
   downloadCampaignReportCsv,
   deleteSmtpCampaign,
   subscribeToSmtpCampaign,
@@ -337,6 +346,16 @@ export const EmailSender: React.FC<EmailSenderProps> = ({
   const [savingTranslation, setSavingTranslation] = useState<boolean>(false);
   const [recipientPreview, setRecipientPreview] = useState<RecipientPreviewResponse | null>(null);
   const [loadingPreview, setLoadingPreview] = useState<boolean>(false);
+  const [translatingSingleLead, setTranslatingSingleLead] = useState<boolean>(false);
+  const [previewViewMode, setPreviewViewMode] = useState<'translated' | 'original' | 'compare'>('translated');
+  const [previewSourceContext, setPreviewSourceContext] = useState<'campaign' | 'uploaded' | null>(null);
+
+  // Uploaded leads lightweight preview table state (Step 1 & Step 2)
+  const [uploadedCloudLeads, setUploadedCloudLeads] = useState<CloudRecipientRecord[]>([]);
+  const [uploadedCloudLeadsTruncated, setUploadedCloudLeadsTruncated] = useState<boolean>(false);
+  const [loadingCloudLeads, setLoadingCloudLeads] = useState<boolean>(false);
+  const [uploadedLeadsSearch, setUploadedLeadsSearch] = useState<string>('');
+  const singleLeadTranslationCacheRef = useRef<Map<string, RecipientPreviewResponse>>(new Map());
 
   const isRunningCampaign = Boolean(
     activeCampaign &&
@@ -523,12 +542,136 @@ export const EmailSender: React.FC<EmailSenderProps> = ({
     else setPlainBody(val);
   };
 
-  // Live sample preview for Step 2 (evaluates both G-Merge [[-...-]] and Curly {{...}})
+  // Lightweight streaming fetch for Selected Cloud File leads preview table
+  useEffect(() => {
+    if (!selectedCloudFile?.id) {
+      setUploadedCloudLeads([]);
+      setUploadedCloudLeadsTruncated(false);
+      return;
+    }
+    let cancelled = false;
+    setLoadingCloudLeads(true);
+    void fetchCloudFileLeadsPreview(selectedCloudFile.id, {
+      limit: 80,
+      nameOrder,
+      skipRoleBased,
+      skipFreeProviders,
+    })
+      .then((res) => {
+        if (cancelled) return;
+        setUploadedCloudLeads(res.leads || []);
+        setUploadedCloudLeadsTruncated(Boolean(res.truncated));
+      })
+      .catch(() => {
+        if (!cancelled) {
+          setUploadedCloudLeads([]);
+          setUploadedCloudLeadsTruncated(false);
+        }
+      })
+      .finally(() => {
+        if (!cancelled) setLoadingCloudLeads(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [selectedCloudFile?.id, nameOrder, skipRoleBased, skipFreeProviders]);
+
+  // Lightweight browser preview parser for Paste Emails mode (capped at 80 rows)
+  const pastedPreviewLeads = useMemo<CloudRecipientRecord[]>(() => {
+    if (selectedCloudFile || sourceMode !== 'paste' || !pasteText.trim()) return [];
+    const lines = pasteText.split(/\r?\n/);
+    const seen = new Set<string>();
+    const rows: CloudRecipientRecord[] = [];
+    for (let i = 0; i < lines.length && rows.length < 80; i++) {
+      const line = lines[i].trim();
+      if (!line || !line.includes('@')) continue;
+      const found = extractNormalizedEmailsFromText(line).emails;
+      if (found.length === 0) continue;
+
+      let rawName = '';
+      let rawCompany = '';
+      let rawCountry = '';
+      if (found.length === 1 && (line.includes(',') || line.includes('\t') || line.includes(';'))) {
+        const delim = line.includes('\t') ? '\t' : line.includes(';') ? ';' : ',';
+        const nonEmailCols = line
+          .split(delim)
+          .map((c) => c.trim().replace(/^["']|["']$/g, ''))
+          .filter((c) => c && !c.includes('@'));
+        if (nonEmailCols[0] && !/^\+?\d[\d\s\-()]{5,}$/.test(nonEmailCols[0])) rawName = nonEmailCols[0];
+        if (nonEmailCols[1]) rawCompany = nonEmailCols[1];
+        if (nonEmailCols[2]) rawCountry = nonEmailCols[2];
+      }
+
+      for (const em of found) {
+        const emailLower = em.toLowerCase().trim();
+        if (seen.has(emailLower)) continue;
+        seen.add(emailLower);
+        const domain = emailLower.split('@')[1] || '';
+        if (skipRoleBased && isRoleBasedEmail(emailLower)) continue;
+        if (skipFreeProviders && FREE_WEBMAIL_DOMAINS_SET.has(domain)) continue;
+
+        const parsed = parseNameFromEmail(emailLower, rawName || undefined, nameOrder);
+        const langInfo = detectCountryAndLanguage(emailLower, rawCountry || undefined);
+        const role = isRoleBasedEmail(emailLower)
+          ? (() => {
+              const tok = (emailLower.split('@')[0] || '').replace(/\d+$/g, '').split(/[._\-+]+/).find(Boolean);
+              return tok ? `Role (${tok})` : 'Role inbox';
+            })()
+          : 'Personal';
+
+        rows.push({
+          idx: rows.length,
+          email: emailLower,
+          role,
+          firstName: parsed.firstName || '',
+          lastName: parsed.lastName || '',
+          fullName: parsed.fullName || '',
+          company: rawCompany || generateCompanyFromDomain(emailLower),
+          phone: '',
+          country: langInfo.country || 'International',
+          language: langInfo.language || 'English',
+          status: 'pending',
+        });
+        if (rows.length >= 80) break;
+      }
+    }
+    return rows;
+  }, [selectedCloudFile, sourceMode, pasteText, nameOrder, skipRoleBased, skipFreeProviders]);
+
+  const uploadedPreviewLeads = selectedCloudFile ? uploadedCloudLeads : pastedPreviewLeads;
+
+  const filteredUploadedPreviewLeads = useMemo(() => {
+    const q = uploadedLeadsSearch.trim().toLowerCase();
+    if (!q) return uploadedPreviewLeads;
+    return uploadedPreviewLeads.filter(
+      (l) =>
+        l.email.includes(q) ||
+        (l.role || '').toLowerCase().includes(q) ||
+        l.firstName.toLowerCase().includes(q) ||
+        l.lastName.toLowerCase().includes(q) ||
+        l.company.toLowerCase().includes(q) ||
+        l.country.toLowerCase().includes(q)
+    );
+  }, [uploadedPreviewLeads, uploadedLeadsSearch]);
+
+  // Live sample preview for Step 2 (uses real uploaded leads when available, otherwise sample profiles)
+  const step2LeadPool = useMemo<Array<CloudRecipientRecord | { email: string; country: string; language: string; phone: string; firstName?: string; lastName?: string; fullName?: string; company?: string; role?: string }>>(() => {
+    if (uploadedPreviewLeads.length > 0) {
+      return uploadedPreviewLeads.slice(0, 30);
+    }
+    return SAMPLE_PREVIEW_PROFILES;
+  }, [uploadedPreviewLeads]);
+
+  const safePreviewIdx = previewSampleIdx >= 0 && previewSampleIdx < step2LeadPool.length ? previewSampleIdx : 0;
+
   const previewRendered = useMemo(() => {
-    const profile = SAMPLE_PREVIEW_PROFILES[previewSampleIdx] || SAMPLE_PREVIEW_PROFILES[0];
+    const profile = step2LeadPool[safePreviewIdx] || SAMPLE_PREVIEW_PROFILES[0];
     const [user, domain = ''] = profile.email.split('@');
-    const parsed = parseNameFromEmail(profile.email, undefined, nameOrder);
-    const company = generateCompanyFromDomain(profile.email);
+    const parsed = parseNameFromEmail(profile.email, profile.fullName || undefined, nameOrder);
+    const firstName = profile.firstName || parsed.firstName;
+    const lastName = profile.lastName || parsed.lastName;
+    const fullName = profile.fullName || parsed.fullName;
+    const company = profile.company || generateCompanyFromDomain(profile.email);
     const senderName = headers.senderName || 'Alex Morgan';
     const senderOrg = headers.organization || 'Your Company';
     const senderFrom = headers.fromEmail || relays[0]?.fromEmail || relays[0]?.user || 'hello@yourdomain.com';
@@ -541,10 +684,10 @@ export const EmailSender: React.FC<EmailSenderProps> = ({
         out = evaluateGMergeTemplate(out, {
           recipient: {
             email: profile.email,
-            name: parsed.fullName || parsed.firstName,
-            firstName: parsed.firstName,
-            lastName: parsed.lastName,
-            fullName: parsed.fullName,
+            name: fullName || firstName,
+            firstName,
+            lastName,
+            fullName,
             company,
             domain,
             user,
@@ -572,10 +715,10 @@ export const EmailSender: React.FC<EmailSenderProps> = ({
       if (out.includes('{{')) {
         out = substituteTemplateVariables(out, {
           email: profile.email,
-          firstName: parsed.firstName,
-          lastName: parsed.lastName,
-          fullName: parsed.fullName,
-          name: parsed.fullName || parsed.firstName,
+          firstName,
+          lastName,
+          fullName,
+          name: fullName || firstName,
           company,
           country: profile.country,
           phone: profile.phone,
@@ -595,12 +738,17 @@ export const EmailSender: React.FC<EmailSenderProps> = ({
         email: profile.email,
         user,
         domain,
-        fullName: parsed.fullName,
+        role: profile.role || (isRoleBasedEmail(profile.email) ? 'Role inbox' : 'Personal'),
+        firstName,
+        lastName,
+        fullName,
         company,
         country: profile.country,
+        language: profile.language,
+        phone: profile.phone,
       },
     };
-  }, [subject, activeBody, headers, relays, nameOrder, previewSampleIdx]);
+  }, [subject, activeBody, headers, relays, nameOrder, step2LeadPool, safePreviewIdx]);
 
   // Active SMTP relay summary
   const activeRelays = useMemo(
@@ -1215,16 +1363,106 @@ export const EmailSender: React.FC<EmailSenderProps> = ({
     }
   };
 
-  const handleOpenRecipientPreview = async (rec: CloudRecipientRecord) => {
+  const handleOpenRecipientPreview = async (rec: CloudRecipientRecord, forceTranslate = false) => {
     if (!activeCampaign) return;
+    setPreviewSourceContext('campaign');
     setLoadingPreview(true);
     try {
-      const preview = await fetchRecipientPreview(activeCampaign.id, rec.idx);
+      const preview = await fetchRecipientPreview(activeCampaign.id, rec.idx, forceTranslate);
       setRecipientPreview(preview);
+      setPreviewViewMode(preview.translated ? 'translated' : 'original');
     } catch (err: any) {
       showToast(err?.message || 'Could not load email preview.');
     } finally {
       setLoadingPreview(false);
+    }
+  };
+
+  const handleOpenUploadedLeadPreview = async (
+    lead: CloudRecipientRecord,
+    autoTranslateLead = false
+  ) => {
+    setPreviewSourceContext('uploaded');
+    const cacheKey = `${lead.email}|${lead.language}|${bodyMode}|${subject}|${activeBody}`;
+    const cached = singleLeadTranslationCacheRef.current.get(cacheKey);
+    if (cached && (!autoTranslateLead || cached.translated || lead.language === 'English')) {
+      setRecipientPreview(cached);
+      setPreviewViewMode(cached.translated ? 'translated' : 'original');
+      return;
+    }
+
+    if (autoTranslateLead) setTranslatingSingleLead(true);
+    else setLoadingPreview(true);
+    try {
+      const preview = await previewLeadTranslation({
+        subject: subject || '(No Subject)',
+        body: activeBody || '',
+        bodyMode,
+        targetLanguage: lead.language,
+        translate: autoTranslateLead,
+        recipient: lead,
+        headers,
+      });
+      if (preview.translated) {
+        singleLeadTranslationCacheRef.current.set(cacheKey, preview);
+      }
+      setRecipientPreview(preview);
+      setPreviewViewMode(preview.translated ? 'translated' : 'original');
+    } catch (err: any) {
+      showToast(err?.message || 'Could not load preview for this lead.');
+    } finally {
+      setLoadingPreview(false);
+      setTranslatingSingleLead(false);
+    }
+  };
+
+  const handleLoadIndependentTranslation = async () => {
+    if (!recipientPreview || translatingSingleLead) return;
+    const rec = recipientPreview.recipient;
+    setTranslatingSingleLead(true);
+    try {
+      if (previewSourceContext === 'campaign' && activeCampaign) {
+        const preview = await fetchRecipientPreview(activeCampaign.id, rec.idx, true);
+        setRecipientPreview(preview);
+        setPreviewViewMode('translated');
+      } else {
+        const cacheKey = `${rec.email}|${rec.language}|${bodyMode}|${subject}|${activeBody}`;
+        const preview = await previewLeadTranslation({
+          subject: subject || '(No Subject)',
+          body: activeBody || '',
+          bodyMode,
+          targetLanguage: rec.language,
+          translate: true,
+          recipient: rec,
+          headers,
+        });
+        if (preview.translated) {
+          singleLeadTranslationCacheRef.current.set(cacheKey, preview);
+        }
+        setRecipientPreview(preview);
+        setPreviewViewMode('translated');
+      }
+    } catch (err: any) {
+      showToast(err?.message || 'Could not translate this lead.');
+    } finally {
+      setTranslatingSingleLead(false);
+    }
+  };
+
+  const previewNavList = previewSourceContext === 'campaign' ? queueItems : filteredUploadedPreviewLeads;
+  const currentPreviewPos = recipientPreview
+    ? previewNavList.findIndex((item) => item.idx === recipientPreview.recipient.idx && item.email === recipientPreview.recipient.email)
+    : -1;
+
+  const handleStepPreviewLead = (delta: -1 | 1) => {
+    if (currentPreviewPos < 0) return;
+    const target = previewNavList[currentPreviewPos + delta];
+    if (!target) return;
+    const keepTranslated = previewViewMode === 'translated' || previewViewMode === 'compare';
+    if (previewSourceContext === 'campaign') {
+      void handleOpenRecipientPreview(target, keepTranslated);
+    } else {
+      void handleOpenUploadedLeadPreview(target, keepTranslated);
     }
   };
 
@@ -1773,9 +2011,9 @@ export const EmailSender: React.FC<EmailSenderProps> = ({
             </div>
           )}
 
-          {/* Selected Cloud File Summary */}
+          {/* Selected Cloud File Header */}
           {selectedCloudFile && (
-            <div className="pt-4 border-t border-slate-800 space-y-2.5">
+            <div className="pt-4 border-t border-slate-800 space-y-3">
               <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
                 <div className="flex items-center gap-2.5 min-w-0">
                   <CheckCircle2 className="w-4 h-4 text-emerald-400 shrink-0" />
@@ -1826,20 +2064,114 @@ export const EmailSender: React.FC<EmailSenderProps> = ({
                   )}
                 </div>
               </div>
-              {selectedCloudFile.previewLines && selectedCloudFile.previewLines.length > 0 && (
-                <div className="bg-slate-950 border border-slate-800/80 rounded-lg px-3.5 py-2.5 text-xs font-mono text-slate-400 space-y-1 overflow-x-auto">
-                  {selectedCloudFile.previewLines.slice(0, 4).map((line, i) => (
-                    <div key={i} className="truncate">
-                      {line}
-                    </div>
-                  ))}
-                  {selectedCloudFile.totalLines > 4 && (
-                    <div className="text-slate-500 tabular-nums">
-                      + {(selectedCloudFile.totalLines - 4).toLocaleString()} more lines stored on server
-                    </div>
-                  )}
+            </div>
+          )}
+
+          {/* Small Scrollable Uploaded Leads Session Table */}
+          {(selectedCloudFile || uploadedPreviewLeads.length > 0) && (
+            <div className="border border-slate-800 rounded-xl overflow-hidden bg-slate-950/60">
+              <div className="px-4 py-2.5 border-b border-slate-800 flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                <div className="flex items-center gap-2 text-xs text-slate-300 tabular-nums">
+                  <span className="font-medium text-white">Uploaded leads</span>
+                  <span className="text-slate-600" aria-hidden="true">·</span>
+                  <span className="text-slate-400">
+                    {loadingCloudLeads
+                      ? 'Reading preview…'
+                      : `${filteredUploadedPreviewLeads.length.toLocaleString()} shown${
+                          uploadedCloudLeadsTruncated && selectedCloudFile
+                            ? ` of ${selectedCloudFile.totalLines.toLocaleString()} lines`
+                            : ''
+                        }`}
+                  </span>
                 </div>
-              )}
+                <div className="relative sm:w-64">
+                  <Search className="w-3.5 h-3.5 text-slate-500 absolute left-2.5 top-1/2 -translate-y-1/2" />
+                  <input
+                    type="text"
+                    value={uploadedLeadsSearch}
+                    onChange={(e) => setUploadedLeadsSearch(e.target.value)}
+                    placeholder="Filter role, name, company, country…"
+                    className="w-full pl-8 pr-2.5 py-1 text-xs bg-slate-900 border border-slate-800 rounded-md text-white placeholder-slate-500 focus:outline-none focus:border-blue-500"
+                  />
+                </div>
+              </div>
+
+              <div className="max-h-64 overflow-y-auto overflow-x-auto">
+                <table className="w-full text-xs">
+                  <thead className="sticky top-0 z-10 bg-slate-950 text-slate-400 border-b border-slate-800">
+                    <tr>
+                      <th className="text-right font-medium px-3 py-2 w-10">#</th>
+                      <th className="text-left font-medium px-3 py-2">Role</th>
+                      <th className="text-left font-medium px-3 py-2">First name</th>
+                      <th className="text-left font-medium px-3 py-2">Last name</th>
+                      <th className="text-left font-medium px-3 py-2">Company</th>
+                      <th className="text-left font-medium px-3 py-2">Email</th>
+                      <th className="text-left font-medium px-3 py-2">Country</th>
+                      <th className="text-right font-medium px-3 py-2">Message</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-800/70">
+                    {loadingCloudLeads && uploadedPreviewLeads.length === 0 ? (
+                      <tr>
+                        <td colSpan={8} className="px-4 py-6 text-center text-slate-400">
+                          <Loader2 className="w-4 h-4 animate-spin inline-block mr-2 text-blue-400" />
+                          Loading leads…
+                        </td>
+                      </tr>
+                    ) : filteredUploadedPreviewLeads.length === 0 ? (
+                      <tr>
+                        <td colSpan={8} className="px-4 py-6 text-center text-slate-500">
+                          No leads match this filter.
+                        </td>
+                      </tr>
+                    ) : (
+                      filteredUploadedPreviewLeads.map((lead) => (
+                        <tr key={`${lead.idx}-${lead.email}`} className="hover:bg-slate-900/80">
+                          <td className="px-3 py-2 text-right font-mono text-slate-500 tabular-nums">
+                            {lead.idx + 1}
+                          </td>
+                          <td
+                            className={`px-3 py-2 whitespace-nowrap truncate max-w-[130px] ${
+                              (lead.role || '').startsWith('Role') ? 'text-amber-300' : 'text-slate-300'
+                            }`}
+                            title={lead.role || 'Personal'}
+                          >
+                            {lead.role || 'Personal'}
+                          </td>
+                          <td className="px-3 py-2 text-slate-200 whitespace-nowrap truncate max-w-[120px]">
+                            {lead.firstName || '—'}
+                          </td>
+                          <td className="px-3 py-2 text-slate-200 whitespace-nowrap truncate max-w-[120px]">
+                            {lead.lastName || '—'}
+                          </td>
+                          <td className="px-3 py-2 text-slate-300 whitespace-nowrap truncate max-w-[150px]">
+                            {lead.company || '—'}
+                          </td>
+                          <td className="px-3 py-2 font-mono text-white whitespace-nowrap truncate max-w-[200px]">
+                            {lead.email}
+                          </td>
+                          <td className="px-3 py-2 text-slate-400 whitespace-nowrap">
+                            {lead.country}
+                            {lead.language && lead.language !== 'English' ? (
+                              <span className="text-slate-500"> · {lead.language}</span>
+                            ) : null}
+                          </td>
+                          <td className="px-3 py-2 text-right whitespace-nowrap">
+                            <button
+                              type="button"
+                              onClick={() => void handleOpenUploadedLeadPreview(lead, false)}
+                              className="text-blue-400 hover:text-blue-300 inline-flex items-center gap-1"
+                            >
+                              <Eye className="w-3 h-3" />
+                              <span>View / Translate</span>
+                            </button>
+                          </td>
+                        </tr>
+                      ))
+                    )}
+                  </tbody>
+                </table>
+              </div>
             </div>
           )}
 
@@ -2210,22 +2542,54 @@ export const EmailSender: React.FC<EmailSenderProps> = ({
               </div>
 
               <div className="bg-slate-950 border border-slate-800 rounded-xl overflow-hidden">
-                <div className="px-4 py-2.5 border-b border-slate-800 flex items-center justify-between gap-2 text-xs text-slate-400">
+                <div className="px-4 py-2.5 border-b border-slate-800 flex flex-wrap items-center justify-between gap-2 text-xs text-slate-400">
                   <span className="font-medium text-slate-200 whitespace-nowrap">Live preview</span>
-                  <select
-                    aria-label="Choose sample recipient email"
-                    value={previewSampleIdx}
-                    onChange={(e) => setPreviewSampleIdx(Number(e.target.value) || 0)}
-                    className="max-w-[220px] px-2 py-1 text-[11px] font-mono bg-slate-900 border border-slate-800 rounded text-slate-200 focus:outline-none focus:border-blue-500"
-                  >
-                    {SAMPLE_PREVIEW_PROFILES.map((p, idx) => (
-                      <option key={p.email} value={idx}>
-                        {p.email}
-                      </option>
-                    ))}
-                  </select>
+                  <div className="flex items-center gap-2">
+                    <select
+                      aria-label="Choose recipient lead"
+                      value={safePreviewIdx}
+                      onChange={(e) => setPreviewSampleIdx(Number(e.target.value) || 0)}
+                      className="max-w-[190px] px-2 py-1 text-[11px] font-mono bg-slate-900 border border-slate-800 rounded text-slate-200 focus:outline-none focus:border-blue-500"
+                    >
+                      {step2LeadPool.map((p, idx) => (
+                        <option key={`${p.email}-${idx}`} value={idx}>
+                          {p.email}
+                        </option>
+                      ))}
+                    </select>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const selectedLead: CloudRecipientRecord = {
+                          idx: safePreviewIdx,
+                          email: previewRendered.meta.email,
+                          role: previewRendered.meta.role,
+                          firstName: previewRendered.meta.firstName,
+                          lastName: previewRendered.meta.lastName,
+                          fullName: previewRendered.meta.fullName,
+                          company: previewRendered.meta.company,
+                          phone: previewRendered.meta.phone,
+                          country: previewRendered.meta.country,
+                          language: previewRendered.meta.language,
+                          status: 'pending',
+                        };
+                        void handleOpenUploadedLeadPreview(
+                          selectedLead,
+                          previewRendered.meta.language.toLowerCase() !== 'english'
+                        );
+                      }}
+                      className="inline-flex items-center gap-1 px-2 py-1 text-[11px] font-medium text-blue-400 hover:text-blue-300 bg-slate-900 border border-slate-800 rounded whitespace-nowrap"
+                    >
+                      <Languages className="w-3 h-3" />
+                      <span>Translate / Previous</span>
+                    </button>
+                  </div>
                 </div>
                 <div className="px-4 py-2 border-b border-slate-800 bg-slate-900/40 text-[11px] text-slate-400 truncate">
+                  <span>
+                    Role: <span className="text-slate-200">{previewRendered.meta.role}</span>
+                  </span>
+                  <span className="mx-1.5 text-slate-600">·</span>
                   <span>
                     Name: <span className="text-slate-200">{previewRendered.meta.fullName || '(empty)'}</span>
                   </span>
@@ -2234,7 +2598,7 @@ export const EmailSender: React.FC<EmailSenderProps> = ({
                     Company: <span className="text-slate-200">{previewRendered.meta.company || '(webmail)'}</span>
                   </span>
                   <span className="mx-1.5 text-slate-600">·</span>
-                  <span className="font-mono text-slate-300">{previewRendered.meta.domain}</span>
+                  <span className="text-slate-300">{previewRendered.meta.country}</span>
                 </div>
                 <div className="px-4 py-2.5 border-b border-slate-800 text-xs">
                   <span className="text-slate-500 mr-2">Subject:</span>
@@ -3380,24 +3744,26 @@ export const EmailSender: React.FC<EmailSenderProps> = ({
                   </div>
                 </div>
 
-                <div className="overflow-x-auto">
+                <div className="max-h-[420px] overflow-y-auto overflow-x-auto">
                   <table className="w-full text-sm">
-                    <thead className="text-xs text-slate-400 border-b border-slate-800 bg-slate-950/40">
+                    <thead className="sticky top-0 z-10 text-xs text-slate-400 border-b border-slate-800 bg-slate-950">
                       <tr>
-                        <th className="text-right font-medium px-4 py-2.5 w-14">#</th>
-                        <th className="text-left font-medium px-4 py-2.5">Email</th>
-                        <th className="text-left font-medium px-4 py-2.5">Arranged name</th>
-                        <th className="text-left font-medium px-4 py-2.5">Company</th>
-                        <th className="text-left font-medium px-4 py-2.5">Country</th>
-                        <th className="text-left font-medium px-4 py-2.5">Language</th>
-                        <th className="text-left font-medium px-4 py-2.5">Status</th>
-                        <th className="text-right font-medium px-6 py-2.5">Message</th>
+                        <th className="text-right font-medium px-3 py-2.5 w-12">#</th>
+                        <th className="text-left font-medium px-3 py-2.5">Role</th>
+                        <th className="text-left font-medium px-3 py-2.5">First name</th>
+                        <th className="text-left font-medium px-3 py-2.5">Last name</th>
+                        <th className="text-left font-medium px-3 py-2.5">Company</th>
+                        <th className="text-left font-medium px-3 py-2.5">Email</th>
+                        <th className="text-left font-medium px-3 py-2.5">Country</th>
+                        <th className="text-left font-medium px-3 py-2.5">Language</th>
+                        <th className="text-left font-medium px-3 py-2.5">Status</th>
+                        <th className="text-right font-medium px-5 py-2.5">Message</th>
                       </tr>
                     </thead>
                     <tbody className="divide-y divide-slate-800/80">
                       {activeCampaign.totalRecipients === 0 ? (
                         <tr>
-                          <td colSpan={8} className="px-6 py-10 text-center text-sm text-slate-400">
+                          <td colSpan={10} className="px-6 py-10 text-center text-sm text-slate-400">
                             {activeCampaign.status === 'processing'
                               ? 'Reading and cleaning your cloud list…'
                               : 'No recipients prepared yet.'}
@@ -3405,58 +3771,72 @@ export const EmailSender: React.FC<EmailSenderProps> = ({
                         </tr>
                       ) : queueItems.length === 0 ? (
                         <tr>
-                          <td colSpan={8} className="px-6 py-10 text-center text-sm text-slate-400">
+                          <td colSpan={10} className="px-6 py-10 text-center text-sm text-slate-400">
                             {loadingQueue ? 'Loading page…' : 'No recipients match the current filter.'}
                           </td>
                         </tr>
                       ) : (
-                        queueItems.map((rec) => (
-                          <tr key={rec.idx} className="hover:bg-slate-800/30">
-                            <td className="px-4 py-2.5 text-right font-mono text-xs text-slate-500 tabular-nums">
-                              {(rec.idx + 1).toLocaleString()}
-                            </td>
-                            <td className="px-4 py-2.5 font-mono text-xs text-white whitespace-nowrap">
-                              {rec.email}
-                            </td>
-                            <td className="px-4 py-2.5 text-xs text-slate-200 truncate max-w-[160px]">
-                              {rec.fullName || rec.firstName || '—'}
-                            </td>
-                            <td className="px-4 py-2.5 text-xs text-slate-300 truncate max-w-[160px]">
-                              {rec.company || '—'}
-                            </td>
-                            <td className="px-4 py-2.5 text-xs text-slate-400 whitespace-nowrap">
-                              {rec.country}
-                            </td>
-                            <td className="px-4 py-2.5 text-xs text-slate-200 whitespace-nowrap">
-                              {rec.language}
-                            </td>
-                            <td className="px-4 py-2.5 text-xs whitespace-nowrap" title={rec.error || rec.response || ''}>
-                              {rec.status === 'sent' ? (
-                                <span className="text-emerald-400 tabular-nums">
-                                  Sent{rec.latencyMs !== undefined ? ` · ${rec.latencyMs} ms` : ''}
-                                </span>
-                              ) : rec.status === 'failed' ? (
-                                <span className="text-rose-400">
-                                  Failed{rec.error ? ` · ${rec.error.slice(0, 32)}` : ''}
-                                </span>
-                              ) : rec.status === 'sending' ? (
-                                <span className="text-sky-400">Sending…</span>
-                              ) : (
-                                <span className="text-slate-500">Pending</span>
-                              )}
-                            </td>
-                            <td className="px-6 py-2.5 text-right whitespace-nowrap">
-                              <button
-                                type="button"
-                                onClick={() => void handleOpenRecipientPreview(rec)}
-                                className="text-xs text-slate-300 hover:text-white inline-flex items-center gap-1"
+                        queueItems.map((rec) => {
+                          const roleLabel = rec.role || (isRoleBasedEmail(rec.email) ? 'Role inbox' : 'Personal');
+                          return (
+                            <tr key={rec.idx} className="hover:bg-slate-800/30">
+                              <td className="px-3 py-2.5 text-right font-mono text-xs text-slate-500 tabular-nums">
+                                {(rec.idx + 1).toLocaleString()}
+                              </td>
+                              <td
+                                className={`px-3 py-2.5 text-xs whitespace-nowrap truncate max-w-[120px] ${
+                                  roleLabel.startsWith('Role') ? 'text-amber-300' : 'text-slate-300'
+                                }`}
+                                title={roleLabel}
                               >
-                                <Mail className="w-3.5 h-3.5 text-slate-400" />
-                                <span>Preview</span>
-                              </button>
-                            </td>
-                          </tr>
-                        ))
+                                {roleLabel}
+                              </td>
+                              <td className="px-3 py-2.5 text-xs text-slate-200 truncate max-w-[110px]">
+                                {rec.firstName || '—'}
+                              </td>
+                              <td className="px-3 py-2.5 text-xs text-slate-200 truncate max-w-[110px]">
+                                {rec.lastName || '—'}
+                              </td>
+                              <td className="px-3 py-2.5 text-xs text-slate-300 truncate max-w-[150px]">
+                                {rec.company || '—'}
+                              </td>
+                              <td className="px-3 py-2.5 font-mono text-xs text-white whitespace-nowrap">
+                                {rec.email}
+                              </td>
+                              <td className="px-3 py-2.5 text-xs text-slate-400 whitespace-nowrap">
+                                {rec.country}
+                              </td>
+                              <td className="px-3 py-2.5 text-xs text-slate-200 whitespace-nowrap">
+                                {rec.language}
+                              </td>
+                              <td className="px-3 py-2.5 text-xs whitespace-nowrap" title={rec.error || rec.response || ''}>
+                                {rec.status === 'sent' ? (
+                                  <span className="text-emerald-400 tabular-nums">
+                                    Sent{rec.latencyMs !== undefined ? ` · ${rec.latencyMs} ms` : ''}
+                                  </span>
+                                ) : rec.status === 'failed' ? (
+                                  <span className="text-rose-400">
+                                    Failed{rec.error ? ` · ${rec.error.slice(0, 32)}` : ''}
+                                  </span>
+                                ) : rec.status === 'sending' ? (
+                                  <span className="text-sky-400">Sending…</span>
+                                ) : (
+                                  <span className="text-slate-500">Pending</span>
+                                )}
+                              </td>
+                              <td className="px-5 py-2.5 text-right whitespace-nowrap">
+                                <button
+                                  type="button"
+                                  onClick={() => void handleOpenRecipientPreview(rec)}
+                                  className="text-xs text-blue-400 hover:text-blue-300 inline-flex items-center gap-1"
+                                >
+                                  <Mail className="w-3.5 h-3.5" />
+                                  <span>Preview</span>
+                                </button>
+                              </td>
+                            </tr>
+                          );
+                        })
                       )}
                     </tbody>
                   </table>
@@ -3706,7 +4086,7 @@ export const EmailSender: React.FC<EmailSenderProps> = ({
       )}
 
       {/* =================================================================== */}
-      {/* MODAL: PER-RECIPIENT ASSIGNED EMAIL PREVIEW                         */}
+      {/* MODAL: INDEPENDENT PER-LEAD TRANSLATION & PREVIOUS PREVIEW          */}
       {/* =================================================================== */}
       {(recipientPreview || loadingPreview) && (
         <div
@@ -3715,7 +4095,11 @@ export const EmailSender: React.FC<EmailSenderProps> = ({
             if (e.target === e.currentTarget) setRecipientPreview(null);
           }}
         >
-          <div className="w-full max-w-2xl bg-slate-900 border border-slate-800 rounded-xl overflow-hidden">
+          <div
+            className={`w-full bg-slate-900 border border-slate-800 rounded-xl overflow-hidden transition-all ${
+              previewViewMode === 'compare' ? 'max-w-5xl' : 'max-w-2xl'
+            }`}
+          >
             {loadingPreview && !recipientPreview ? (
               <div className="p-10 text-center text-sm text-slate-400">
                 <Loader2 className="w-5 h-5 animate-spin mx-auto mb-2 text-blue-400" />
@@ -3723,42 +4107,229 @@ export const EmailSender: React.FC<EmailSenderProps> = ({
               </div>
             ) : recipientPreview ? (
               <>
-                <div className="px-6 py-4 border-b border-slate-800 flex items-center justify-between gap-4">
-                  <div className="min-w-0">
-                    <h3 className="text-sm font-semibold text-white font-mono truncate">
-                      {recipientPreview.recipient.email}
-                    </h3>
-                    <p className="text-xs text-slate-400 mt-0.5">
-                      {recipientPreview.recipient.country}
+                <div className="px-6 py-4 border-b border-slate-800 flex items-start justify-between gap-4">
+                  <div className="min-w-0 space-y-1">
+                    <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5">
+                      <h3 className="text-sm font-semibold text-white font-mono truncate">
+                        {recipientPreview.recipient.email}
+                      </h3>
+                      {recipientPreview.recipient.role && (
+                        <>
+                          <span className="text-slate-600" aria-hidden="true">·</span>
+                          <span className="text-xs text-amber-300">{recipientPreview.recipient.role}</span>
+                        </>
+                      )}
+                    </div>
+                    <p className="text-xs text-slate-400">
+                      {[recipientPreview.recipient.firstName, recipientPreview.recipient.lastName].filter(Boolean).join(' ') || 'No personal name'}
+                      {recipientPreview.recipient.company ? ` · ${recipientPreview.recipient.company}` : ''}
                       <span className="mx-1.5 text-slate-600">·</span>
-                      Assigned language: <span className="text-slate-200">{recipientPreview.assignedLanguage}</span>
-                      {recipientPreview.translated ? ' (translated)' : ' (original)'}
+                      {recipientPreview.recipient.country} ({recipientPreview.assignedLanguage})
                     </p>
                   </div>
-                  <button
-                    type="button"
-                    onClick={() => setRecipientPreview(null)}
-                    aria-label="Close preview"
-                    className="text-slate-400 hover:text-white p-1"
-                  >
-                    <X className="w-5 h-5" />
-                  </button>
+                  <div className="flex items-center gap-1.5 shrink-0">
+                    {currentPreviewPos >= 0 && (
+                      <>
+                        <button
+                          type="button"
+                          disabled={currentPreviewPos <= 0 || loadingPreview || translatingSingleLead}
+                          onClick={() => handleStepPreviewLead(-1)}
+                          aria-label="Previous lead"
+                          className="p-1.5 text-slate-400 hover:text-white bg-slate-950 border border-slate-800 rounded disabled:opacity-40"
+                        >
+                          <ChevronLeft className="w-4 h-4" />
+                        </button>
+                        <button
+                          type="button"
+                          disabled={currentPreviewPos >= previewNavList.length - 1 || loadingPreview || translatingSingleLead}
+                          onClick={() => handleStepPreviewLead(1)}
+                          aria-label="Next lead"
+                          className="p-1.5 text-slate-400 hover:text-white bg-slate-950 border border-slate-800 rounded disabled:opacity-40"
+                        >
+                          <ChevronRight className="w-4 h-4" />
+                        </button>
+                      </>
+                    )}
+                    <button
+                      type="button"
+                      onClick={() => setRecipientPreview(null)}
+                      aria-label="Close preview"
+                      className="text-slate-400 hover:text-white p-1.5"
+                    >
+                      <X className="w-5 h-5" />
+                    </button>
+                  </div>
                 </div>
-                <div className="px-6 py-3 border-b border-slate-800 text-xs bg-slate-950/60">
-                  <span className="text-slate-500 mr-2">Subject:</span>
-                  <span className="text-white font-medium">{recipientPreview.subject}</span>
+
+                {/* Format Switcher: Translated vs Previous (Original) vs Side-by-side */}
+                <div className="px-6 py-2.5 border-b border-slate-800 bg-slate-950/70 flex flex-wrap items-center justify-between gap-2">
+                  <div className="inline-flex p-0.5 bg-slate-900 border border-slate-800 rounded-lg">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        if (
+                          !recipientPreview.translated &&
+                          recipientPreview.assignedLanguage.toLowerCase() !== 'english'
+                        ) {
+                          void handleLoadIndependentTranslation();
+                        } else {
+                          setPreviewViewMode('translated');
+                        }
+                      }}
+                      className={`px-3 py-1 text-xs font-medium rounded-md transition-colors whitespace-nowrap ${
+                        previewViewMode === 'translated'
+                          ? 'bg-slate-800 text-white'
+                          : 'text-slate-400 hover:text-slate-200'
+                      }`}
+                    >
+                      Translated ({recipientPreview.assignedLanguage})
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setPreviewViewMode('original')}
+                      className={`px-3 py-1 text-xs font-medium rounded-md transition-colors whitespace-nowrap ${
+                        previewViewMode === 'original'
+                          ? 'bg-slate-800 text-white'
+                          : 'text-slate-400 hover:text-slate-200'
+                      }`}
+                    >
+                      Previous (Original)
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        if (
+                          !recipientPreview.translated &&
+                          recipientPreview.assignedLanguage.toLowerCase() !== 'english'
+                        ) {
+                          void handleLoadIndependentTranslation().then(() => setPreviewViewMode('compare'));
+                        } else {
+                          setPreviewViewMode('compare');
+                        }
+                      }}
+                      className={`px-3 py-1 text-xs font-medium rounded-md transition-colors whitespace-nowrap ${
+                        previewViewMode === 'compare'
+                          ? 'bg-slate-800 text-white'
+                          : 'text-slate-400 hover:text-slate-200'
+                      }`}
+                    >
+                      Compare
+                    </button>
+                  </div>
+
+                  <div className="flex items-center gap-2 text-xs">
+                    {recipientPreview.assignedLanguage.toLowerCase() === 'english' ? (
+                      <span className="text-slate-400">English recipient (uses original)</span>
+                    ) : translatingSingleLead ? (
+                      <span className="inline-flex items-center gap-1.5 text-sky-400">
+                        <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                        <span>Translating {recipientPreview.assignedLanguage}…</span>
+                      </span>
+                    ) : !recipientPreview.translated ? (
+                      <button
+                        type="button"
+                        onClick={() => void handleLoadIndependentTranslation()}
+                        className="inline-flex items-center gap-1.5 px-3 py-1 text-xs font-medium text-white bg-blue-600 hover:bg-blue-500 rounded-md transition-colors whitespace-nowrap"
+                      >
+                        <Languages className="w-3.5 h-3.5" />
+                        <span>Load {recipientPreview.assignedLanguage} translation</span>
+                      </button>
+                    ) : (
+                      <span className="text-emerald-400">
+                        {recipientPreview.note || `Loaded ${recipientPreview.assignedLanguage} format`}
+                      </span>
+                    )}
+                  </div>
                 </div>
-                {recipientPreview.bodyMode === 'html' && recipientPreview.html ? (
-                  <iframe
-                    sandbox=""
-                    title="Personalized recipient preview"
-                    srcDoc={recipientPreview.html}
-                    className="w-full h-[380px] bg-white"
-                  />
+
+                {previewViewMode === 'compare' ? (
+                  <div className="grid grid-cols-1 md:grid-cols-2 divide-y md:divide-y-0 md:divide-x divide-slate-800">
+                    {/* Left: Previous (Original) */}
+                    <div className="flex flex-col">
+                      <div className="px-5 py-2 border-b border-slate-800 text-[11px] font-medium text-slate-400 bg-slate-950/40">
+                        Previous (Original English)
+                      </div>
+                      <div className="px-5 py-2.5 border-b border-slate-800 text-xs">
+                        <span className="text-slate-500 mr-1.5">Subject:</span>
+                        <span className="text-slate-200 font-medium">
+                          {recipientPreview.original?.subject || recipientPreview.subject}
+                        </span>
+                      </div>
+                      {recipientPreview.bodyMode === 'html' && (recipientPreview.original?.html || recipientPreview.html) ? (
+                        <iframe
+                          sandbox=""
+                          title="Previous original preview"
+                          srcDoc={recipientPreview.original?.html || recipientPreview.html}
+                          className="w-full h-[360px] bg-white"
+                        />
+                      ) : (
+                        <pre className="p-5 text-xs text-slate-300 whitespace-pre-wrap font-sans leading-relaxed max-h-[360px] overflow-y-auto bg-slate-950/30">
+                          {recipientPreview.original?.text ?? recipientPreview.text ?? ''}
+                        </pre>
+                      )}
+                    </div>
+
+                    {/* Right: Translated */}
+                    <div className="flex flex-col">
+                      <div className="px-5 py-2 border-b border-slate-800 text-[11px] font-medium text-sky-400 bg-slate-950/40">
+                        Translated ({recipientPreview.assignedLanguage})
+                      </div>
+                      <div className="px-5 py-2.5 border-b border-slate-800 text-xs">
+                        <span className="text-slate-500 mr-1.5">Subject:</span>
+                        <span className="text-white font-medium">{recipientPreview.subject}</span>
+                      </div>
+                      {recipientPreview.bodyMode === 'html' && recipientPreview.html ? (
+                        <iframe
+                          sandbox=""
+                          title="Translated preview"
+                          srcDoc={recipientPreview.html}
+                          className="w-full h-[360px] bg-white"
+                        />
+                      ) : (
+                        <pre className="p-5 text-xs text-slate-100 whitespace-pre-wrap font-sans leading-relaxed max-h-[360px] overflow-y-auto bg-slate-950/30">
+                          {recipientPreview.text || ''}
+                        </pre>
+                      )}
+                    </div>
+                  </div>
+                ) : previewViewMode === 'original' && recipientPreview.original ? (
+                  <>
+                    <div className="px-6 py-3 border-b border-slate-800 text-xs bg-slate-950/60">
+                      <span className="text-slate-500 mr-2">Subject (Original):</span>
+                      <span className="text-white font-medium">{recipientPreview.original.subject}</span>
+                    </div>
+                    {recipientPreview.bodyMode === 'html' && recipientPreview.original.html ? (
+                      <iframe
+                        sandbox=""
+                        title="Previous original email preview"
+                        srcDoc={recipientPreview.original.html}
+                        className="w-full h-[380px] bg-white"
+                      />
+                    ) : (
+                      <pre className="p-6 text-sm text-slate-200 whitespace-pre-wrap font-sans leading-relaxed max-h-[380px] overflow-y-auto bg-slate-950/40">
+                        {recipientPreview.original.text || ''}
+                      </pre>
+                    )}
+                  </>
                 ) : (
-                  <pre className="p-6 text-sm text-slate-200 whitespace-pre-wrap font-sans leading-relaxed max-h-[380px] overflow-y-auto bg-slate-950/40">
-                    {recipientPreview.text || ''}
-                  </pre>
+                  <>
+                    <div className="px-6 py-3 border-b border-slate-800 text-xs bg-slate-950/60">
+                      <span className="text-slate-500 mr-2">Subject:</span>
+                      <span className="text-white font-medium">{recipientPreview.subject}</span>
+                    </div>
+                    {recipientPreview.bodyMode === 'html' && recipientPreview.html ? (
+                      <iframe
+                        sandbox=""
+                        title="Personalized recipient preview"
+                        srcDoc={recipientPreview.html}
+                        className="w-full h-[380px] bg-white"
+                      />
+                    ) : (
+                      <pre className="p-6 text-sm text-slate-200 whitespace-pre-wrap font-sans leading-relaxed max-h-[380px] overflow-y-auto bg-slate-950/40">
+                        {recipientPreview.text || ''}
+                      </pre>
+                    )}
+                  </>
                 )}
               </>
             ) : null}

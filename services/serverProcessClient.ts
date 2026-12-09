@@ -1,3 +1,5 @@
+import { uploadFileInChunks } from './cloudFilesClient';
+
 export type ServerProcessMode = 'clean' | 'mx-sort' | 'validate' | 'country-sort';
 
 export interface LiveFeedEntry {
@@ -30,6 +32,8 @@ export interface ServerProcessTaskResponse<T = any> {
   error?: string;
 }
 
+const EPHEMERAL_CHUNK_THRESHOLD = 2 * 1024 * 1024;
+
 export async function startServerProcess<T = any>(params: {
   mode: ServerProcessMode;
   fileId?: string | null;
@@ -39,22 +43,53 @@ export async function startServerProcess<T = any>(params: {
   sourceTab?: string;
   options?: Record<string, any>;
 }): Promise<ServerProcessTaskResponse<T>> {
-  if (params.file) {
-    const fd = new FormData();
-    fd.append('file', params.file);
-    fd.append('mode', params.mode);
-    fd.append('sourceTab', params.sourceTab || params.mode);
-    fd.append('options', JSON.stringify(params.options || {}));
+  let ephemeralFileToken: string | undefined;
 
-    const res = await fetch('/api/server-process/start-file', {
-      method: 'POST',
-      body: fd
-    });
-    const data = await res.json().catch(() => ({}));
-    if (!res.ok || !data?.success || !data?.task) {
-      throw new Error(data?.error || `Ephemeral file process failed (${res.status})`);
+  if (params.file) {
+    if (params.file.size >= EPHEMERAL_CHUNK_THRESHOLD) {
+      const staged = await uploadFileInChunks<{ success: boolean; ephemeralFileToken: string }>(params.file, {
+        kind: 'ephemeral',
+        sourceTab: params.sourceTab || params.mode,
+      });
+      ephemeralFileToken = staged.ephemeralFileToken;
+    } else {
+      try {
+        const fd = new FormData();
+        fd.append('file', params.file);
+        fd.append('mode', params.mode);
+        fd.append('sourceTab', params.sourceTab || params.mode);
+        fd.append('options', JSON.stringify(params.options || {}));
+
+        const res = await fetch('/api/server-process/start-file', {
+          method: 'POST',
+          body: fd
+        });
+        const data = await res.json().catch(() => ({}));
+        if (res.ok && data?.success && data?.task) {
+          return data.task as ServerProcessTaskResponse<T>;
+        }
+        if (res.status !== 413 && res.status < 500) {
+          throw new Error(data?.error || `Ephemeral file process failed (${res.status})`);
+        }
+      } catch (err: any) {
+        if (err?.message && !/fetch|network|failed|413|5\d\d/i.test(err.message)) {
+          throw err;
+        }
+      }
+      const staged = await uploadFileInChunks<{ success: boolean; ephemeralFileToken: string }>(params.file, {
+        kind: 'ephemeral',
+        sourceTab: params.sourceTab || params.mode,
+      });
+      ephemeralFileToken = staged.ephemeralFileToken;
     }
-    return data.task as ServerProcessTaskResponse<T>;
+  } else if (!params.fileId && params.rawText && params.rawText.length >= EPHEMERAL_CHUNK_THRESHOLD && params.options?.ephemeral) {
+    const safeName = params.filename || `ephemeral_${params.mode}.txt`;
+    const file = new File([params.rawText], safeName, { type: 'text/plain' });
+    const staged = await uploadFileInChunks<{ success: boolean; ephemeralFileToken: string }>(file, {
+      kind: 'ephemeral',
+      sourceTab: params.sourceTab || params.mode,
+    });
+    ephemeralFileToken = staged.ephemeralFileToken;
   }
 
   const res = await fetch('/api/server-process/start', {
@@ -63,7 +98,8 @@ export async function startServerProcess<T = any>(params: {
     body: JSON.stringify({
       mode: params.mode,
       fileId: params.fileId || undefined,
-      rawText: params.rawText || undefined,
+      ephemeralFileToken,
+      rawText: ephemeralFileToken ? undefined : (params.rawText || undefined),
       filename: params.filename || undefined,
       sourceTab: params.sourceTab || params.mode,
       options: params.options || {}
