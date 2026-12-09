@@ -417,6 +417,61 @@ const LANGUAGE_PROFILES: Record<string, LanguageProfile> = {
       [/Dear (?:Sir\/Madam|Customer|Partner|Team)/gi, 'السادة الكرام،'],
       [/Best regards|Kind regards|Sincerely/gi, 'مع خالص التحيات والتقدير،']
     ]
+  },
+
+  'Serbian': {
+    greetings: ['Поштовани,', 'Добар дан,'],
+    closings: ['С поштовањем,', 'Срдачан поздрав,'],
+    partnership: 'Понуда за пословну сарадњу са {{company}}',
+    inquiry: 'Пословни упит у вези са вашим производима и услугама',
+    catalog: 'Захтев за каталог и услове сарадње за {{company}}',
+    proposal: 'Пословни предлог и сарадња за {{company}}',
+    collaboration: 'Могућност пословне сарадње са {{company}}',
+    synergy: 'Потенцијална синергија између наших компанија',
+    intro: 'Обраћам вам се поводом потенцијалне пословне сарадње са {{company}}.',
+    interestInProducts: 'Веома смо заинтересовани за ваше производе и услуге.',
+    requestDetails: 'Да ли бисте могли да нам пошаљете више детаља и информација?',
+    hearingFromYou: 'Радујемо се вашем одговору.',
+    thankYou: 'Хвала вам на издвојеном времену и пажњи.',
+    subjectTemplates: {
+      'partnership': 'Понуда за сарадњу са {{company}}',
+      'inquiry': 'Пословни упит о вашим производима',
+      'proposal': 'Пословни предлог за {{company}}'
+    },
+    commonReplacements: [
+      [/Dear (?:Sir\/Madam|Customer|Partner|Team)[,]?/gi, 'Поштовани,'],
+      [/Hello(?: there)?[,]?/gi, 'Добар дан,'],
+      [/(?:Best|Kind) regards[,]??|Sincerely[,]??|Yours faithfully[,]??/gi, 'С поштовањем,'],
+      [/Thank you(?: for your time)?/gi, 'Хвала вам на издвојеном времену'],
+      [/Action Required/gi, 'Потребна радња']
+    ]
+  },
+
+  'Russian': {
+    greetings: ['Уважаемые коллеги,', 'Здравствуйте,'],
+    closings: ['С уважением,', 'С наилучшими пожеланиями,'],
+    partnership: 'Предложение о сотрудничестве с {{company}}',
+    inquiry: 'Деловой запрос по вашей продукции и услугам',
+    catalog: 'Запрос каталога и условий работы для {{company}}',
+    proposal: 'Коммерческое предложение для {{company}}',
+    collaboration: 'Возможность делового партнерства с {{company}}',
+    synergy: 'Потенциальная синергия между нашими компаниями',
+    intro: 'Обращаюсь к вам по поводу возможного делового сотрудничества с {{company}}.',
+    interestInProducts: 'Мы заинтересованы в вашей продукции и возможностях сотрудничества.',
+    requestDetails: 'Не могли бы вы предоставить более подробную информацию?',
+    hearingFromYou: 'Будем рады вашему ответу.',
+    thankYou: 'Благодарим за ваше время и внимание.',
+    subjectTemplates: {
+      'partnership': 'Предложение о сотрудничестве с {{company}}',
+      'inquiry': 'Деловой запрос о вашей продукции'
+    },
+    commonReplacements: [
+      [/Dear (?:Sir\/Madam|Customer|Partner|Team)[,]?/gi, 'Уважаемые коллеги,'],
+      [/Hello(?: there)?[,]?/gi, 'Здравствуйте,'],
+      [/(?:Best|Kind) regards[,]??|Sincerely[,]??|Yours faithfully[,]??/gi, 'С уважением,'],
+      [/Thank you(?: for your time)?/gi, 'Благодарим за внимание'],
+      [/Action Required/gi, 'Требуется действие']
+    ]
   }
 };
 
@@ -617,130 +672,357 @@ export function getLanguageCode(langOrCountry: string): string {
 
 // In-memory cache to guarantee sub-millisecond responses on repeated queries
 const TRANSLATION_CACHE = new Map<string, string>();
+const MAX_SEGMENT_CACHE_ENTRIES = 2500;
+const TRANSLATION_UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36';
+
+function setTranslationCache(key: string, val: string): void {
+  if (TRANSLATION_CACHE.size >= MAX_SEGMENT_CACHE_ENTRIES) {
+    const oldest = TRANSLATION_CACHE.keys().next().value;
+    if (oldest !== undefined) TRANSLATION_CACHE.delete(oldest);
+  }
+  TRANSLATION_CACHE.set(key, val);
+}
 
 /**
- * Translates text (plain or HTML) while preserving {{variables}} and HTML markup.
- * Uses a 3-tier neural translation cascade:
- * Tier 1: Google GTX Neural API (fastest, high fidelity)
- * Tier 2: Lingva Mirror API (robust fallback)
- * Tier 3: MyMemory API (high accuracy sentence translation)
- * Tier 4: Multilingual B2B dictionary & rule engine
+ * Protects {{handlebars}} and [[-GMerge-]] tokens using Unicode mathematical
+ * brackets (⟦0⟧, ⟦1⟧) which are never transliterated by Cyrillic, Arabic,
+ * Greek, or Asian neural translation engines.
  */
-async function translateTextWithTokens(text: string, targetLangCode: string, targetLanguageName?: string): Promise<string> {
-  if (!text || !text.trim() || targetLangCode === 'en') return text;
+function protectVariables(text: string): { masked: string; tokens: string[] } {
+  const tokens: string[] = [];
+  const masked = text.replace(/(\{\{[^}]+\}\}|\[\[[^\]]+\]\])/g, (match) => {
+    const id = tokens.length;
+    tokens.push(match);
+    return `⟦${id}⟧`;
+  });
+  return { masked, tokens };
+}
 
-  const cacheKey = `${targetLangCode}:::${text}`;
-  if (TRANSLATION_CACHE.has(cacheKey)) {
-    return TRANSLATION_CACHE.get(cacheKey)!;
+function restoreVariables(text: string, tokens: string[]): string {
+  if (tokens.length === 0) return text;
+  return text.replace(/⟦\s*(\d+)\s*⟧/g, (full, idxStr) => {
+    const idx = parseInt(idxStr, 10);
+    return Number.isFinite(idx) && idx >= 0 && idx < tokens.length ? tokens[idx] : full;
+  });
+}
+
+function decodeTextEntitiesForTranslation(text: string): string {
+  return text
+    .replace(/&nbsp;/gi, ' ')
+    .replace(/&amp;/gi, '&')
+    .replace(/&quot;/gi, '"')
+    .replace(/&#39;|&apos;/gi, "'")
+    .replace(/&rsquo;/gi, "'")
+    .replace(/&lsquo;/gi, "'")
+    .replace(/&ldquo;|&rdquo;/gi, '"')
+    .replace(/&ndash;/gi, '–')
+    .replace(/&mdash;/gi, '—');
+}
+
+function hasTranslatableLetters(text: string): boolean {
+  const withoutVarsAndEntities = text
+    .replace(/⟦\d+⟧/g, '')
+    .replace(/&[a-z0-9#]+;/gi, '')
+    .replace(/https?:\/\/\S+/gi, '')
+    .replace(/\b[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}\b/gi, '');
+  return /\p{L}/u.test(withoutVarsAndEntities);
+}
+
+/**
+ * Batch translates plain-text chunks using multiple q= parameters via clients5,
+ * with GTX / Lingva / MyMemory fallbacks if any endpoint throttles.
+ */
+async function translatePlainBatch(items: string[], targetLangCode: string): Promise<string[] | null> {
+  if (items.length === 0) return [];
+
+  // Tier 1: clients5.google.com batch POST (returns 1-to-1 translated array)
+  try {
+    const body = new URLSearchParams();
+    for (const item of items) {
+      body.append('q', item);
+    }
+    const res = await fetch(
+      `https://clients5.google.com/translate_a/t?client=dict-chrome-ex&sl=auto&tl=${encodeURIComponent(targetLangCode)}`,
+      {
+        method: 'POST',
+        headers: {
+          'User-Agent': TRANSLATION_UA,
+          'Accept': 'application/json, text/plain, */*',
+          'Content-Type': 'application/x-www-form-urlencoded;charset=UTF-8',
+        },
+        body: body.toString(),
+        signal: AbortSignal.timeout(7000),
+      }
+    );
+
+    if (res.ok) {
+      const data = await res.json();
+      if (Array.isArray(data) && data.length === items.length) {
+        const mapped = data.map((entry: any) =>
+          typeof entry === 'string'
+            ? entry
+            : Array.isArray(entry) && typeof entry[0] === 'string'
+              ? entry[0]
+              : ''
+        );
+        if (mapped.every((m) => typeof m === 'string' && m.length > 0)) {
+          return mapped;
+        }
+      }
+    }
+  } catch {
+    // Fall through to Tier 2
   }
 
-  // 1. Protect template variables like {{first_name}}, {{company}} AND G-Merge shortcodes like [[-Email-]], [[-Domain-]], [[-Company-]]
-  const tokenMap: Array<{ id: number; original: string }> = [];
-  let tokenCounter = 0;
-  const protectedTokens = text.replace(/(\{\{[^}]+\}\}|\[\[[^\]]+\]\])/g, (match) => {
-    const id = tokenCounter++;
-    tokenMap.push({ id, original: match });
-    return `___VARTKN_${id}___`;
-  });
-
-  // 2. Protect HTML tags like <p>, </p>, <br>, <strong>, <a>, <table>
-  const tagMap: Array<{ id: number; original: string }> = [];
-  let tagCounter = 0;
-  const protectedWithTags = protectedTokens.replace(/(<[^>]+>)/g, (match) => {
-    const id = tagCounter++;
-    tagMap.push({ id, original: match });
-    return `___TAGTKN_${id}___`;
-  });
-
-  let rawTranslated = '';
-
-  // --- TIER 1: Google GTX Neural Translation ---
+  // Tier 2: Google GTX (joined by safe numeric separator)
   try {
-    const usePost = protectedWithTags.length > 1500;
+    const SEPARATOR = '\n⟦99999⟧\n';
+    const joined = items.join(SEPARATOR);
+    const usePost = joined.length > 1500;
     const gtxBase = `https://translate.googleapis.com/translate_a/single?client=gtx&sl=auto&tl=${encodeURIComponent(targetLangCode)}&dt=t`;
-    const gtxUrl = usePost ? gtxBase : `${gtxBase}&q=${encodeURIComponent(protectedWithTags)}`;
+    const gtxUrl = usePost ? gtxBase : `${gtxBase}&q=${encodeURIComponent(joined)}`;
     const res = await fetch(gtxUrl, {
       method: usePost ? 'POST' : 'GET',
       headers: {
-        'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36',
+        'User-Agent': TRANSLATION_UA,
         'Accept': 'application/json, text/plain, */*',
-        ...(usePost ? { 'Content-Type': 'application/x-www-form-urlencoded;charset=UTF-8' } : {})
+        ...(usePost ? { 'Content-Type': 'application/x-www-form-urlencoded;charset=UTF-8' } : {}),
       },
-      ...(usePost ? { body: new URLSearchParams({ q: protectedWithTags }).toString() } : {}),
-      signal: AbortSignal.timeout(5500)
+      ...(usePost ? { body: new URLSearchParams({ q: joined }).toString() } : {}),
+      signal: AbortSignal.timeout(6000),
     });
 
     if (res.ok) {
       const data = await res.json();
       if (Array.isArray(data) && Array.isArray(data[0])) {
         const assembled = data[0].map((chunk: any) => (chunk && chunk[0]) || '').join('');
-        if (assembled && assembled.trim().length > 0) {
-          rawTranslated = assembled;
+        if (items.length === 1 && assembled.trim()) {
+          return [assembled];
+        }
+        const splitParts = assembled.split(/\s*⟦\s*99999\s*⟧\s*/);
+        if (splitParts.length === items.length && splitParts.every((p) => p.length > 0)) {
+          return splitParts;
         }
       }
     }
-  } catch (err: any) {
-    // Continue to next tier
+  } catch {
+    // Fall through to Tier 3/4
   }
 
-  // --- TIER 2: Lingva Mirror API ---
-  if (!rawTranslated) {
+  // Tier 3 & 4: Per-segment fallback (Lingva -> MyMemory)
+  const perItemResults: string[] = [];
+  let translatedAny = false;
+  for (const item of items) {
+    let translated = '';
     try {
-      const lingvaUrl = `https://lingva.ml/api/v1/en/${targetLangCode}/${encodeURIComponent(protectedWithTags)}`;
+      const lingvaUrl = `https://lingva.ml/api/v1/en/${encodeURIComponent(targetLangCode)}/${encodeURIComponent(item.slice(0, 1200))}`;
       const res = await fetch(lingvaUrl, {
-        headers: { 'User-Agent': 'Mozilla/5.0' },
-        signal: AbortSignal.timeout(4000)
+        headers: { 'User-Agent': TRANSLATION_UA },
+        signal: AbortSignal.timeout(4000),
       });
       if (res.ok) {
         const data = await res.json();
         if (data?.translation && typeof data.translation === 'string') {
-          rawTranslated = data.translation;
+          translated = data.translation;
         }
       }
     } catch {}
+
+    if (!translated) {
+      try {
+        const myMemUrl = `https://api.mymemory.translated.net/get?q=${encodeURIComponent(item.slice(0, 500))}&langpair=en|${encodeURIComponent(targetLangCode)}`;
+        const res = await fetch(myMemUrl, {
+          headers: { 'User-Agent': TRANSLATION_UA },
+          signal: AbortSignal.timeout(4000),
+        });
+        if (res.ok) {
+          const data = await res.json();
+          const trans = data?.responseData?.translatedText;
+          if (trans && typeof trans === 'string' && !trans.toLowerCase().includes('quota exceeded') && !trans.toLowerCase().includes('mymemory')) {
+            translated = trans;
+          }
+        }
+      } catch {}
+    }
+
+    if (translated) {
+      translatedAny = true;
+      perItemResults.push(translated);
+    } else {
+      perItemResults.push(item);
+    }
   }
 
-  // --- TIER 3: MyMemory Translation API ---
-  if (!rawTranslated) {
-    try {
-      const myMemUrl = `https://api.mymemory.translated.net/get?q=${encodeURIComponent(protectedWithTags.slice(0, 500))}&langpair=en|${targetLangCode}`;
-      const res = await fetch(myMemUrl, {
-        headers: { 'User-Agent': 'Mozilla/5.0' },
-        signal: AbortSignal.timeout(4500)
+  return translatedAny ? perItemResults : null;
+}
+
+async function translatePlainItemsChunked(
+  items: string[],
+  targetLangCode: string
+): Promise<{ map: Map<string, string>; translatedCount: number }> {
+  const unique = Array.from(new Set(items)).filter(Boolean);
+  const resultMap = new Map<string, string>();
+  const pending: string[] = [];
+  let translatedCount = 0;
+
+  for (const u of unique) {
+    const cached = TRANSLATION_CACHE.get(`${targetLangCode}::seg::${u}`);
+    if (cached !== undefined) {
+      resultMap.set(u, cached);
+      translatedCount++;
+    } else {
+      pending.push(u);
+    }
+  }
+
+  // Batch up to 22 items / 2800 chars per request
+  let cursor = 0;
+  while (cursor < pending.length) {
+    const batch: string[] = [];
+    let chars = 0;
+    while (cursor < pending.length && batch.length < 22 && (chars === 0 || chars + pending[cursor].length <= 2800)) {
+      batch.push(pending[cursor]);
+      chars += pending[cursor].length;
+      cursor++;
+    }
+
+    const translated = await translatePlainBatch(batch, targetLangCode);
+    for (let i = 0; i < batch.length; i++) {
+      const orig = batch[i];
+      const out = translated && translated[i] ? translated[i] : orig;
+      resultMap.set(orig, out);
+      if (translated && translated[i]) {
+        translatedCount++;
+        setTranslationCache(`${targetLangCode}::seg::${orig}`, out);
+      }
+    }
+  }
+
+  return { map: resultMap, translatedCount };
+}
+
+/**
+ * Translates text (plain or HTML) while keeping all HTML tags, <style>/<script>
+ * blocks, CSS, and {{variables}} / [[-GMerge-]] shortcodes 100% intact across
+ * Latin, Cyrillic, Arabic, Greek, and Asian scripts.
+ */
+async function translateTextWithTokens(text: string, targetLangCode: string, targetLanguageName?: string): Promise<string> {
+  if (!text || !text.trim() || targetLangCode === 'en') return text;
+
+  const cacheKey = `${targetLangCode}:::${text}`;
+  const fullCached = TRANSLATION_CACHE.get(cacheKey);
+  if (fullCached !== undefined) {
+    return fullCached;
+  }
+
+  const looksLikeHtml = /<\/[a-z][a-z0-9-]*>|<(?:!DOCTYPE|html|head|body|table|tr|td|th|div|p|span|a|br|hr|img|strong|b|em|i|u|s|h[1-6]|ul|ol|li|section|header|footer|style|font|center|small)\b[^>]*>/i.test(text);
+
+  if (looksLikeHtml) {
+    // Split HTML so <style>, <script>, <!--comments-->, and every <tag> remain untouched
+    const HTML_SPLIT_RE = /(<style\b[^>]*>[\s\S]*?<\/style>|<script\b[^>]*>[\s\S]*?<\/script>|<!--[\s\S]*?-->|<![A-Z][^>]*>|<[^>]+>)/gi;
+    const parts = text.split(HTML_SPLIT_RE);
+
+    interface HtmlTextJob {
+      partIndex: number;
+      leadWs: string;
+      trailWs: string;
+      maskedCore: string;
+      tokens: string[];
+    }
+
+    const jobs: HtmlTextJob[] = [];
+    for (let i = 0; i < parts.length; i += 2) {
+      const rawSeg = parts[i];
+      if (!rawSeg) continue;
+      const wsMatch = rawSeg.match(/^(\s*)([\s\S]*?)(\s*)$/);
+      const leadWs = wsMatch?.[1] || '';
+      const rawCore = wsMatch?.[2] || '';
+      const trailWs = wsMatch?.[3] || '';
+      if (!rawCore) continue;
+
+      const decodedCore = decodeTextEntitiesForTranslation(rawCore).trim();
+      if (!decodedCore) continue;
+
+      const { masked, tokens } = protectVariables(decodedCore);
+      if (!hasTranslatableLetters(masked)) continue;
+
+      jobs.push({
+        partIndex: i,
+        leadWs,
+        trailWs,
+        maskedCore: masked,
+        tokens,
       });
-      if (res.ok) {
-        const data = await res.json();
-        const trans = data?.responseData?.translatedText;
-        if (trans && typeof trans === 'string' && !trans.toLowerCase().includes('quota exceeded') && !trans.toLowerCase().includes('mymemory')) {
-          rawTranslated = trans;
+    }
+
+    if (jobs.length > 0) {
+      const { map: translatedMap, translatedCount } = await translatePlainItemsChunked(
+        jobs.map((j) => j.maskedCore),
+        targetLangCode
+      );
+
+      const offlineProfile = targetLanguageName ? LANGUAGE_PROFILES[targetLanguageName] : undefined;
+
+      for (const job of jobs) {
+        let translatedMasked = translatedMap.get(job.maskedCore) || job.maskedCore;
+        if (translatedCount === 0 && offlineProfile) {
+          for (const [re, repl] of offlineProfile.commonReplacements) {
+            translatedMasked = translatedMasked.replace(re, repl);
+          }
         }
+        const safeText = translatedMasked
+          .replace(/</g, '&lt;')
+          .replace(/>/g, '&gt;');
+        const restored = restoreVariables(safeText, job.tokens);
+        parts[job.partIndex] = `${job.leadWs}${restored}${job.trailWs}`;
       }
-    } catch {}
+
+      const finalHtml = parts.join('');
+      if (translatedCount > 0) {
+        setTranslationCache(cacheKey, finalHtml);
+      }
+      return finalHtml;
+    }
+
+    return text;
   }
 
-  // If neural translation succeeded, restore placeholders
-  if (rawTranslated) {
-    let result = rawTranslated;
-
-    // Restore HTML tags (allowing for potential spaces inserted by translator engine)
-    tagMap.forEach(({ id, original }) => {
-      result = result.replace(new RegExp(`___\\s*TAGTKN_${id}\\s*___`, 'gi'), original);
-    });
-
-    // Restore template variables (allowing for potential spaces inserted by translator engine)
-    tokenMap.forEach(({ id, original }) => {
-      result = result.replace(new RegExp(`___\\s*VARTKN_${id}\\s*___`, 'gi'), original);
-    });
-
-    TRANSLATION_CACHE.set(cacheKey, result);
-    return result;
+  // Plain text / Subject path
+  const { masked, tokens } = protectVariables(text);
+  if (!hasTranslatableLetters(masked)) {
+    return text;
   }
 
-  // --- TIER 4: Rule-based multilingual dictionary & business phrase profile ---
+  // For long plain-text bodies, split by paragraphs so every paragraph translates cleanly
+  if (masked.length > 1500 && masked.includes('\n')) {
+    const paragraphs = masked.split(/\n{2,}/);
+    const nonEmpty = paragraphs.filter((p) => p.trim() && hasTranslatableLetters(p));
+    if (nonEmpty.length > 0) {
+      const { map, translatedCount } = await translatePlainItemsChunked(nonEmpty, targetLangCode);
+      if (translatedCount > 0) {
+        const rebuilt = masked.replace(/[^\n][\s\S]*?(?=\n{2,}|$)/g, (block) => {
+          if (!block.trim() || !hasTranslatableLetters(block)) return block;
+          return map.get(block) || block;
+        });
+        const finalPlain = restoreVariables(rebuilt, tokens);
+        setTranslationCache(cacheKey, finalPlain);
+        return finalPlain;
+      }
+    }
+  }
+
+  const batchResult = await translatePlainBatch([masked], targetLangCode);
+  if (batchResult && batchResult[0]) {
+    const restored = restoreVariables(batchResult[0], tokens);
+    setTranslationCache(cacheKey, restored);
+    return restored;
+  }
+
+  // Offline B2B rule profile fallback
   if (targetLanguageName) {
     const profileResult = translateWithLanguageProfile(text, text, targetLanguageName);
     const fallbackText = text.trim().startsWith('<') ? profileResult.body : profileResult.subject;
-    TRANSLATION_CACHE.set(cacheKey, fallbackText);
+    setTranslationCache(cacheKey, fallbackText);
     return fallbackText;
   }
 
