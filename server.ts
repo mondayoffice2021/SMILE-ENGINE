@@ -33,6 +33,7 @@ import { registerVaultAndTempRoutes } from "./server/vaultAndTempRoutes";
 import { registerCompanyDiscoveryRoutes } from "./server/companyDiscoveryRoutes";
 import { registerServerProcessRoutes } from "./server/serverProcessor";
 import { registerBatchSortRoutes } from "./server/batchSortRoutes";
+import { registerSmtpCampaignRoutes } from "./server/smtpCampaignEngine";
 import { resolveMxCached, validateSmtp, runWithConcurrency, isPort25Blocked } from "./server/networkEngine";
 
 // Network MX & SMTP validation helpers live in ./server/networkEngine.ts
@@ -75,6 +76,7 @@ async function startServer() {
   registerCompanyDiscoveryRoutes(app);
   registerServerProcessRoutes(app);
   registerBatchSortRoutes(app);
+  registerSmtpCampaignRoutes(app);
 
   // API Routes
   app.get("/api/health", (req, res) => {

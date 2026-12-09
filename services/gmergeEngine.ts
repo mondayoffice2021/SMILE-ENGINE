@@ -346,7 +346,18 @@ class ExpressionEvaluator {
 
       // Check if left is empty/undefined -> substitute fallback
       if (leftVal === undefined || leftVal === null || leftVal === '') {
-        return this.evaluateExpression(rightPart);
+        const evaluatedRight = this.evaluateExpression(rightPart);
+        if (
+          (evaluatedRight === undefined || evaluatedRight === null || evaluatedRight === '') &&
+          rightPart.length > 0 &&
+          !(rightPart.startsWith('"') && rightPart.endsWith('"')) &&
+          !(rightPart.startsWith("'") && rightPart.endsWith("'")) &&
+          !/^-[a-zA-Z][a-zA-Z0-9_]*-$/.test(rightPart) &&
+          !rightPart.includes('(')
+        ) {
+          return rightPart;
+        }
+        return evaluatedRight;
       }
       return leftVal;
     }
@@ -445,6 +456,11 @@ class ExpressionEvaluator {
     // Number literal
     if (/^-?\d+(\.\d+)?$/.test(trimmed)) {
       return parseFloat(trimmed);
+    }
+
+    // Standalone predefined G-Merge variable: -Email-, -Domain-, -Company-, -FirstName-, etc.
+    if (/^-[a-zA-Z][a-zA-Z0-9_]*-$/.test(trimmed)) {
+      return this.lookupVariable(trimmed);
     }
 
     // Braced database column identifier: {purchase date}
@@ -649,13 +665,22 @@ class ExpressionEvaluator {
       }
       return '';
     }
-    if (lower === '-fullname-') return rec.name || rec.firstName || '';
-    if (lower === '-company-') return rec.company || '';
+    if (lower === '-fullname-' || lower === '-name-') {
+      return rec.fullName || rec.name || [rec.firstName, rec.lastName].filter(Boolean).join(' ') || '';
+    }
+    if (lower === '-company-' || lower === '-companyname-') return rec.company || '';
     if (lower === '-domain-') {
       if (rec.domain) return rec.domain;
       if (rec.email && rec.email.includes('@')) return rec.email.split('@')[1];
       return '';
     }
+    if (lower === '-country-') return rec.country || custom.country || '';
+    if (lower === '-phone-') return rec.phone || custom.phone || '';
+    if (lower === '-language-') return rec.language || custom.language || '';
+    if (lower === '-sendername-') return custom.senderName || custom.sender_name || '';
+    if (lower === '-senderemail-' || lower === '-senderfrom-') return custom.senderFrom || custom.sender_email || '';
+    if (lower === '-senderorg-' || lower === '-organization-') return custom.senderOrganization || custom.sender_organization || '';
+    if (lower === '-unsubscribe-' || lower === '-unsubscribeurl-') return custom.unsubscribeUrl || custom.unsubscribe_url || '';
     if (lower === '-index-') return rec.index !== undefined ? rec.index : 1;
     if (lower === '-messageid-') return this.context.messageId || `<${Date.now()}@relay.mail>`;
     if (lower === '-now-') return this.context.now || new Date();
@@ -665,7 +690,8 @@ class ExpressionEvaluator {
       return rec.name ? `"${rec.name}" <${rec.email}>` : rec.email;
     }
     if (lower === '-tid-') return rec.tid || rec.id || '1001';
-    if (lower === '-user-') {
+    if (lower === '-user-' || lower === '-username-') {
+      if (rec.user) return rec.user;
       if (rec.email && rec.email.includes('@')) return rec.email.split('@')[0];
       return '';
     }
@@ -752,11 +778,18 @@ class ExpressionEvaluator {
       if (ch === '"') inQuotes = !inQuotes;
       else if (ch === '(' && !inQuotes) parenDepth++;
       else if (ch === ')' && !inQuotes) parenDepth--;
-      else if (!inQuotes && parenDepth === 0) {
-        if ((ch === '+' || ch === '-') && i > 0 && str[i - 1] !== ' ' && str[i + 1] !== ' ') {
-          // Could be inside identifier or number
+      else if (!inQuotes && parenDepth === 0 && (ch === '+' || ch === '-')) {
+        if (i === 0 || i === str.length - 1) continue;
+        // Skip hyphens attached directly to predefined -Variable- tokens (e.g. -FirstName-, -Now-)
+        if (ch === '-') {
+          const prevChar = str[i - 1];
+          const nextChar = str[i + 1];
+          const startsPredef = /\s/.test(prevChar) && /[a-zA-Z]/.test(nextChar);
+          const endsPredef = /[a-zA-Z0-9_]/.test(prevChar) && (/\s/.test(nextChar) || nextChar === ')' || nextChar === ',');
+          const insideIdent = /[a-zA-Z0-9_]/.test(prevChar) && /[a-zA-Z]/.test(nextChar);
+          if (startsPredef || endsPredef || insideIdent) continue;
         }
-        if ((ch === '+' || ch === '-') && i > 0 && !['+', '-', '*', '/', '%', '(', '<', '>', '=', '!'].includes(str[i - 1])) {
+        if (!['+', '-', '*', '/', '%', '(', '<', '>', '=', '!'].includes(str[i - 1])) {
           return i;
         }
       }

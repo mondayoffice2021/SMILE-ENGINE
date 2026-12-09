@@ -567,10 +567,10 @@ async function translateTextWithTokens(text: string, targetLangCode: string, tar
     return TRANSLATION_CACHE.get(cacheKey)!;
   }
 
-  // 1. Protect template variables like {{first_name}}, {{company}}, {{sender_name}}
+  // 1. Protect template variables like {{first_name}}, {{company}} AND G-Merge shortcodes like [[-Email-]], [[-Domain-]], [[-Company-]]
   const tokenMap: Array<{ id: number; original: string }> = [];
   let tokenCounter = 0;
-  const protectedTokens = text.replace(/(\{\{[^}]+\}\})/g, (match) => {
+  const protectedTokens = text.replace(/(\{\{[^}]+\}\}|\[\[[^\]]+\]\])/g, (match) => {
     const id = tokenCounter++;
     tokenMap.push({ id, original: match });
     return `___VARTKN_${id}___`;

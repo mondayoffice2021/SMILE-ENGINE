@@ -1,14 +1,10 @@
-import React, { useState } from 'react';
-import { 
-  Server, 
-  Upload, 
-  X, 
-  CheckCircle2, 
-  AlertTriangle, 
-  FileText, 
-  Layers, 
+import React, { useState, useRef } from 'react';
+import {
+  Upload,
+  X,
+  Layers,
   HelpCircle,
-  Plus
+  Plus,
 } from 'lucide-react';
 import { SmtpRelay } from '../types';
 
@@ -25,12 +21,28 @@ export const BulkSmtpModal: React.FC<BulkSmtpModalProps> = ({
   onClose,
   onAddRelays,
   onImportBulk,
-  showToast
+  showToast,
 }) => {
   const [inputText, setInputText] = useState('');
-  const [defaultLimit, setDefaultLimit] = useState(500);
+  const [defaultLimit, setDefaultLimit] = useState(10000);
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
 
   if (!isOpen) return null;
+
+  const handleLoadFile = async (file: File) => {
+    try {
+      const text = await file.text();
+      if (!text.trim()) {
+        showToast('The selected SMTP file is empty.');
+        return;
+      }
+      setInputText((prev) => (prev.trim() ? `${prev.trim()}\n${text.trim()}` : text.trim()));
+      const lineCount = text.split(/\r?\n/).filter((l) => l.trim().length > 5 && !l.trim().startsWith('#')).length;
+      showToast(`Loaded ${lineCount} line(s) from "${file.name}".`);
+    } catch {
+      showToast('Could not read the selected file.');
+    }
+  };
 
   const detectProviderFromHost = (host: string): SmtpRelay['provider'] => {
     const h = host.toLowerCase();
@@ -163,23 +175,20 @@ export const BulkSmtpModal: React.FC<BulkSmtpModalProps> = ({
         {/* Header */}
         <div className="p-5 border-b border-slate-800 flex items-center justify-between bg-slate-950/60">
           <div className="flex items-center gap-3">
-            <div className="w-10 h-10 rounded-xl bg-emerald-500/10 border border-emerald-500/30 flex items-center justify-center text-emerald-400">
-              <Layers className="w-5 h-5" />
+            <div className="w-9 h-9 rounded-lg bg-slate-900 border border-slate-700 flex items-center justify-center text-blue-400">
+              <Layers className="w-4 h-4" />
             </div>
             <div>
-              <div className="flex items-center gap-2">
-                <h3 className="text-base font-bold text-white">Bulk Load Multiple SMTP Relays</h3>
-                <span className="text-[10px] bg-emerald-500/20 text-emerald-300 border border-emerald-500/40 px-2 py-0.5 rounded-full font-semibold">
-                  Rotational Pool
-                </span>
-              </div>
+              <h3 className="text-base font-semibold text-white">Bulk Import SMTP Servers</h3>
               <p className="text-xs text-slate-400">
-                Load dozens or hundreds of SMTP relays to cycle dynamically 1-by-1 until limits are reached
+                Load multiple SMTP relays from paste or file — each sends up to its individual limit
               </p>
             </div>
           </div>
           <button
+            type="button"
             onClick={onClose}
+            aria-label="Close bulk import"
             className="p-1.5 rounded-lg text-slate-400 hover:text-white hover:bg-slate-800 transition-colors"
           >
             <X className="w-5 h-5" />
@@ -190,32 +199,53 @@ export const BulkSmtpModal: React.FC<BulkSmtpModalProps> = ({
         <div className="p-5 space-y-4 text-xs">
           {/* Instructions */}
           <div className="p-3 bg-slate-950/60 rounded-xl border border-slate-800 space-y-1.5 text-slate-300">
-            <span className="font-semibold text-emerald-400 flex items-center gap-1.5">
-              <HelpCircle className="w-3.5 h-3.5" />
-              Supported Line Formats (one per line):
+            <span className="font-medium text-slate-200 flex items-center gap-1.5">
+              <HelpCircle className="w-3.5 h-3.5 text-blue-400" />
+              Supported line formats (one server per line · optional per-server limit overrides default):
             </span>
             <ul className="text-[11px] space-y-1 font-mono text-slate-400 list-disc list-inside">
-              <li><code className="text-emerald-300">host:port:username:password</code> (e.g. smtp.mailgun.org:587:user@domain:pass)</li>
-              <li><code className="text-emerald-300">host:port:username:password:limit</code> (e.g. smtp.gmail.com:465:john@gmail.com:pass:500)</li>
-              <li><code className="text-emerald-300">username:password@host:port</code> (e.g. user:pass@mail.server.com:465)</li>
-              <li><code className="text-emerald-300">host,port,username,password,limit</code> (CSV export format)</li>
+              <li><code className="text-slate-200">host:port:username:password:limit</code> (e.g. smtp.mailgun.org:587:user@domain:pass:10000)</li>
+              <li><code className="text-slate-200">host:port:username:password</code> (uses default limit below)</li>
+              <li><code className="text-slate-200">username:password@host:port</code> (e.g. user:pass@mail.server.com:465)</li>
+              <li><code className="text-slate-200">host,port,username,password,limit</code> (CSV format)</li>
             </ul>
           </div>
 
           <div>
-            <div className="flex items-center justify-between mb-1.5">
-              <label className="text-xs font-semibold text-slate-300">
-                Paste Multiple SMTP Accounts:
-              </label>
+            <div className="flex flex-wrap items-center justify-between gap-2 mb-2">
               <div className="flex items-center gap-2">
-                <span className="text-[11px] text-slate-400">Default Limit per Relay:</span>
+                <label className="text-xs font-medium text-slate-300">
+                  SMTP accounts
+                </label>
+                <input
+                  ref={fileInputRef}
+                  type="file"
+                  accept=".txt,.csv,.tsv"
+                  className="hidden"
+                  onChange={(e) => {
+                    const f = e.target.files?.[0];
+                    if (f) void handleLoadFile(f);
+                    e.target.value = '';
+                  }}
+                />
+                <button
+                  type="button"
+                  onClick={() => fileInputRef.current?.click()}
+                  className="inline-flex items-center gap-1.5 px-2.5 py-1 bg-slate-950 hover:bg-slate-800 border border-slate-700 rounded-md text-[11px] font-medium text-slate-200 transition-colors whitespace-nowrap"
+                >
+                  <Upload className="w-3 h-3 text-slate-400" />
+                  <span>Load .txt / .csv</span>
+                </button>
+              </div>
+              <div className="flex items-center gap-2">
+                <span className="text-[11px] text-slate-400">Default limit per server:</span>
                 <input
                   type="number"
-                  min="1"
-                  max="10000"
+                  min={1}
+                  max={250000}
                   value={defaultLimit}
-                  onChange={(e) => setDefaultLimit(Math.max(1, parseInt(e.target.value) || 500))}
-                  className="w-20 px-2 py-1 bg-slate-950 border border-slate-700 rounded-lg text-xs text-white font-mono text-center"
+                  onChange={(e) => setDefaultLimit(Math.max(1, Math.min(250000, parseInt(e.target.value, 10) || 10000)))}
+                  className="w-24 px-2 py-1 bg-slate-950 border border-slate-700 rounded-lg text-xs text-white font-mono tabular-nums text-right"
                 />
                 <span className="text-[11px] text-slate-400">emails</span>
               </div>
@@ -225,32 +255,32 @@ export const BulkSmtpModal: React.FC<BulkSmtpModalProps> = ({
               rows={8}
               value={inputText}
               onChange={(e) => setInputText(e.target.value)}
-              placeholder="smtp.gmail.com:465:user1@gmail.com:password123:500&#10;smtp.office365.com:587:user2@company.com:mypassword:1000&#10;smtp.mailgun.org:587:postmaster@domain.com:secretkey:2000"
-              className="w-full p-3.5 bg-slate-950 border border-slate-700 rounded-xl font-mono text-xs text-white placeholder-slate-600 focus:outline-none focus:border-emerald-500 leading-relaxed resize-y"
+              placeholder={'smtp.mailgun.org:587:user1@domain.com:secret1:15000\nsmtp-relay.brevo.com:587:user2@domain.com:secret2:15000\nsmtp.sendgrid.net:587:apikey:SG.xxxxx:20000'}
+              className="w-full p-3.5 bg-slate-950 border border-slate-700 rounded-xl font-mono text-xs text-white placeholder-slate-600 focus:outline-none focus:border-blue-500 leading-relaxed resize-y"
             />
           </div>
 
           {/* Action buttons */}
           <div className="flex items-center justify-between pt-3 border-t border-slate-800">
-            <span className="text-[11px] text-slate-400">
-              {inputText.split(/\r?\n/).filter(l => l.trim().length > 5).length} line(s) detected
+            <span className="text-[11px] text-slate-400 tabular-nums">
+              {inputText.split(/\r?\n/).filter((l) => l.trim().length > 5 && !l.trim().startsWith('#')).length} line(s) detected
             </span>
 
-            <div className="flex items-center gap-3">
+            <div className="flex items-center gap-2.5">
               <button
                 type="button"
                 onClick={onClose}
-                className="px-4 py-2 bg-slate-800 hover:bg-slate-700 text-slate-300 rounded-xl text-xs font-semibold transition-colors"
+                className="px-4 py-2 bg-slate-800 hover:bg-slate-700 text-slate-300 rounded-lg text-xs font-medium transition-colors"
               >
                 Cancel
               </button>
               <button
                 type="button"
                 onClick={handleParseAndImport}
-                className="px-5 py-2 bg-emerald-600 hover:bg-emerald-500 text-white font-bold text-xs rounded-xl shadow-lg transition-all flex items-center gap-1.5"
+                className="px-4 py-2 bg-blue-600 hover:bg-blue-500 text-white font-medium text-xs rounded-lg transition-colors flex items-center gap-1.5 whitespace-nowrap"
               >
                 <Plus className="w-3.5 h-3.5" />
-                Add All Relays to Pool
+                <span>Add Servers to Pool</span>
               </button>
             </div>
           </div>
