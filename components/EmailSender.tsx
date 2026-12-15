@@ -31,6 +31,11 @@ import {
   History,
   Loader2,
   Mail,
+  Image as ImageIcon,
+  Share2,
+  Copy,
+  ExternalLink,
+  ShieldCheck,
 } from 'lucide-react';
 import type { ExtractedEmail, SmtpRelay, EmailAttachment } from '../types';
 import type { UserProfile } from '../services/serverApiClient';
@@ -75,6 +80,11 @@ import {
   downloadCampaignReportCsv,
   deleteSmtpCampaign,
   subscribeToSmtpCampaign,
+  fetchSentExclusions,
+  addSentExclusions,
+  removeSentExclusion,
+  clearSentExclusions,
+  updateExclusionSettings,
   type SmtpCampaignMeta,
   type CloudRecipientRecord,
   type LanguageTranslationEntry,
@@ -83,7 +93,14 @@ import {
   type DispatchMode,
   type NameOrderMode,
   type RotationStrategy,
+  type SentExclusionRecord,
 } from '../services/smtpCampaignClient';
+import {
+  listSharedFiles,
+  uploadSharedFile,
+  deleteSharedFile,
+  type SharedFileItem,
+} from '../services/fileShareClient';
 import { BulkSmtpModal } from './BulkSmtpModal';
 import { useActiveWakeLock } from '../hooks/useWakeLock';
 
@@ -259,6 +276,22 @@ export const EmailSender: React.FC<EmailSenderProps> = ({
   const [skipRoleBased, setSkipRoleBased] = useState<boolean>(false);
   const [skipFreeProviders, setSkipFreeProviders] = useState<boolean>(false);
   const [skipDeadDomains, setSkipDeadDomains] = useState<boolean>(true);
+  const [excludePreviouslySent, setExcludePreviouslySent] = useState<boolean>(() => {
+    try {
+      return localStorage.getItem('smtp_exclude_previously_sent') === 'true';
+    } catch {
+      return false;
+    }
+  });
+  const [persistExclusionsAcrossRestarts, setPersistExclusionsAcrossRestarts] = useState<boolean>(false);
+  const [excludedTotalCount, setExcludedTotalCount] = useState<number>(0);
+  const [exclusionsModalOpen, setExclusionsModalOpen] = useState<boolean>(false);
+  const [exclusionsList, setExclusionsList] = useState<SentExclusionRecord[]>([]);
+  const [loadingExclusions, setLoadingExclusions] = useState<boolean>(false);
+  const [exclusionsSearch, setExclusionsSearch] = useState<string>('');
+  const [manualExclusionText, setManualExclusionText] = useState<string>('');
+  const [addingExclusions, setAddingExclusions] = useState<boolean>(false);
+  const [confirmClearExclusions, setConfirmClearExclusions] = useState<boolean>(false);
   const [nameOrder, setNameOrder] = useState<NameOrderMode>(() => {
     const saved = localStorage.getItem('smtp_name_order');
     return saved === 'first_last' || saved === 'last_first' ? saved : 'auto';
@@ -276,6 +309,13 @@ export const EmailSender: React.FC<EmailSenderProps> = ({
   const [mergeSyntax, setMergeSyntax] = useState<MergeSyntaxMode>('gmerge');
   const [previewSampleIdx, setPreviewSampleIdx] = useState<number>(0);
   const [attachments, setAttachments] = useState<EmailAttachment[]>([]);
+  const [previewAttachmentModal, setPreviewAttachmentModal] = useState<EmailAttachment | null>(null);
+  const [shareModalOpen, setShareModalOpen] = useState<boolean>(false);
+  const [sharedFiles, setSharedFiles] = useState<SharedFileItem[]>([]);
+  const [loadingShares, setLoadingShares] = useState<boolean>(false);
+  const [uploadingShare, setUploadingShare] = useState<boolean>(false);
+  const [shareTitleInput, setShareTitleInput] = useState<string>('');
+  const [copiedShareId, setCopiedShareId] = useState<string | null>(null);
   const [autoTranslate, setAutoTranslate] = useState<boolean>(() => {
     const saved = localStorage.getItem('smtp_auto_translate_enabled');
     return saved === null ? true : saved === 'true';
@@ -286,6 +326,8 @@ export const EmailSender: React.FC<EmailSenderProps> = ({
   const bodyTextareaRef = useRef<HTMLTextAreaElement | null>(null);
   const lastFocusedFieldRef = useRef<'subject' | 'body'>('body');
   const attachmentInputRef = useRef<HTMLInputElement | null>(null);
+  const embeddedImageInputRef = useRef<HTMLInputElement | null>(null);
+  const shareUploadInputRef = useRef<HTMLInputElement | null>(null);
 
   // Step 3: SMTP Setup (50k/day ready, multi-SMTP pool)
   const [dispatchMode, setDispatchMode] = useState<DispatchMode>(() => {
@@ -361,6 +403,7 @@ export const EmailSender: React.FC<EmailSenderProps> = ({
     invalid: number;
     deadDomains: number;
     duplicates: number;
+    previouslySent?: number;
   } | null>(null);
   const [loadingCloudLeads, setLoadingCloudLeads] = useState<boolean>(false);
   const [uploadedLeadsSearch, setUploadedLeadsSearch] = useState<string>('');
@@ -424,6 +467,14 @@ export const EmailSender: React.FC<EmailSenderProps> = ({
     }
   }, [rotationStrategy]);
 
+  useEffect(() => {
+    try {
+      localStorage.setItem('smtp_exclude_previously_sent', String(excludePreviouslySent));
+    } catch {
+      // ignore
+    }
+  }, [excludePreviouslySent]);
+
   const refreshCloudFiles = useCallback(async () => {
     setLoadingCloudFiles(true);
     try {
@@ -444,9 +495,36 @@ export const EmailSender: React.FC<EmailSenderProps> = ({
     }
   }, []);
 
+  const refreshExclusions = useCallback(async (search = '') => {
+    setLoadingExclusions(true);
+    try {
+      const res = await fetchSentExclusions(search, 200);
+      setExcludedTotalCount(res.total);
+      setExclusionsList(res.items);
+      setPersistExclusionsAcrossRestarts(Boolean(res.persistAcrossRestarts));
+    } catch {
+      // ignore transient fetch errors
+    } finally {
+      setLoadingExclusions(false);
+    }
+  }, []);
+
+  const refreshSharedFiles = useCallback(async () => {
+    setLoadingShares(true);
+    try {
+      const items = await listSharedFiles();
+      setSharedFiles(items);
+    } catch {
+      // ignore transient fetch errors
+    } finally {
+      setLoadingShares(false);
+    }
+  }, []);
+
   // Load saved cloud files & reconnect to any currently active campaign on mount
   useEffect(() => {
     void refreshCloudFiles();
+    void refreshExclusions('');
     void refreshCampaigns().then((list) => {
       const running = list.find(
         (c) => c.status === 'processing' || c.status === 'translating' || c.status === 'sending'
@@ -463,7 +541,7 @@ export const EmailSender: React.FC<EmailSenderProps> = ({
     return () => {
       window.removeEventListener('smile-storage-updated', onStorageUpdated);
     };
-  }, [refreshCloudFiles, refreshCampaigns]);
+  }, [refreshCloudFiles, refreshCampaigns, refreshExclusions]);
 
   const totalCloudFileBytes = useMemo(
     () => cloudFiles.reduce((sum, f) => sum + (f.fileSizeBytes || 0), 0),
@@ -500,10 +578,13 @@ export const EmailSender: React.FC<EmailSenderProps> = ({
         snap.status === 'failed'
       ) {
         void refreshCampaigns();
+        if (snap.status === 'paused' || snap.status === 'completed' || snap.status === 'stopped') {
+          void refreshExclusions('');
+        }
       }
     });
     return unsub;
-  }, [activeCampaignId, shouldStream, refreshCampaigns]);
+  }, [activeCampaignId, shouldStream, refreshCampaigns, refreshExclusions]);
 
   // Fetch paginated recipient queue whenever filters/page/progress bucket change
   const progressBucket = activeCampaign
@@ -567,6 +648,7 @@ export const EmailSender: React.FC<EmailSenderProps> = ({
       skipRoleBased,
       skipFreeProviders,
       skipDeadDomains,
+      excludePreviouslySent,
     })
       .then((res) => {
         if (cancelled) return;
@@ -587,7 +669,7 @@ export const EmailSender: React.FC<EmailSenderProps> = ({
     return () => {
       cancelled = true;
     };
-  }, [selectedCloudFile?.id, nameOrder, skipRoleBased, skipFreeProviders, skipDeadDomains]);
+  }, [selectedCloudFile?.id, nameOrder, skipRoleBased, skipFreeProviders, skipDeadDomains, excludePreviouslySent]);
 
   // Lightweight browser preview parser for Paste Emails mode (capped at 80 rows)
   const pastedPreviewLeads = useMemo<CloudRecipientRecord[]>(() => {
@@ -705,7 +787,7 @@ export const EmailSender: React.FC<EmailSenderProps> = ({
     const senderFrom = headers.fromEmail || relays[0]?.fromEmail || relays[0]?.user || 'hello@yourdomain.com';
     const unsub = headers.listUnsubscribe || 'mailto:hello@yourdomain.com?subject=Unsubscribe';
 
-    const renderSample = (tpl: string): string => {
+    const renderTemplateForCurrentSample = (tpl: string): string => {
       if (!tpl) return '';
       let out = tpl;
       if (out.includes('[[')) {
@@ -759,9 +841,26 @@ export const EmailSender: React.FC<EmailSenderProps> = ({
       return out;
     };
 
+    const renderedBody = renderTemplateForCurrentSample(activeBody || '');
+    let previewBody = renderedBody;
+    if (bodyMode === 'html' && attachments.some((a) => a.inline && a.cid)) {
+      previewBody = renderedBody.replace(/cid:([a-zA-Z0-9_.@-]+)/gi, (full, cidName: string) => {
+        const match = attachments.find(
+          (a) => a.inline && a.cid && a.cid.toLowerCase() === cidName.toLowerCase()
+        );
+        if (!match) return full;
+        const mime = match.contentType || 'image/png';
+        return match.encoding === 'base64'
+          ? `data:${mime};base64,${match.content}`
+          : `data:${mime};charset=utf-8,${encodeURIComponent(match.content)}`;
+      });
+    }
+
     return {
-      subject: renderSample(subject || '(No Subject)'),
-      body: renderSample(activeBody || ''),
+      subject: renderTemplateForCurrentSample(subject || '(No Subject)'),
+      body: renderedBody,
+      previewBody,
+      renderTemplate: renderTemplateForCurrentSample,
       meta: {
         email: profile.email,
         user,
@@ -776,7 +875,7 @@ export const EmailSender: React.FC<EmailSenderProps> = ({
         phone: profile.phone,
       },
     };
-  }, [subject, activeBody, headers, relays, nameOrder, step2LeadPool, safePreviewIdx]);
+  }, [subject, activeBody, bodyMode, attachments, headers, relays, nameOrder, step2LeadPool, safePreviewIdx]);
 
   // Active SMTP relay summary
   const activeRelays = useMemo(
@@ -928,6 +1027,16 @@ export const EmailSender: React.FC<EmailSenderProps> = ({
     });
   };
 
+  const isMergeableTextAttachment = (att: EmailAttachment): boolean => {
+    if (att.inline || att.encoding === 'base64') return false;
+    return (
+      att.isHtml ||
+      att.contentType.startsWith('text/') ||
+      att.contentType.includes('svg') ||
+      /\.(html?|htm|txt|csv|tsv|md|svg|xml|json)$/i.test(att.filename)
+    );
+  };
+
   const handleAddAttachments = async (files: FileList | null) => {
     if (!files || files.length === 0) return;
     const currentTotal = attachments.reduce((s, a) => s + a.size, 0);
@@ -940,7 +1049,11 @@ export const EmailSender: React.FC<EmailSenderProps> = ({
         continue;
       }
       const isHtml = /\.(html?|htm)$/i.test(f.name) || f.type === 'text/html';
-      const isText = isHtml || f.type.startsWith('text/');
+      const isText =
+        isHtml ||
+        f.type.startsWith('text/') ||
+        f.type.includes('svg') ||
+        /\.(txt|csv|tsv|md|svg|xml|json)$/i.test(f.name);
       const content = await new Promise<string>((resolve, reject) => {
         const reader = new FileReader();
         reader.onerror = () => reject(new Error('Read error'));
@@ -958,11 +1071,12 @@ export const EmailSender: React.FC<EmailSenderProps> = ({
       added.push({
         id: `att_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
         filename: f.name,
-        contentType: f.type || (isHtml ? 'text/html' : 'application/octet-stream'),
+        contentType: f.type || (isHtml ? 'text/html' : isText ? 'text/plain' : 'application/octet-stream'),
         content,
         size: f.size,
         isHtml,
         encoding: isText ? 'utf-8' : 'base64',
+        processMergeTags: isText,
       });
       running += f.size;
     }
@@ -970,6 +1084,113 @@ export const EmailSender: React.FC<EmailSenderProps> = ({
       setAttachments((prev) => [...prev, ...added]);
       showToast(`Attached ${added.length} file(s).`);
     }
+  };
+
+  const insertHtmlSnippetAtCursor = (snippet: string) => {
+    setBodyMode('html');
+    const el = bodyTextareaRef.current;
+    if (!el || bodyMode !== 'html') {
+      setHtmlBody((prev) => (prev ? `${prev}\n${snippet}` : snippet));
+      return;
+    }
+    const start = el.selectionStart ?? htmlBody.length;
+    const end = el.selectionEnd ?? htmlBody.length;
+    const next = htmlBody.slice(0, start) + snippet + htmlBody.slice(end);
+    setHtmlBody(next);
+    requestAnimationFrame(() => {
+      el.focus();
+      const pos = start + snippet.length;
+      el.setSelectionRange(pos, pos);
+    });
+  };
+
+  const handleEmbedInlineImages = async (files: FileList | null) => {
+    if (!files || files.length === 0) return;
+    const currentTotal = attachments.reduce((s, a) => s + a.size, 0);
+    let running = currentTotal;
+    const added: EmailAttachment[] = [];
+    const snippets: string[] = [];
+
+    for (const f of Array.from(files)) {
+      if (!f.type.startsWith('image/') && !/\.(png|jpe?g|gif|webp)$/i.test(f.name)) {
+        showToast(`Skipped "${f.name}" — choose a PNG, JPG, GIF, or WebP image to embed.`);
+        continue;
+      }
+      if (running + f.size > 15 * 1024 * 1024) {
+        showToast(`Skipped "${f.name}" — total attachments cannot exceed 15 MB.`);
+        continue;
+      }
+      const b64 = await new Promise<string>((resolve, reject) => {
+        const reader = new FileReader();
+        reader.onerror = () => reject(new Error('Read error'));
+        reader.onload = () => {
+          const dataUrl = String(reader.result || '');
+          resolve(dataUrl.includes(',') ? dataUrl.split(',')[1] : dataUrl);
+        };
+        reader.readAsDataURL(f);
+      });
+      const cid = `img_${Date.now()}_${Math.random().toString(36).slice(2, 6)}@smile`;
+      const safeAlt = f.name.replace(/\.[^.]+$/, '').replace(/["<>]/g, '');
+      added.push({
+        id: `att_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+        filename: f.name,
+        contentType: f.type || 'image/png',
+        content: b64,
+        size: f.size,
+        isHtml: false,
+        encoding: 'base64',
+        inline: true,
+        cid,
+        processMergeTags: false,
+      });
+      snippets.push(
+        `<img src="cid:${cid}" alt="${safeAlt}" style="max-width:100%;height:auto;border-radius:6px;display:block;margin:12px 0;" />`
+      );
+      running += f.size;
+    }
+
+    if (added.length > 0) {
+      setAttachments((prev) => [...prev, ...added]);
+      insertHtmlSnippetAtCursor(snippets.join('\n'));
+      showToast(`Embedded ${added.length} inline image(s) into HTML message.`);
+    }
+  };
+
+  const handleUploadShareFile = async (files: FileList | null) => {
+    const file = files?.[0];
+    if (!file) return;
+    setUploadingShare(true);
+    try {
+      const created = await uploadSharedFile(file, {
+        title: shareTitleInput.trim() || undefined,
+      });
+      setShareTitleInput('');
+      await refreshSharedFiles();
+      showToast(`Hosted "${created.originalName}" — ready to insert share link.`);
+    } catch (err: any) {
+      showToast(err?.message || 'Failed to upload shared file.');
+    } finally {
+      setUploadingShare(false);
+    }
+  };
+
+  const handleInsertShareIntoEmail = (share: SharedFileItem, style: 'card' | 'link') => {
+    const origin = typeof window !== 'undefined' ? window.location.origin : '';
+    const fullUrl = `${origin}${share.sharePath}`;
+    const safeTitle = (share.title || share.originalName).replace(/[<>&"]/g, '');
+
+    if (style === 'card' || bodyMode === 'html') {
+      const snippet =
+        style === 'card'
+          ? `\n<div style="border:1px solid #d0d7de;border-radius:10px;padding:14px 16px;margin:14px 0;background:#f8fafc;font-family:Arial,sans-serif;max-width:460px;">\n  <div style="font-size:14px;font-weight:600;color:#0f172a;margin-bottom:4px;">${safeTitle}</div>\n  <div style="font-size:12px;color:#475569;margin-bottom:10px;">Shared file · ${share.sizeFormatted}</div>\n  <a href="${fullUrl}" target="_blank" rel="noopener noreferrer" style="display:inline-block;padding:8px 14px;background:#2563eb;color:#ffffff;text-decoration:none;border-radius:6px;font-size:12px;font-weight:600;">View &amp; Download File</a>\n</div>\n`
+          : `<a href="${fullUrl}" target="_blank" rel="noopener noreferrer">${safeTitle}</a>`;
+      insertHtmlSnippetAtCursor(snippet);
+    } else {
+      const textSnippet = `\n${share.title || share.originalName} (${share.sizeFormatted}): ${fullUrl}\n`;
+      insertVariable(textSnippet);
+    }
+    setShareModalOpen(false);
+    showToast(`Inserted share ${style === 'card' ? 'card' : 'link'} for "${share.originalName}".`);
   };
 
   // Handlers: Step 3 SMTP
@@ -1169,6 +1390,19 @@ export const EmailSender: React.FC<EmailSenderProps> = ({
     try {
       const fromEmail = headers.fromEmail || relay?.fromEmail || relay?.user || 'test@localhost';
       const fromFormatted = headers.senderName ? `"${headers.senderName}" <${fromEmail}>` : fromEmail;
+      const preparedAttachments = attachments.map((att) => {
+        const mergeable = isMergeableTextAttachment(att) && att.processMergeTags !== false;
+        const renderedName =
+          att.filename.includes('[[') || att.filename.includes('{{')
+            ? previewRendered.renderTemplate(att.filename)
+            : att.filename;
+        return {
+          ...att,
+          filename: renderedName || att.filename,
+          content: mergeable ? previewRendered.renderTemplate(att.content) : att.content,
+        };
+      });
+
       const { ok, data, error } = await safeFetchJson<any>('/api/smtp/send-one', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -1184,6 +1418,7 @@ export const EmailSender: React.FC<EmailSenderProps> = ({
             subject: `[Test] ${previewRendered.subject}`,
             text: bodyMode === 'plain' ? previewRendered.body : undefined,
             html: bodyMode === 'html' ? previewRendered.body : undefined,
+            attachments: preparedAttachments.length > 0 ? preparedAttachments : undefined,
           },
         }),
       });
@@ -1252,6 +1487,7 @@ export const EmailSender: React.FC<EmailSenderProps> = ({
         skipRoleBased,
         skipFreeProviders,
         skipDeadDomains,
+        excludePreviouslySent,
         nameOrder,
         headers,
         attachments,
@@ -1354,6 +1590,7 @@ export const EmailSender: React.FC<EmailSenderProps> = ({
         body: activeBody || activeCampaign.body,
         bodyMode,
         autoTranslate,
+        excludePreviouslySent,
         nameOrder,
         autoStartSend: false,
         dispatchMode,
@@ -2117,12 +2354,16 @@ export const EmailSender: React.FC<EmailSenderProps> = ({
                     cloudLeadsRemovedSummary &&
                     (cloudLeadsRemovedSummary.bots > 0 ||
                       cloudLeadsRemovedSummary.deadDomains > 0 ||
-                      cloudLeadsRemovedSummary.invalid > 0) && (
+                      cloudLeadsRemovedSummary.invalid > 0 ||
+                      (cloudLeadsRemovedSummary.previouslySent || 0) > 0) && (
                       <>
                         <span className="text-slate-600" aria-hidden="true">·</span>
                         <span className="text-slate-500">
                           Excluded{' '}
                           {[
+                            (cloudLeadsRemovedSummary.previouslySent || 0) > 0
+                              ? `${cloudLeadsRemovedSummary.previouslySent} already sent`
+                              : '',
                             cloudLeadsRemovedSummary.deadDomains > 0
                               ? `${cloudLeadsRemovedSummary.deadDomains} dead domain`
                               : '',
@@ -2266,6 +2507,32 @@ export const EmailSender: React.FC<EmailSenderProps> = ({
             </div>
 
             <div className="flex flex-wrap gap-4 items-center text-sm text-slate-300">
+              <div className="inline-flex items-center gap-2">
+                <label className="inline-flex items-center gap-2 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={excludePreviouslySent}
+                    onChange={(e) => setExcludePreviouslySent(e.target.checked)}
+                    className="w-4 h-4 rounded border-slate-700 bg-slate-950 text-blue-600 focus:ring-blue-500"
+                  />
+                  <span>
+                    Exclude previously sent receipts (optional){' '}
+                    <span className="text-xs text-slate-500 tabular-nums">
+                      ({excludedTotalCount.toLocaleString()} in history)
+                    </span>
+                  </span>
+                </label>
+                <button
+                  type="button"
+                  onClick={() => {
+                    void refreshExclusions(exclusionsSearch);
+                    setExclusionsModalOpen(true);
+                  }}
+                  className="text-xs text-blue-400 hover:text-blue-300 underline ml-1 whitespace-nowrap"
+                >
+                  Manage list
+                </button>
+              </div>
               <label className="inline-flex items-center gap-2 cursor-pointer">
                 <input
                   type="checkbox"
@@ -2462,9 +2729,9 @@ export const EmailSender: React.FC<EmailSenderProps> = ({
                 />
               </div>
 
-              {/* Attachments */}
+              {/* Attachments, Embedded Images & Online File Share */}
               <div className="flex flex-wrap items-center justify-between gap-3 pt-1">
-                <div className="flex items-center gap-2">
+                <div className="flex flex-wrap items-center gap-2">
                   <input
                     ref={attachmentInputRef}
                     type="file"
@@ -2472,6 +2739,17 @@ export const EmailSender: React.FC<EmailSenderProps> = ({
                     className="hidden"
                     onChange={(e) => {
                       void handleAddAttachments(e.target.files);
+                      e.target.value = '';
+                    }}
+                  />
+                  <input
+                    ref={embeddedImageInputRef}
+                    type="file"
+                    accept="image/png,image/jpeg,image/gif,image/webp,image/*"
+                    multiple
+                    className="hidden"
+                    onChange={(e) => {
+                      void handleEmbedInlineImages(e.target.files);
                       e.target.value = '';
                     }}
                   />
@@ -2483,29 +2761,94 @@ export const EmailSender: React.FC<EmailSenderProps> = ({
                     <Paperclip className="w-3.5 h-3.5 text-slate-400" />
                     <span>Add attachment</span>
                   </button>
-                  <span className="text-xs text-slate-500">Max 15 MB total</span>
+                  <button
+                    type="button"
+                    onClick={() => embeddedImageInputRef.current?.click()}
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-slate-200 bg-slate-950 hover:bg-slate-800 border border-slate-800 rounded-lg transition-colors"
+                  >
+                    <ImageIcon className="w-3.5 h-3.5 text-blue-400" />
+                    <span>Embed image</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      void refreshSharedFiles();
+                      setShareModalOpen(true);
+                    }}
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-slate-200 bg-slate-950 hover:bg-slate-800 border border-slate-800 rounded-lg transition-colors"
+                  >
+                    <Share2 className="w-3.5 h-3.5 text-emerald-400" />
+                    <span>Online File Share</span>
+                  </button>
+                  <span className="text-xs text-slate-500">Max 15 MB attached · 250 MB hosted</span>
                 </div>
                 {attachments.length > 0 && (
                   <div className="w-full divide-y divide-slate-800/80 border border-slate-800 rounded-lg bg-slate-950/60">
-                    {attachments.map((att) => (
-                      <div key={att.id} className="flex items-center justify-between px-3 py-2 text-xs">
-                        <span className="text-slate-200 truncate">
-                          {att.filename}
-                          <span className="text-slate-500 ml-2 tabular-nums">
-                            {formatBytes(att.size)}
-                            {att.isHtml ? ' · Supports merge tags' : ''}
+                    {attachments.map((att) => {
+                      const canMerge = isMergeableTextAttachment(att);
+                      return (
+                        <div key={att.id} className="flex flex-wrap items-center justify-between gap-2 px-3 py-2 text-xs">
+                          <span className="text-slate-200 truncate min-w-0">
+                            {att.filename}
+                            <span className="text-slate-500 ml-2 tabular-nums">
+                              {formatBytes(att.size)}
+                              {att.inline && att.cid ? ` · Embedded image (cid:${att.cid})` : ''}
+                              {canMerge && att.processMergeTags !== false ? ' · G-Merge active' : ''}
+                            </span>
                           </span>
-                        </span>
-                        <button
-                          type="button"
-                          onClick={() => setAttachments((prev) => prev.filter((a) => a.id !== att.id))}
-                          className="text-slate-500 hover:text-rose-400 ml-3"
-                          aria-label={`Remove ${att.filename}`}
-                        >
-                          <X className="w-3.5 h-3.5" />
-                        </button>
-                      </div>
-                    ))}
+                          <div className="flex items-center gap-2.5 shrink-0">
+                            {att.inline && att.cid && (
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  insertHtmlSnippetAtCursor(
+                                    `<img src="cid:${att.cid}" alt="${att.filename.replace(/["<>]/g, '')}" style="max-width:100%;height:auto;border-radius:6px;display:block;margin:12px 0;" />`
+                                  )
+                                }
+                                className="text-[11px] text-blue-400 hover:text-blue-300 whitespace-nowrap"
+                              >
+                                Insert &lt;img&gt;
+                              </button>
+                            )}
+                            {canMerge && (
+                              <>
+                                <button
+                                  type="button"
+                                  onClick={() => setPreviewAttachmentModal(att)}
+                                  className="text-[11px] text-blue-400 hover:text-blue-300 inline-flex items-center gap-1 whitespace-nowrap"
+                                >
+                                  <Eye className="w-3 h-3" />
+                                  <span>Preview merged</span>
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    setAttachments((prev) =>
+                                      prev.map((a) =>
+                                        a.id === att.id
+                                          ? { ...a, processMergeTags: a.processMergeTags === false }
+                                          : a
+                                      )
+                                    )
+                                  }
+                                  className="text-[11px] text-slate-400 hover:text-white whitespace-nowrap"
+                                >
+                                  {att.processMergeTags !== false ? 'Merge: On' : 'Merge: Off'}
+                                </button>
+                              </>
+                            )}
+                            <button
+                              type="button"
+                              onClick={() => setAttachments((prev) => prev.filter((a) => a.id !== att.id))}
+                              className="text-slate-500 hover:text-rose-400"
+                              aria-label={`Remove ${att.filename}`}
+                            >
+                              <X className="w-3.5 h-3.5" />
+                            </button>
+                          </div>
+                        </div>
+                      );
+                    })}
                   </div>
                 )}
               </div>
@@ -2672,7 +3015,7 @@ export const EmailSender: React.FC<EmailSenderProps> = ({
                   <iframe
                     sandbox=""
                     title="HTML email preview"
-                    srcDoc={previewRendered.body}
+                    srcDoc={previewRendered.previewBody}
                     className="w-full h-[320px] bg-white"
                   />
                 ) : (
@@ -3532,10 +3875,53 @@ export const EmailSender: React.FC<EmailSenderProps> = ({
                             {activeCampaign.botsSkipped!.toLocaleString()} bots blocked
                           </>
                         )}
-                        {activeCampaign.filteredSkipped > (activeCampaign.botsSkipped || 0) && (
+                        {(activeCampaign.previouslySentSkipped || 0) > 0 && (
                           <>
                             <span className="mx-1.5 text-slate-600">·</span>
-                            {(activeCampaign.filteredSkipped - (activeCampaign.botsSkipped || 0)).toLocaleString()} filtered out
+                            {activeCampaign.previouslySentSkipped!.toLocaleString()} previously sent excluded
+                            {!isRunningCampaign && (
+                              <button
+                                type="button"
+                                disabled={loadingAction}
+                                onClick={async () => {
+                                  if (!activeCampaign || loadingAction) return;
+                                  setExcludePreviouslySent(false);
+                                  setLoadingAction(true);
+                                  try {
+                                    const updated = await processSmtpCampaign(activeCampaign.id, {
+                                      subject: subject.trim() || activeCampaign.subject,
+                                      body: activeBody || activeCampaign.body,
+                                      bodyMode,
+                                      autoTranslate,
+                                      excludePreviouslySent: false,
+                                      nameOrder,
+                                      autoStartSend: false,
+                                      dispatchMode,
+                                      rotationStrategy,
+                                      delayMs,
+                                      dailyLimit,
+                                      relays: relays.filter((r) => r.status !== 'disabled'),
+                                      headers,
+                                    });
+                                    setActiveCampaign(updated);
+                                    showToast('Included previously sent recipients and re-processed campaign.');
+                                  } catch (err: any) {
+                                    showToast(err?.message || 'Could not re-process campaign.');
+                                  } finally {
+                                    setLoadingAction(false);
+                                  }
+                                }}
+                                className="ml-1.5 text-xs text-blue-400 hover:text-blue-300 underline disabled:opacity-40"
+                              >
+                                Include &amp; resend
+                              </button>
+                            )}
+                          </>
+                        )}
+                        {activeCampaign.filteredSkipped > ((activeCampaign.botsSkipped || 0) + (activeCampaign.previouslySentSkipped || 0)) && (
+                          <>
+                            <span className="mx-1.5 text-slate-600">·</span>
+                            {(activeCampaign.filteredSkipped - (activeCampaign.botsSkipped || 0) - (activeCampaign.previouslySentSkipped || 0)).toLocaleString()} filtered out
                           </>
                         )}
                       </>
@@ -4468,6 +4854,403 @@ export const EmailSender: React.FC<EmailSenderProps> = ({
               </button>
             </div>
           </form>
+        </div>
+      )}
+
+      {/* =================================================================== */}
+      {/* MODAL: SENT RECEIPT EXCLUSIONS LIST                                 */}
+      {/* =================================================================== */}
+      {exclusionsModalOpen && (
+        <div
+          className="fixed inset-0 z-[120] bg-black/70 flex items-center justify-center p-4"
+          onClick={(e) => {
+            if (e.target === e.currentTarget) setExclusionsModalOpen(false);
+          }}
+        >
+          <div className="w-full max-w-2xl bg-slate-900 border border-slate-800 rounded-xl overflow-hidden flex flex-col max-h-[85vh]">
+            <div className="px-6 py-4 border-b border-slate-800 flex items-center justify-between gap-4">
+              <div className="flex items-center gap-2.5">
+                <ShieldCheck className="w-5 h-5 text-emerald-400" />
+                <div>
+                  <h3 className="text-base font-semibold text-white">Sent receipt exclusions</h3>
+                  <p className="text-xs text-slate-400 tabular-nums">
+                    {excludedTotalCount.toLocaleString()} email address{excludedTotalCount === 1 ? '' : 'es'} in history. Only skipped when &ldquo;Exclude previously sent receipts (optional)&rdquo; is checked.
+                  </p>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => setExclusionsModalOpen(false)}
+                className="text-slate-400 hover:text-white p-1"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+
+            <div className="p-4 border-b border-slate-800 bg-slate-950/60 space-y-3">
+              <label className="flex items-start gap-2.5 text-xs text-slate-300 cursor-pointer p-2.5 rounded-lg bg-slate-900/70 border border-slate-800">
+                <input
+                  type="checkbox"
+                  checked={persistExclusionsAcrossRestarts}
+                  onChange={async (e) => {
+                    const next = e.target.checked;
+                    setPersistExclusionsAcrossRestarts(next);
+                    try {
+                      const res = await updateExclusionSettings(next);
+                      setPersistExclusionsAcrossRestarts(res.persistAcrossRestarts);
+                      showToast(
+                        res.persistAcrossRestarts
+                          ? 'Exclusion history will stay saved across server restarts.'
+                          : 'Exclusion history is session-only and will clear when the server restarts.'
+                      );
+                    } catch (err: any) {
+                      setPersistExclusionsAcrossRestarts(!next);
+                      showToast(err?.message || 'Could not update retention setting.');
+                    }
+                  }}
+                  className="mt-0.5 w-4 h-4 rounded border-slate-700 bg-slate-950 text-blue-600 focus:ring-blue-500"
+                />
+                <span>
+                  <span className="font-medium text-slate-200 block">
+                    Keep exclusion list saved across server restarts
+                  </span>
+                  <span className="text-slate-400">
+                    When unchecked (default), restarting or refreshing the server automatically clears this list so you can resend to any email cleanly.
+                  </span>
+                </span>
+              </label>
+
+              <div className="flex flex-col sm:flex-row gap-2">
+                <input
+                  type="text"
+                  value={manualExclusionText}
+                  onChange={(e) => setManualExclusionText(e.target.value)}
+                  placeholder="Add emails manually (comma or space separated)…"
+                  className="flex-1 px-3 py-2 text-xs bg-slate-900 border border-slate-800 rounded-lg text-white placeholder-slate-500 focus:outline-none focus:border-blue-500"
+                />
+                <button
+                  type="button"
+                  disabled={addingExclusions || !manualExclusionText.trim()}
+                  onClick={async () => {
+                    const tokens = manualExclusionText
+                      .split(/[\s,;]+/)
+                      .map((s) => s.trim())
+                      .filter((s) => s.includes('@'));
+                    if (tokens.length === 0) {
+                      showToast('Enter at least one valid email address.');
+                      return;
+                    }
+                    setAddingExclusions(true);
+                    try {
+                      const res = await addSentExclusions(tokens);
+                      setManualExclusionText('');
+                      await refreshExclusions(exclusionsSearch);
+                      showToast(`Added ${res.added} address(es) to exclusions.`);
+                    } catch (err: any) {
+                      showToast(err?.message || 'Could not add exclusions.');
+                    } finally {
+                      setAddingExclusions(false);
+                    }
+                  }}
+                  className="px-3.5 py-2 text-xs font-medium text-white bg-blue-600 hover:bg-blue-500 rounded-lg disabled:opacity-40 whitespace-nowrap"
+                >
+                  {addingExclusions ? 'Adding…' : 'Add to exclusions'}
+                </button>
+              </div>
+
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="relative flex-1 min-w-[200px]">
+                  <Search className="w-3.5 h-3.5 text-slate-500 absolute left-3 top-1/2 -translate-y-1/2" />
+                  <input
+                    type="text"
+                    value={exclusionsSearch}
+                    onChange={(e) => {
+                      setExclusionsSearch(e.target.value);
+                      void refreshExclusions(e.target.value);
+                    }}
+                    placeholder="Search excluded emails…"
+                    className="w-full pl-8 pr-3 py-1.5 text-xs bg-slate-900 border border-slate-800 rounded-lg text-white placeholder-slate-500 focus:outline-none focus:border-blue-500"
+                  />
+                </div>
+                {excludedTotalCount > 0 && (
+                  confirmClearExclusions ? (
+                    <div className="inline-flex items-center gap-2">
+                      <button
+                        type="button"
+                        onClick={async () => {
+                          await clearSentExclusions();
+                          setConfirmClearExclusions(false);
+                          await refreshExclusions('');
+                          showToast('Cleared all sent receipt exclusions.');
+                        }}
+                        className="px-2.5 py-1.5 text-xs font-medium text-white bg-rose-600 hover:bg-rose-500 rounded-lg"
+                      >
+                        Confirm clear all
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setConfirmClearExclusions(false)}
+                        className="text-xs text-slate-400 hover:text-white"
+                      >
+                        Cancel
+                      </button>
+                    </div>
+                  ) : (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setConfirmClearExclusions(true);
+                        setTimeout(() => setConfirmClearExclusions(false), 5000);
+                      }}
+                      className="text-xs text-slate-400 hover:text-rose-400"
+                    >
+                      Clear all
+                    </button>
+                  )
+                )}
+              </div>
+            </div>
+
+            <div className="flex-1 overflow-y-auto divide-y divide-slate-800/80">
+              {loadingExclusions ? (
+                <div className="p-8 text-center text-xs text-slate-400">
+                  <Loader2 className="w-4 h-4 animate-spin inline-block mr-2" />
+                  Loading exclusion list…
+                </div>
+              ) : exclusionsList.length === 0 ? (
+                <div className="p-8 text-center text-xs text-slate-500">
+                  No excluded receipts recorded yet. Live SMTP deliveries are added here automatically.
+                </div>
+              ) : (
+                exclusionsList.map((item) => (
+                  <div key={item.email} className="px-5 py-2.5 flex items-center justify-between gap-3 text-xs hover:bg-slate-800/30">
+                    <div className="min-w-0">
+                      <div className="font-mono text-white truncate">{item.email}</div>
+                      <div className="text-[11px] text-slate-400 truncate mt-0.5">
+                        {item.campaignName || 'Sent campaign'}
+                        <span className="mx-1.5 text-slate-600">·</span>
+                        {new Date(item.lastSentAt).toLocaleString()}
+                      </div>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={async () => {
+                        await removeSentExclusion(item.email);
+                        await refreshExclusions(exclusionsSearch);
+                        showToast(`Removed ${item.email} from exclusions.`);
+                      }}
+                      className="text-slate-500 hover:text-rose-400 p-1 shrink-0"
+                      title="Remove from exclusion list"
+                    >
+                      <Trash2 className="w-3.5 h-3.5" />
+                    </button>
+                  </div>
+                ))
+              )}
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* =================================================================== */}
+      {/* MODAL: PREVIEW G-MERGED ATTACHMENT                                  */}
+      {/* =================================================================== */}
+      {previewAttachmentModal && (
+        <div
+          className="fixed inset-0 z-[120] bg-black/70 flex items-center justify-center p-4"
+          onClick={(e) => {
+            if (e.target === e.currentTarget) setPreviewAttachmentModal(null);
+          }}
+        >
+          <div className="w-full max-w-3xl bg-slate-900 border border-slate-800 rounded-xl overflow-hidden">
+            <div className="px-6 py-4 border-b border-slate-800 flex items-center justify-between gap-4">
+              <div className="min-w-0">
+                <h3 className="text-sm font-semibold text-white truncate">
+                  Merged filename:{' '}
+                  <span className="font-mono text-emerald-400">
+                    {previewRendered.renderTemplate(previewAttachmentModal.filename)}
+                  </span>
+                </h3>
+                <p className="text-xs text-slate-400 truncate mt-0.5">
+                  Previewing attachment for {previewRendered.meta.email}
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setPreviewAttachmentModal(null)}
+                className="text-slate-400 hover:text-white p-1"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+            {previewAttachmentModal.isHtml ? (
+              <iframe
+                sandbox=""
+                title="Merged HTML attachment preview"
+                srcDoc={
+                  previewAttachmentModal.processMergeTags !== false
+                    ? previewRendered.renderTemplate(previewAttachmentModal.content)
+                    : previewAttachmentModal.content
+                }
+                className="w-full h-[420px] bg-white"
+              />
+            ) : (
+              <pre className="p-5 text-xs font-mono text-slate-200 whitespace-pre-wrap max-h-[420px] overflow-y-auto bg-slate-950/60">
+                {previewAttachmentModal.processMergeTags !== false
+                  ? previewRendered.renderTemplate(previewAttachmentModal.content)
+                  : previewAttachmentModal.content}
+              </pre>
+            )}
+          </div>
+        </div>
+      )}
+
+      {/* =================================================================== */}
+      {/* MODAL: ONLINE FILE SHARE (DRIVE-STYLE PUBLIC HOSTING)               */}
+      {/* =================================================================== */}
+      {shareModalOpen && (
+        <div
+          className="fixed inset-0 z-[120] bg-black/70 flex items-center justify-center p-4"
+          onClick={(e) => {
+            if (e.target === e.currentTarget) setShareModalOpen(false);
+          }}
+        >
+          <div className="w-full max-w-2xl bg-slate-900 border border-slate-800 rounded-xl overflow-hidden flex flex-col max-h-[85vh]">
+            <div className="px-6 py-4 border-b border-slate-800 flex items-center justify-between gap-4">
+              <div className="flex items-center gap-2.5">
+                <Share2 className="w-5 h-5 text-emerald-400" />
+                <div>
+                  <h3 className="text-base font-semibold text-white">Online File Share</h3>
+                  <p className="text-xs text-slate-400">
+                    Host brochures, PDFs, quotes, or large files (up to 250 MB) on your server and insert a Google Drive-style link or card.
+                  </p>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => setShareModalOpen(false)}
+                className="text-slate-400 hover:text-white p-1"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+
+            <div className="p-4 border-b border-slate-800 bg-slate-950/60 flex flex-col sm:flex-row gap-2">
+              <input
+                type="text"
+                value={shareTitleInput}
+                onChange={(e) => setShareTitleInput(e.target.value)}
+                placeholder="Optional display title (e.g. Q1 Product Brochure.pdf)…"
+                className="flex-1 px-3 py-2 text-xs bg-slate-900 border border-slate-800 rounded-lg text-white placeholder-slate-500 focus:outline-none focus:border-blue-500"
+              />
+              <input
+                ref={shareUploadInputRef}
+                type="file"
+                className="hidden"
+                onChange={(e) => {
+                  void handleUploadShareFile(e.target.files);
+                  e.target.value = '';
+                }}
+              />
+              <button
+                type="button"
+                disabled={uploadingShare}
+                onClick={() => shareUploadInputRef.current?.click()}
+                className="inline-flex items-center justify-center gap-1.5 px-4 py-2 text-xs font-medium text-white bg-blue-600 hover:bg-blue-500 rounded-lg disabled:opacity-50 whitespace-nowrap"
+              >
+                {uploadingShare ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Upload className="w-3.5 h-3.5" />}
+                <span>{uploadingShare ? 'Uploading…' : 'Upload file to share'}</span>
+              </button>
+            </div>
+
+            <div className="flex-1 overflow-y-auto divide-y divide-slate-800/80">
+              {loadingShares ? (
+                <div className="p-8 text-center text-xs text-slate-400">
+                  <Loader2 className="w-4 h-4 animate-spin inline-block mr-2" />
+                  Loading shared files…
+                </div>
+              ) : sharedFiles.length === 0 ? (
+                <div className="p-8 text-center text-xs text-slate-500">
+                  No shared files hosted yet. Upload any document above to generate a public viewer and download link.
+                </div>
+              ) : (
+                sharedFiles.map((s) => {
+                  const fullUrl =
+                    typeof window !== 'undefined' ? `${window.location.origin}${s.sharePath}` : s.sharePath;
+                  return (
+                    <div key={s.id} className="px-5 py-3 flex flex-col sm:flex-row sm:items-center justify-between gap-3 text-xs hover:bg-slate-800/30">
+                      <div className="min-w-0">
+                        <div className="font-medium text-white truncate">{s.title || s.originalName}</div>
+                        <div className="text-[11px] text-slate-400 tabular-nums mt-0.5 truncate">
+                          {s.originalName}
+                          <span className="mx-1.5 text-slate-600">·</span>
+                          {s.sizeFormatted}
+                          <span className="mx-1.5 text-slate-600">·</span>
+                          {s.views} views
+                          <span className="mx-1.5 text-slate-600">·</span>
+                          {s.downloads} downloads
+                        </div>
+                      </div>
+                      <div className="flex flex-wrap items-center gap-2 shrink-0">
+                        <button
+                          type="button"
+                          onClick={() => handleInsertShareIntoEmail(s, 'card')}
+                          className="px-2.5 py-1 text-[11px] font-medium text-white bg-blue-600 hover:bg-blue-500 rounded whitespace-nowrap"
+                        >
+                          Insert card
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => handleInsertShareIntoEmail(s, 'link')}
+                          className="px-2.5 py-1 text-[11px] font-medium text-slate-200 bg-slate-800 hover:bg-slate-700 rounded whitespace-nowrap"
+                        >
+                          Insert link
+                        </button>
+                        <button
+                          type="button"
+                          onClick={async () => {
+                            try {
+                              await navigator.clipboard.writeText(fullUrl);
+                              setCopiedShareId(s.id);
+                              setTimeout(() => setCopiedShareId(null), 1800);
+                              showToast('Copied public share URL.');
+                            } catch {
+                              showToast(fullUrl);
+                            }
+                          }}
+                          className="p-1.5 text-slate-400 hover:text-white rounded"
+                          title="Copy share link"
+                        >
+                          {copiedShareId === s.id ? <Check className="w-3.5 h-3.5 text-emerald-400" /> : <Copy className="w-3.5 h-3.5" />}
+                        </button>
+                        <a
+                          href={s.sharePath}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          className="p-1.5 text-slate-400 hover:text-white rounded"
+                          title="Open share page"
+                        >
+                          <ExternalLink className="w-3.5 h-3.5" />
+                        </a>
+                        <button
+                          type="button"
+                          onClick={async () => {
+                            await deleteSharedFile(s.id);
+                            await refreshSharedFiles();
+                            showToast(`Deleted "${s.originalName}".`);
+                          }}
+                          className="p-1.5 text-slate-500 hover:text-rose-400 rounded"
+                          title="Delete shared file"
+                        >
+                          <Trash2 className="w-3.5 h-3.5" />
+                        </button>
+                      </div>
+                    </div>
+                  );
+                })
+              )}
+            </div>
+          </div>
         </div>
       )}
 

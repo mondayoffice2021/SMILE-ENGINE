@@ -145,6 +145,9 @@ export interface EmailAttachment {
   size: number; // File size in bytes
   isHtml: boolean; // True if HTML file that supports template mail merge (e.g. {{email}}, {{company}})
   encoding?: 'base64' | 'utf-8';
+  inline?: boolean; // True for embedded inline CID images (<img src="cid:..." />)
+  cid?: string; // Content-ID referenced by inline <img> tags
+  processMergeTags?: boolean; // Process G-Merge / {{variable}} codes in text/HTML attachment content & filename
 }
 
 export interface EmailComposerState {

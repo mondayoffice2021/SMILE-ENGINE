@@ -93,12 +93,22 @@ export interface SmtpCampaignMeta {
   skipRoleBased: boolean;
   skipFreeProviders: boolean;
   skipDeadDomains?: boolean;
+  excludePreviouslySent?: boolean;
   nameOrder?: NameOrderMode;
   subject: string;
   bodyMode: 'plain' | 'html';
   body: string;
   headers: CampaignHeaderSettings;
-  attachmentMeta: Array<{ id: string; filename: string; contentType: string; size: number; isHtml: boolean }>;
+  attachmentMeta: Array<{
+    id: string;
+    filename: string;
+    contentType: string;
+    size: number;
+    isHtml: boolean;
+    inline?: boolean;
+    cid?: string;
+    processMergeTags?: boolean;
+  }>;
   autoTranslate: boolean;
   translations: Record<string, LanguageTranslationEntry>;
   languagesDetected: number;
@@ -117,6 +127,7 @@ export interface SmtpCampaignMeta {
   invalidSkipped: number;
   deadDomainsSkipped?: number;
   botsSkipped?: number;
+  previouslySentSkipped?: number;
   filteredSkipped: number;
   sentCount: number;
   failedCount: number;
@@ -207,6 +218,7 @@ export interface CreateCampaignInput {
   skipRoleBased: boolean;
   skipFreeProviders: boolean;
   skipDeadDomains?: boolean;
+  excludePreviouslySent?: boolean;
   nameOrder?: NameOrderMode;
   headers: CampaignHeaderSettings;
   attachments?: EmailAttachment[];
@@ -236,6 +248,7 @@ export async function processSmtpCampaign(
       | 'body'
       | 'bodyMode'
       | 'autoTranslate'
+      | 'excludePreviouslySent'
       | 'nameOrder'
       | 'autoStartSend'
       | 'dispatchMode'
@@ -349,6 +362,7 @@ export async function fetchCloudFileLeadsPreview(
     skipRoleBased?: boolean;
     skipFreeProviders?: boolean;
     skipDeadDomains?: boolean;
+    excludePreviouslySent?: boolean;
   }
 ): Promise<{
   leads: CloudRecipientRecord[];
@@ -359,6 +373,7 @@ export async function fetchCloudFileLeadsPreview(
     invalid: number;
     deadDomains: number;
     duplicates: number;
+    previouslySent?: number;
   };
 }> {
   const qs = new URLSearchParams();
@@ -367,6 +382,8 @@ export async function fetchCloudFileLeadsPreview(
   if (params?.skipRoleBased) qs.set('skipRoleBased', 'true');
   if (params?.skipFreeProviders) qs.set('skipFreeProviders', 'true');
   if (params?.skipDeadDomains === false) qs.set('skipDeadDomains', 'false');
+  if (params?.excludePreviouslySent === true) qs.set('excludePreviouslySent', 'true');
+  else if (params?.excludePreviouslySent === false) qs.set('excludePreviouslySent', 'false');
   const query = qs.toString();
   return requestJson(`/api/cloud-files/${encodeURIComponent(fileId)}/leads-preview${query ? `?${query}` : ''}`);
 }
@@ -494,3 +511,63 @@ export function subscribeToSmtpCampaign(
     }
   };
 }
+
+export interface SentExclusionRecord {
+  email: string;
+  lastSentAt: string;
+  campaignId?: string;
+  campaignName?: string;
+  sendCount: number;
+}
+
+export async function fetchSentExclusions(
+  search = '',
+  limit = 200
+): Promise<{ total: number; items: SentExclusionRecord[]; persistAcrossRestarts: boolean }> {
+  const qs = new URLSearchParams();
+  if (search.trim()) qs.set('search', search.trim());
+  qs.set('limit', String(limit));
+  const data = await requestJson<{
+    success: true;
+    total: number;
+    items: SentExclusionRecord[];
+    persistAcrossRestarts?: boolean;
+  }>(`/api/smtp-exclusions?${qs.toString()}`);
+  return {
+    total: data.total || 0,
+    items: data.items || [],
+    persistAcrossRestarts: Boolean(data.persistAcrossRestarts),
+  };
+}
+
+export async function updateExclusionSettings(persistAcrossRestarts: boolean): Promise<{ persistAcrossRestarts: boolean }> {
+  const data = await requestJson<{ success: true; persistAcrossRestarts: boolean }>('/api/smtp-exclusions/settings', {
+    method: 'PUT',
+    body: JSON.stringify({ persistAcrossRestarts }),
+  });
+  return { persistAcrossRestarts: Boolean(data.persistAcrossRestarts) };
+}
+
+export async function addSentExclusions(emails: string[]): Promise<{ added: number; total: number }> {
+  const data = await requestJson<{ success: true; added: number; total: number }>('/api/smtp-exclusions/add', {
+    method: 'POST',
+    body: JSON.stringify({ emails }),
+  });
+  return { added: data.added || 0, total: data.total || 0 };
+}
+
+export async function removeSentExclusion(email: string): Promise<{ removed: boolean; total: number }> {
+  const data = await requestJson<{ success: true; removed: boolean; total: number }>(
+    `/api/smtp-exclusions/${encodeURIComponent(email)}`,
+    { method: 'DELETE' }
+  );
+  return { removed: Boolean(data.removed), total: data.total || 0 };
+}
+
+export async function clearSentExclusions(): Promise<{ cleared: number }> {
+  const data = await requestJson<{ success: true; cleared: number }>('/api/smtp-exclusions', {
+    method: 'DELETE',
+  });
+  return { cleared: data.cleared || 0 };
+}
+

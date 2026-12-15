@@ -33,7 +33,8 @@ import { registerVaultAndTempRoutes } from "./server/vaultAndTempRoutes";
 import { registerCompanyDiscoveryRoutes } from "./server/companyDiscoveryRoutes";
 import { registerServerProcessRoutes } from "./server/serverProcessor";
 import { registerBatchSortRoutes } from "./server/batchSortRoutes";
-import { registerSmtpCampaignRoutes } from "./server/smtpCampaignEngine";
+import { registerSmtpCampaignRoutes, extractInlineDataUriImagesFromHtml } from "./server/smtpCampaignEngine";
+import { registerFileShareRoutes } from "./server/fileShareRoutes";
 import { resolveMxCached, validateSmtp, runWithConcurrency, isPort25Blocked } from "./server/networkEngine";
 
 // Network MX & SMTP validation helpers live in ./server/networkEngine.ts
@@ -77,6 +78,7 @@ async function startServer() {
   registerServerProcessRoutes(app);
   registerBatchSortRoutes(app);
   registerSmtpCampaignRoutes(app);
+  registerFileShareRoutes(app);
 
   // API Routes
   app.get("/api/health", (req, res) => {
@@ -1438,8 +1440,16 @@ async function startServer() {
         date: new Date(),
       };
 
-      if (html && String(html).trim()) {
-        mailOptions.html = String(html).trim();
+      const preparedAttachments: any[] = [];
+      let outgoingHtml = html && String(html).trim() ? String(html).trim() : undefined;
+      if (outgoingHtml && outgoingHtml.includes('data:image/')) {
+        const extracted = extractInlineDataUriImagesFromHtml(outgoingHtml);
+        outgoingHtml = extracted.html;
+        preparedAttachments.push(...extracted.inlineAttachments);
+      }
+
+      if (outgoingHtml) {
+        mailOptions.html = outgoingHtml;
       }
       if (replyTo && String(replyTo).trim()) {
         mailOptions.replyTo = String(replyTo).trim();
@@ -1454,12 +1464,22 @@ async function startServer() {
         mailOptions.messageId = messageId;
       }
       if (Array.isArray(attachments) && attachments.length > 0) {
-        mailOptions.attachments = attachments.map((att: any) => ({
-          filename: att.filename || 'attachment',
-          content: att.content,
-          contentType: att.contentType,
-          encoding: att.encoding || (att.encoding === 'base64' || (typeof att.content === 'string' && att.content.startsWith('data:')) ? 'base64' : undefined)
-        }));
+        for (const att of attachments) {
+          const isB64 = att.encoding === 'base64' || (typeof att.content === 'string' && att.content.startsWith('data:'));
+          const attObj: any = {
+            filename: att.filename || 'attachment',
+            content: isB64 && typeof att.content === 'string' ? Buffer.from(att.content.includes(',') ? att.content.split(',')[1] : att.content, 'base64') : att.content,
+            contentType: att.contentType,
+          };
+          if (att.inline && att.cid) {
+            attObj.cid = att.cid;
+            attObj.contentDisposition = 'inline';
+          }
+          preparedAttachments.push(attObj);
+        }
+      }
+      if (preparedAttachments.length > 0) {
+        mailOptions.attachments = preparedAttachments;
       }
 
       const info = await transporter.sendMail(mailOptions);

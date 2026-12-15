@@ -24,6 +24,16 @@ import { substituteTemplateVariables } from '../services/emailDeliverabilityServ
 import { evaluateGMergeTemplate } from '../services/gmergeEngine';
 import { validateEmailForOutreach } from '../services/businessEmailFilter';
 import { resolveMxCached, runWithConcurrency } from './networkEngine';
+import {
+  recordSentRecipient,
+  addManualExclusions,
+  getExcludedEmailsSet,
+  listExcludedRecipients,
+  removeExcludedRecipient,
+  clearAllExcludedRecipients,
+  getExclusionSettings,
+  setExclusionSettings,
+} from './sentExclusionStore';
 
 function applyResolvedDomainResult(
   emailLower: string,
@@ -165,6 +175,9 @@ export interface CampaignAttachment {
   size: number;
   isHtml: boolean;
   encoding?: 'base64' | 'utf-8';
+  inline?: boolean;
+  cid?: string;
+  processMergeTags?: boolean;
 }
 
 export interface LanguageTranslationEntry {
@@ -223,6 +236,7 @@ export interface SmtpCampaignMeta {
   skipRoleBased: boolean;
   skipFreeProviders: boolean;
   skipDeadDomains?: boolean;
+  excludePreviouslySent?: boolean;
   nameOrder: NameOrderMode;
 
   // Master email content
@@ -230,7 +244,16 @@ export interface SmtpCampaignMeta {
   bodyMode: 'plain' | 'html';
   body: string;
   headers: CampaignHeaderSettings;
-  attachmentMeta: Array<{ id: string; filename: string; contentType: string; size: number; isHtml: boolean }>;
+  attachmentMeta: Array<{
+    id: string;
+    filename: string;
+    contentType: string;
+    size: number;
+    isHtml: boolean;
+    inline?: boolean;
+    cid?: string;
+    processMergeTags?: boolean;
+  }>;
 
   // Translation settings & dictionary
   autoTranslate: boolean;
@@ -256,6 +279,7 @@ export interface SmtpCampaignMeta {
   filteredSkipped: number;
   deadDomainsSkipped?: number;
   botsSkipped?: number;
+  previouslySentSkipped?: number;
   sentCount: number;
   failedCount: number;
   pendingCount: number;
@@ -796,6 +820,154 @@ function buildOriginalPreviewEmail(
   };
 }
 
+function sanitizeAttachmentFilename(raw: string): string {
+  const base = path.basename(String(raw || '').replace(/[\r\n\0/\\:]+/g, '_')).trim();
+  return base.slice(0, 160) || 'attachment';
+}
+
+function isTextMergeableAttachment(att: CampaignAttachment): boolean {
+  if (att.encoding === 'base64') return false;
+  if (att.isHtml) return true;
+  if (att.contentType?.startsWith('text/') || att.contentType?.includes('svg')) return true;
+  return /\.(html?|htm|txt|csv|tsv|md|svg|xml|json)$/i.test(att.filename || '');
+}
+
+export function extractInlineDataUriImagesFromHtml(html: string): {
+  html: string;
+  inlineAttachments: Array<{
+    filename: string;
+    content: Buffer;
+    contentType: string;
+    cid: string;
+    contentDisposition: 'inline';
+  }>;
+} {
+  if (!html || !html.includes('data:image/')) {
+    return { html, inlineAttachments: [] };
+  }
+  const cidByDataUri = new Map<string, string>();
+  const inlineAttachments: Array<{
+    filename: string;
+    content: Buffer;
+    contentType: string;
+    cid: string;
+    contentDisposition: 'inline';
+  }> = [];
+
+  const replacedHtml = html.replace(
+    /src=(["'])(data:image\/(png|jpeg|jpg|gif|webp);base64,([A-Za-z0-9+/=\s]+))\1/gi,
+    (_full, quote: string, fullUri: string, rawExt: string, b64Data: string) => {
+      const existingCid = cidByDataUri.get(fullUri);
+      if (existingCid) {
+        return `src=${quote}cid:${existingCid}${quote}`;
+      }
+      const extLower = rawExt.toLowerCase();
+      const mime = `image/${extLower === 'jpg' ? 'jpeg' : extLower}`;
+      const cleanB64 = b64Data.replace(/\s+/g, '');
+      const hash = crypto.createHash('md5').update(cleanB64).digest('hex').slice(0, 10);
+      const cid = `embedded_${hash}@smile`;
+      cidByDataUri.set(fullUri, cid);
+      inlineAttachments.push({
+        filename: `image_${hash}.${extLower === 'jpeg' ? 'jpg' : extLower}`,
+        content: Buffer.from(cleanB64, 'base64'),
+        contentType: mime,
+        cid,
+        contentDisposition: 'inline',
+      });
+      return `src=${quote}cid:${cid}${quote}`;
+    }
+  );
+
+  return { html: replacedHtml, inlineAttachments };
+}
+
+function prepareRecipientMailPayload(
+  htmlInput: string | undefined,
+  attachments: CampaignAttachment[],
+  rec: CloudRecipientRecord,
+  fromName: string,
+  fromEmail: string,
+  organization: string,
+  unsubVal: string
+): {
+  html?: string;
+  attachments?: Array<{
+    filename: string;
+    content: string | Buffer;
+    contentType: string;
+    cid?: string;
+    contentDisposition?: 'inline' | 'attachment';
+  }>;
+} {
+  let finalHtml = htmlInput;
+  const autoInlineAttachments: Array<{
+    filename: string;
+    content: Buffer;
+    contentType: string;
+    cid: string;
+    contentDisposition: 'inline';
+  }> = [];
+
+  if (finalHtml && finalHtml.includes('data:image/')) {
+    const extracted = extractInlineDataUriImagesFromHtml(finalHtml);
+    finalHtml = extracted.html;
+    autoInlineAttachments.push(...extracted.inlineAttachments);
+  }
+
+  const outAttachments: Array<{
+    filename: string;
+    content: string | Buffer;
+    contentType: string;
+    cid?: string;
+    contentDisposition?: 'inline' | 'attachment';
+  }> = [];
+
+  for (const a of attachments) {
+    const renderedFilenameRaw =
+      a.filename.includes('[[') || a.filename.includes('{{')
+        ? renderTemplateText(a.filename, rec, fromName, fromEmail, organization, unsubVal)
+        : a.filename;
+    const safeFilename = sanitizeAttachmentFilename(renderedFilenameRaw);
+
+    let finalContent: string | Buffer;
+    if (isTextMergeableAttachment(a) && a.processMergeTags !== false) {
+      finalContent = renderTemplateText(a.content, rec, fromName, fromEmail, organization, unsubVal);
+    } else if (a.encoding === 'base64') {
+      finalContent = Buffer.from(a.content, 'base64');
+    } else {
+      finalContent = a.content;
+    }
+
+    const attObj: {
+      filename: string;
+      content: string | Buffer;
+      contentType: string;
+      cid?: string;
+      contentDisposition?: 'inline' | 'attachment';
+    } = {
+      filename: safeFilename,
+      content: finalContent,
+      contentType: a.contentType || (a.isHtml ? 'text/html' : 'application/octet-stream'),
+    };
+
+    if (a.inline && a.cid) {
+      attObj.cid = a.cid;
+      attObj.contentDisposition = 'inline';
+    }
+
+    outAttachments.push(attObj);
+  }
+
+  for (const autoInline of autoInlineAttachments) {
+    outAttachments.push(autoInline);
+  }
+
+  return {
+    html: finalHtml,
+    attachments: outAttachments.length > 0 ? outAttachments : undefined,
+  };
+}
+
 /**
  * PHASE 1 + PHASE 2: Stream uploaded cloud file -> clean & deduplicate -> detect country & language
  * -> translate each unique language once (keyless, zero AI API) -> assign to every email -> optionally start 1-by-1 sending.
@@ -827,6 +999,7 @@ async function runCampaignProcessing(campaignId: string): Promise<void> {
     meta.filteredSkipped = 0;
     meta.deadDomainsSkipped = 0;
     meta.botsSkipped = 0;
+    meta.previouslySentSkipped = 0;
     meta.sentCount = 0;
     meta.failedCount = 0;
     meta.pendingCount = 0;
@@ -840,6 +1013,7 @@ async function runCampaignProcessing(campaignId: string): Promise<void> {
     saveMeta(meta);
     emitUpdate(meta, true);
 
+    const excludedSentSet = meta.excludePreviouslySent === true ? getExcludedEmailsSet() : null;
     const seen = new Set<string>();
     const recipients: CloudRecipientRecord[] = [];
     const languageCounts = new Map<string, number>();
@@ -957,6 +1131,12 @@ async function runCampaignProcessing(campaignId: string): Promise<void> {
           continue;
         }
         seen.add(emailLower);
+
+        if (excludedSentSet && excludedSentSet.has(emailLower)) {
+          meta.previouslySentSkipped = (meta.previouslySentSkipped || 0) + 1;
+          meta.filteredSkipped++;
+          continue;
+        }
 
         const domain = emailLower.split('@')[1] || '';
         if (meta.skipRoleBased && isRoleBasedEmail(emailLower)) {
@@ -1215,7 +1395,11 @@ async function runCampaignProcessing(campaignId: string): Promise<void> {
     pushFeed(
       meta,
       'process',
-      `Prepared ${recipients.length.toLocaleString()} recipients (${meta.duplicatesSkipped.toLocaleString()} duplicates removed) across ${sortedLangs.length} language(s).`,
+      `Prepared ${recipients.length.toLocaleString()} recipients (${meta.duplicatesSkipped.toLocaleString()} duplicates removed${
+        (meta.previouslySentSkipped || 0) > 0
+          ? `, ${meta.previouslySentSkipped!.toLocaleString()} previously sent excluded`
+          : ''
+      }) across ${sortedLangs.length} language(s).`,
       'good'
     );
 
@@ -1595,26 +1779,15 @@ async function runCampaignSending(campaignId: string): Promise<void> {
           }
 
           const unsubVal = meta.headers.listUnsubscribe || (fromEmail ? `mailto:${fromEmail}?subject=Unsubscribe` : '');
-          const renderedAttachments = attachments.length > 0
-            ? attachments.map((a) => {
-                if (a.isHtml && a.encoding !== 'base64') {
-                  const htmlAtt = renderTemplateText(
-                    a.content,
-                    rec,
-                    fromName,
-                    fromEmail,
-                    meta.headers.organization || '',
-                    unsubVal
-                  );
-                  return { filename: a.filename, content: htmlAtt, contentType: a.contentType || 'text/html' };
-                }
-                return {
-                  filename: a.filename,
-                  content: a.encoding === 'base64' ? Buffer.from(a.content, 'base64') : a.content,
-                  contentType: a.contentType || 'application/octet-stream',
-                };
-              })
-            : undefined;
+          const preparedMail = prepareRecipientMailPayload(
+            personalized.html,
+            attachments,
+            rec,
+            fromName,
+            fromEmail,
+            meta.headers.organization || '',
+            unsubVal
+          );
 
           if (lastPickedRelayId && lastPickedRelayId !== activeRelay.id && strategy === 'quota_fill') {
             pushFeed(meta, 'system', `Switched to SMTP server ${activeRelay.host} (${activeRelay.sentCount.toLocaleString()} / ${activeRelay.dailyQuota.toLocaleString()}).`, 'info');
@@ -1628,9 +1801,9 @@ async function runCampaignSending(campaignId: string): Promise<void> {
             replyTo: replyToClean || undefined,
             subject: personalized.subject,
             text: personalized.text,
-            html: personalized.html,
+            html: preparedMail.html,
             headers: Object.keys(customHeaders).length > 0 ? customHeaders : undefined,
-            attachments: renderedAttachments,
+            attachments: preparedMail.attachments,
             envelope: envelopeFrom.includes('@') ? { from: envelopeFrom, to: stripHeaderCrlf(rec.email) } : undefined,
           });
 
@@ -1641,6 +1814,9 @@ async function runCampaignSending(campaignId: string): Promise<void> {
           rec.latencyMs = Date.now() - sendStart;
           rec.sentAt = new Date().toISOString();
           rec.error = undefined;
+
+          // Record live SMTP sent receipt into persistent exclusion list
+          recordSentRecipient(rec.email, meta.id, meta.name);
 
           activeRelay.sentCount += 1;
           activeRelay.consecutiveErrors = 0;
@@ -1808,6 +1984,7 @@ export function registerSmtpCampaignRoutes(app: express.Express): void {
         skipRoleBased = false,
         skipFreeProviders = false,
         skipDeadDomains = true,
+        excludePreviouslySent = false,
         nameOrder = 'auto',
         headers = {},
         attachments = [],
@@ -1867,12 +2044,15 @@ export function registerSmtpCampaignRoutes(app: express.Express): void {
           }
           safeAttachments.push({
             id: typeof a.id === 'string' ? a.id.slice(0, 48) : `att_${crypto.randomBytes(4).toString('hex')}`,
-            filename: path.basename(a.filename).slice(0, 160),
+            filename: sanitizeAttachmentFilename(a.filename),
             contentType: typeof a.contentType === 'string' ? a.contentType.slice(0, 120) : 'application/octet-stream',
             content: a.content,
             size: bytes,
             isHtml: Boolean(a.isHtml),
             encoding: a.encoding === 'base64' ? 'base64' : 'utf-8',
+            inline: Boolean(a.inline),
+            cid: typeof a.cid === 'string' && a.cid.trim() ? a.cid.trim().slice(0, 120) : undefined,
+            processMergeTags: a.processMergeTags !== false,
           });
         }
       }
@@ -1895,6 +2075,7 @@ export function registerSmtpCampaignRoutes(app: express.Express): void {
         skipRoleBased: Boolean(skipRoleBased),
         skipFreeProviders: Boolean(skipFreeProviders),
         skipDeadDomains: skipDeadDomains !== false,
+        excludePreviouslySent: Boolean(excludePreviouslySent),
         nameOrder: normalizeNameOrder(nameOrder),
         subject: cleanSubject,
         bodyMode: bodyMode === 'html' ? 'html' : 'plain',
@@ -1925,6 +2106,7 @@ export function registerSmtpCampaignRoutes(app: express.Express): void {
         filteredSkipped: 0,
         deadDomainsSkipped: 0,
         botsSkipped: 0,
+        previouslySentSkipped: 0,
         sentCount: 0,
         failedCount: 0,
         pendingCount: 0,
@@ -2069,6 +2251,8 @@ export function registerSmtpCampaignRoutes(app: express.Express): void {
     const skipRoleBased = req.query.skipRoleBased === 'true' || req.query.skipRoleBased === '1';
     const skipFreeProviders = req.query.skipFreeProviders === 'true' || req.query.skipFreeProviders === '1';
     const skipDeadDomains = req.query.skipDeadDomains !== 'false' && req.query.skipDeadDomains !== '0';
+    const excludePreviouslySent = req.query.excludePreviouslySent === 'true' || req.query.excludePreviouslySent === '1';
+    const excludedSentSet = excludePreviouslySent ? getExcludedEmailsSet() : null;
 
     const seen = new Set<string>();
     let leads: CloudRecipientRecord[] = [];
@@ -2076,6 +2260,7 @@ export function registerSmtpCampaignRoutes(app: express.Express): void {
     let invalidRemoved = 0;
     let dupesRemoved = 0;
     let deadDomainsRemoved = 0;
+    let previouslySentRemoved = 0;
     let headerChecked = false;
     let delimiter = ',';
     let colEmail = -1;
@@ -2178,6 +2363,11 @@ export function registerSmtpCampaignRoutes(app: express.Express): void {
             continue;
           }
           seen.add(emailLower);
+
+          if (excludedSentSet && excludedSentSet.has(emailLower)) {
+            previouslySentRemoved++;
+            continue;
+          }
 
           const domain = emailLower.split('@')[1] || '';
           if (skipRoleBased && isRoleBasedEmail(emailLower)) continue;
@@ -2324,6 +2514,7 @@ export function registerSmtpCampaignRoutes(app: express.Express): void {
         invalid: invalidRemoved,
         deadDomains: deadDomainsRemoved,
         duplicates: dupesRemoved,
+        previouslySent: previouslySentRemoved,
       },
     });
   });
@@ -2587,12 +2778,13 @@ export function registerSmtpCampaignRoutes(app: express.Express): void {
       return res.status(409).json({ success: false, error: 'Campaign is currently running. Pause or stop it first.' });
     }
 
-    const { subject, body, bodyMode, autoTranslate, skipDeadDomains, nameOrder, autoStartSend, dispatchMode, rotationStrategy, delayMs, dailyLimit, relays, headers } = req.body || {};
+    const { subject, body, bodyMode, autoTranslate, skipDeadDomains, excludePreviouslySent, nameOrder, autoStartSend, dispatchMode, rotationStrategy, delayMs, dailyLimit, relays, headers } = req.body || {};
     if (typeof subject === 'string') meta.subject = subject.trim();
     if (typeof body === 'string') meta.body = body.trim();
     if (bodyMode === 'html' || bodyMode === 'plain') meta.bodyMode = bodyMode;
     if (typeof autoTranslate === 'boolean') meta.autoTranslate = autoTranslate;
     if (typeof skipDeadDomains === 'boolean') meta.skipDeadDomains = skipDeadDomains;
+    if (typeof excludePreviouslySent === 'boolean') meta.excludePreviouslySent = excludePreviouslySent;
     if (nameOrder !== undefined) meta.nameOrder = normalizeNameOrder(nameOrder);
     if (typeof autoStartSend === 'boolean') meta.autoStartSend = autoStartSend;
     if (dispatchMode === 'smtp' || dispatchMode === 'logger') meta.dispatchMode = dispatchMode;
@@ -2854,5 +3046,57 @@ export function registerSmtpCampaignRoutes(app: express.Express): void {
     }
 
     res.json({ success: true, deletedCloudFile });
+  });
+
+  // ============================================================================
+  // SENT RECEIPT EXCLUSION MANAGEMENT (Auto-suppression of previously sent leads)
+  // ============================================================================
+  app.get('/api/smtp-exclusions', (req: AuthRequest, res) => {
+    const search = typeof req.query.search === 'string' ? req.query.search : '';
+    const limit = Math.max(1, Math.min(500, parseInt(String(req.query.limit || '200'), 10) || 200));
+    const result = listExcludedRecipients({ search, limit });
+    const settings = getExclusionSettings();
+    res.json({
+      success: true,
+      total: result.total,
+      items: result.items,
+      persistAcrossRestarts: settings.persistAcrossRestarts,
+    });
+  });
+
+  app.put('/api/smtp-exclusions/settings', (req: AuthRequest, res) => {
+    const { persistAcrossRestarts } = req.body || {};
+    const updated = setExclusionSettings({
+      persistAcrossRestarts: Boolean(persistAcrossRestarts),
+    });
+    res.json({ success: true, persistAcrossRestarts: updated.persistAcrossRestarts });
+  });
+
+  app.post('/api/smtp-exclusions/add', (req: AuthRequest, res) => {
+    const { emails, text } = req.body || {};
+    const list: string[] = [];
+    if (Array.isArray(emails)) {
+      for (const e of emails) {
+        if (typeof e === 'string') list.push(e);
+      }
+    }
+    if (typeof text === 'string' && text.trim()) {
+      list.push(...extractNormalizedEmailsFromText(text).emails);
+    }
+    const added = addManualExclusions(list, 'Manual Exclusion');
+    const summary = listExcludedRecipients({ limit: 1 });
+    res.json({ success: true, added, total: summary.total });
+  });
+
+  app.delete('/api/smtp-exclusions/:email', (req: AuthRequest, res) => {
+    const email = decodeURIComponent(asParam(req.params.email));
+    const removed = removeExcludedRecipient(email);
+    const summary = listExcludedRecipients({ limit: 1 });
+    res.json({ success: true, removed, total: summary.total });
+  });
+
+  app.delete('/api/smtp-exclusions', (_req: AuthRequest, res) => {
+    const cleared = clearAllExcludedRecipients();
+    res.json({ success: true, cleared, total: 0 });
   });
 }
