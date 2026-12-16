@@ -1,5 +1,5 @@
 import { isPublicDomain } from '../constants/domains';
-import { parseNameFromEmail, isRoleBasedEmail, capitalizeWord } from './nameParser';
+import { parseNameFromEmail, isRoleBasedEmail, capitalizeWord, doesCompanyNameCorrespondToDomain, generateCompanyFromDomain } from './nameParser';
 import { preprocessRawEmailText, cleanEmailToken } from './emailSanitizer';
 
 const COUNTRY_CCTLD_MAP: Record<string, string> = {
@@ -182,9 +182,16 @@ export function cleanEmail(rawEmail: string): string | null {
 }
 
 export function cleanCompanyName(rawTitle: string, domain?: string): string {
-  if (!rawTitle && domain) {
+  const domainFallback = () => {
+    if (!domain) return '';
+    const parsed = generateCompanyFromDomain(domain);
+    if (parsed) return parsed;
     const d = domain.replace(/^www\./, '').split('.')[0];
-    return d.charAt(0).toUpperCase() + d.slice(1);
+    return d ? d.charAt(0).toUpperCase() + d.slice(1) : '';
+  };
+
+  if (!rawTitle && domain) {
+    return domainFallback();
   }
   let clean = (rawTitle || '')
     .replace(/&amp;/g, '&')
@@ -200,20 +207,36 @@ export function cleanCompanyName(rawTitle: string, domain?: string): string {
 
   const parts = clean.split(/[-–—|:·]/).map(p => p.trim()).filter(Boolean);
   if (parts.length > 0) {
-    for (const p of parts) {
-      if (p.length >= 2 && p.length <= 50 && !p.toLowerCase().startsWith('http') && !/^(what is|top \d+|best \d+|\d+ best|cheap|compare|find|welcome)/i.test(p)) {
-        return p;
+    if (domain) {
+      let bestPart = '';
+      let bestBonus = -1;
+      for (const p of parts) {
+        if (p.length >= 2 && p.length <= 65 && !p.toLowerCase().startsWith('http') && !/^(what is|top \d+|best \d+|\d+ best|cheap|compare|find|welcome|home|login|403|404)/i.test(p)) {
+          const corr = doesCompanyNameCorrespondToDomain(p, domain);
+          if (corr.matches && corr.bonus > bestBonus) {
+            bestBonus = corr.bonus;
+            bestPart = p;
+          }
+        }
       }
-    }
-    const first = parts[0];
-    if (first.length >= 2 && first.length <= 50 && !first.toLowerCase().startsWith('http')) {
-      return first;
+      if (bestPart) return bestPart;
+      const fromDom = domainFallback();
+      if (fromDom) return fromDom;
+    } else {
+      for (const p of parts) {
+        if (p.length >= 2 && p.length <= 50 && !p.toLowerCase().startsWith('http') && !/^(what is|top \d+|best \d+|\d+ best|cheap|compare|find|welcome)/i.test(p)) {
+          return p;
+        }
+      }
+      const first = parts[0];
+      if (first.length >= 2 && first.length <= 50 && !first.toLowerCase().startsWith('http')) {
+        return first;
+      }
     }
   }
 
   if (domain) {
-    const d = domain.replace(/^www\./, '').split('.')[0];
-    return d.charAt(0).toUpperCase() + d.slice(1);
+    return domainFallback();
   }
   return clean.slice(0, 45) || 'Corporate Enterprise';
 }

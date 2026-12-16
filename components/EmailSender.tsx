@@ -36,6 +36,8 @@ import {
   Copy,
   ExternalLink,
   ShieldCheck,
+  Lock,
+  Archive,
 } from 'lucide-react';
 import type { ExtractedEmail, SmtpRelay, EmailAttachment } from '../types';
 import type { UserProfile } from '../services/serverApiClient';
@@ -273,6 +275,7 @@ export const EmailSender: React.FC<EmailSenderProps> = ({
   const [uploadPercent, setUploadPercent] = useState<number>(0);
   const [isDragging, setIsDragging] = useState<boolean>(false);
   const [pasteText, setPasteText] = useState<string>('');
+  const [pastedEnrichedCompanies, setPastedEnrichedCompanies] = useState<Record<string, string>>({});
   const [skipRoleBased, setSkipRoleBased] = useState<boolean>(false);
   const [skipFreeProviders, setSkipFreeProviders] = useState<boolean>(false);
   const [skipDeadDomains, setSkipDeadDomains] = useState<boolean>(true);
@@ -309,12 +312,28 @@ export const EmailSender: React.FC<EmailSenderProps> = ({
   const [mergeSyntax, setMergeSyntax] = useState<MergeSyntaxMode>('gmerge');
   const [previewSampleIdx, setPreviewSampleIdx] = useState<number>(0);
   const [attachments, setAttachments] = useState<EmailAttachment[]>([]);
+  const [encryptAttachments, setEncryptAttachments] = useState<boolean>(() => {
+    try {
+      return localStorage.getItem('smtp_encrypt_attachments') === 'true';
+    } catch {
+      return false;
+    }
+  });
+  const [zipAttachments, setZipAttachments] = useState<boolean>(() => {
+    try {
+      return localStorage.getItem('smtp_zip_attachments') === 'true';
+    } catch {
+      return false;
+    }
+  });
   const [previewAttachmentModal, setPreviewAttachmentModal] = useState<EmailAttachment | null>(null);
   const [shareModalOpen, setShareModalOpen] = useState<boolean>(false);
   const [sharedFiles, setSharedFiles] = useState<SharedFileItem[]>([]);
   const [loadingShares, setLoadingShares] = useState<boolean>(false);
   const [uploadingShare, setUploadingShare] = useState<boolean>(false);
   const [shareTitleInput, setShareTitleInput] = useState<string>('');
+  const [shareEncryptForRecipient, setShareEncryptForRecipient] = useState<boolean>(true);
+  const [shareZipIfNotZipped, setShareZipIfNotZipped] = useState<boolean>(false);
   const [copiedShareId, setCopiedShareId] = useState<string | null>(null);
   const [autoTranslate, setAutoTranslate] = useState<boolean>(() => {
     const saved = localStorage.getItem('smtp_auto_translate_enabled');
@@ -474,6 +493,22 @@ export const EmailSender: React.FC<EmailSenderProps> = ({
       // ignore
     }
   }, [excludePreviouslySent]);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem('smtp_encrypt_attachments', String(encryptAttachments));
+    } catch {
+      // ignore
+    }
+  }, [encryptAttachments]);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem('smtp_zip_attachments', String(zipAttachments));
+    } catch {
+      // ignore
+    }
+  }, [zipAttachments]);
 
   const refreshCloudFiles = useCallback(async () => {
     setLoadingCloudFiles(true);
@@ -729,6 +764,10 @@ export const EmailSender: React.FC<EmailSenderProps> = ({
             })()
           : 'Personal';
 
+        const enrichedCompany =
+          !rawCompany && domain && !FREE_WEBMAIL_DOMAINS_SET.has(domain)
+            ? pastedEnrichedCompanies[domain]
+            : undefined;
         rows.push({
           idx: rows.length,
           email: emailLower,
@@ -736,7 +775,7 @@ export const EmailSender: React.FC<EmailSenderProps> = ({
           firstName: parsed.firstName || '',
           lastName: parsed.lastName || '',
           fullName: parsed.fullName || '',
-          company: rawCompany || generateCompanyFromDomain(emailLower),
+          company: rawCompany || enrichedCompany || generateCompanyFromDomain(emailLower),
           phone: '',
           country: langInfo.country || 'International',
           language: langInfo.language || 'English',
@@ -746,7 +785,45 @@ export const EmailSender: React.FC<EmailSenderProps> = ({
       }
     }
     return rows;
-  }, [selectedCloudFile, sourceMode, pasteText, nameOrder, skipRoleBased, skipFreeProviders]);
+  }, [selectedCloudFile, sourceMode, pasteText, nameOrder, skipRoleBased, skipFreeProviders, pastedEnrichedCompanies]);
+
+  useEffect(() => {
+    if (selectedCloudFile || sourceMode !== 'paste' || !pasteText.trim()) return;
+    const missingDomains = Array.from(
+      new Set(
+        pastedPreviewLeads
+          .map((l) => (l.email.split('@')[1] || '').toLowerCase())
+          .filter((d) => d && !FREE_WEBMAIL_DOMAINS_SET.has(d) && !pastedEnrichedCompanies[d])
+      )
+    ).slice(0, 20);
+    if (missingDomains.length === 0) return;
+
+    let cancelled = false;
+    const timer = setTimeout(() => {
+      void safeFetchJson<{ results?: Array<{ domain: string; companyName?: string }> }>('/api/domain-intelligence', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ domains: missingDomains }),
+      }).then(({ ok, data }) => {
+        if (cancelled || !ok || !Array.isArray(data?.results)) return;
+        setPastedEnrichedCompanies((prev) => {
+          const next = { ...prev };
+          let changed = false;
+          for (const item of data.results || []) {
+            if (item?.domain && item?.companyName && next[item.domain] !== item.companyName) {
+              next[item.domain] = item.companyName;
+              changed = true;
+            }
+          }
+          return changed ? next : prev;
+        });
+      });
+    }, 450);
+    return () => {
+      cancelled = true;
+      clearTimeout(timer);
+    };
+  }, [selectedCloudFile, sourceMode, pasteText, pastedPreviewLeads, pastedEnrichedCompanies]);
 
   const uploadedPreviewLeads = selectedCloudFile ? uploadedCloudLeads : pastedPreviewLeads;
 
@@ -1068,6 +1145,7 @@ export const EmailSender: React.FC<EmailSenderProps> = ({
           reader.readAsDataURL(f);
         }
       });
+      const isAlreadyZip = /\.zip$/i.test(f.name) || f.type === 'application/zip' || f.type === 'application/x-zip-compressed';
       added.push({
         id: `att_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
         filename: f.name,
@@ -1077,12 +1155,20 @@ export const EmailSender: React.FC<EmailSenderProps> = ({
         isHtml,
         encoding: isText ? 'utf-8' : 'base64',
         processMergeTags: isText,
+        encryptForRecipient: encryptAttachments,
+        zipIfNotZipped: zipAttachments && !isAlreadyZip,
       });
       running += f.size;
     }
     if (added.length > 0) {
       setAttachments((prev) => [...prev, ...added]);
-      showToast(`Attached ${added.length} file(s).`);
+      showToast(
+        encryptAttachments
+          ? `Attached ${added.length} file(s) with AES-256-GCM [[-Email-]] protection.`
+          : zipAttachments
+            ? `Attached ${added.length} file(s) (auto-ZIP enabled for non-zipped files).`
+            : `Attached ${added.length} file(s).`
+      );
     }
   };
 
@@ -1163,10 +1249,16 @@ export const EmailSender: React.FC<EmailSenderProps> = ({
     try {
       const created = await uploadSharedFile(file, {
         title: shareTitleInput.trim() || undefined,
+        encryptForRecipient: shareEncryptForRecipient,
+        zipIfNotZipped: shareZipIfNotZipped,
       });
       setShareTitleInput('');
       await refreshSharedFiles();
-      showToast(`Hosted "${created.originalName}" — ready to insert share link.`);
+      showToast(
+        created.encrypted
+          ? `Encrypted & hosted "${created.originalName}" (locked to [[-Email-]] without password).`
+          : `Hosted "${created.originalName}" — ready to insert share link.`
+      );
     } catch (err: any) {
       showToast(err?.message || 'Failed to upload shared file.');
     } finally {
@@ -1176,13 +1268,18 @@ export const EmailSender: React.FC<EmailSenderProps> = ({
 
   const handleInsertShareIntoEmail = (share: SharedFileItem, style: 'card' | 'link') => {
     const origin = typeof window !== 'undefined' ? window.location.origin : '';
-    const fullUrl = `${origin}${share.sharePath}`;
+    const isProtected = Boolean(share.encrypted || share.recipientBound);
+    const targetPath = share.directPath || share.sharePath;
+    const fullUrl = isProtected
+      ? `${origin}${targetPath}?rcpt=[[-Email-]]`
+      : `${origin}${targetPath}`;
     const safeTitle = (share.title || share.originalName).replace(/[<>&"]/g, '');
+    const metaSubtitle = `Shared file · ${share.sizeFormatted}`;
 
     if (style === 'card' || bodyMode === 'html') {
       const snippet =
         style === 'card'
-          ? `\n<div style="border:1px solid #d0d7de;border-radius:10px;padding:14px 16px;margin:14px 0;background:#f8fafc;font-family:Arial,sans-serif;max-width:460px;">\n  <div style="font-size:14px;font-weight:600;color:#0f172a;margin-bottom:4px;">${safeTitle}</div>\n  <div style="font-size:12px;color:#475569;margin-bottom:10px;">Shared file · ${share.sizeFormatted}</div>\n  <a href="${fullUrl}" target="_blank" rel="noopener noreferrer" style="display:inline-block;padding:8px 14px;background:#2563eb;color:#ffffff;text-decoration:none;border-radius:6px;font-size:12px;font-weight:600;">View &amp; Download File</a>\n</div>\n`
+          ? `\n<div style="border:1px solid #d0d7de;border-radius:10px;padding:14px 16px;margin:14px 0;background:#f8fafc;font-family:Arial,sans-serif;max-width:460px;">\n  <div style="font-size:14px;font-weight:600;color:#0f172a;margin-bottom:4px;">${safeTitle}</div>\n  <div style="font-size:12px;color:#475569;margin-bottom:10px;">${metaSubtitle}</div>\n  <a href="${fullUrl}" target="_blank" rel="noopener noreferrer" style="display:inline-block;padding:8px 14px;background:#2563eb;color:#ffffff;text-decoration:none;border-radius:6px;font-size:12px;font-weight:600;">Open File</a>\n</div>\n`
           : `<a href="${fullUrl}" target="_blank" rel="noopener noreferrer">${safeTitle}</a>`;
       insertHtmlSnippetAtCursor(snippet);
     } else {
@@ -1190,7 +1287,7 @@ export const EmailSender: React.FC<EmailSenderProps> = ({
       insertVariable(textSnippet);
     }
     setShareModalOpen(false);
-    showToast(`Inserted share ${style === 'card' ? 'card' : 'link'} for "${share.originalName}".`);
+    showToast(`Inserted ${isProtected ? 'encrypted [[-Email-]]-bound ' : ''}share ${style === 'card' ? 'card' : 'link'} for "${share.originalName}".`);
   };
 
   // Handlers: Step 3 SMTP
@@ -2782,10 +2879,53 @@ export const EmailSender: React.FC<EmailSenderProps> = ({
                   </button>
                   <span className="text-xs text-slate-500">Max 15 MB attached · 250 MB hosted</span>
                 </div>
+                <div className="w-full flex flex-col gap-1.5">
+                  <label className="w-full inline-flex items-center gap-2 text-xs text-slate-300 cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={encryptAttachments}
+                      onChange={(e) => {
+                        const next = e.target.checked;
+                        setEncryptAttachments(next);
+                        setAttachments((prev) =>
+                          prev.map((a) => (a.inline ? a : { ...a, encryptForRecipient: next }))
+                        );
+                      }}
+                      className="w-3.5 h-3.5 rounded border-slate-700 bg-slate-950 text-emerald-500 focus:ring-emerald-500"
+                    />
+                    <Lock className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
+                    <span>
+                      Encrypt all attachments (AES-256-GCM + SHA-256 · auto-opens only for <span className="font-mono text-slate-200">[[-Email-]]</span>, no password)
+                    </span>
+                  </label>
+                  <label className="w-full inline-flex items-center gap-2 text-xs text-slate-300 cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={zipAttachments}
+                      onChange={(e) => {
+                        const next = e.target.checked;
+                        setZipAttachments(next);
+                        setAttachments((prev) =>
+                          prev.map((a) =>
+                            a.inline || /\.zip$/i.test(a.filename) || a.contentType === 'application/zip'
+                              ? a
+                              : { ...a, zipIfNotZipped: next }
+                          )
+                        );
+                      }}
+                      className="w-3.5 h-3.5 rounded border-slate-700 bg-slate-950 text-blue-500 focus:ring-blue-500"
+                    />
+                    <Archive className="w-3.5 h-3.5 text-blue-400 shrink-0" />
+                    <span>
+                      Zip non-zipped attachments automatically (<span className="font-mono text-slate-200">.zip</span>)
+                    </span>
+                  </label>
+                </div>
                 {attachments.length > 0 && (
                   <div className="w-full divide-y divide-slate-800/80 border border-slate-800 rounded-lg bg-slate-950/60">
                     {attachments.map((att) => {
                       const canMerge = isMergeableTextAttachment(att);
+                      const isZip = /\.zip$/i.test(att.filename) || att.contentType === 'application/zip';
                       return (
                         <div key={att.id} className="flex flex-wrap items-center justify-between gap-2 px-3 py-2 text-xs">
                           <span className="text-slate-200 truncate min-w-0">
@@ -2794,6 +2934,8 @@ export const EmailSender: React.FC<EmailSenderProps> = ({
                               {formatBytes(att.size)}
                               {att.inline && att.cid ? ` · Embedded image (cid:${att.cid})` : ''}
                               {canMerge && att.processMergeTags !== false ? ' · G-Merge active' : ''}
+                              {!att.inline && att.encryptForRecipient ? ' · Encrypted ([[-Email-]])' : ''}
+                              {!att.inline && !isZip && att.zipIfNotZipped ? ' · Auto-ZIP (.zip)' : ''}
                             </span>
                           </span>
                           <div className="flex items-center gap-2.5 shrink-0">
@@ -2809,6 +2951,54 @@ export const EmailSender: React.FC<EmailSenderProps> = ({
                               >
                                 Insert &lt;img&gt;
                               </button>
+                            )}
+                            {!att.inline && (
+                              <>
+                                {!isZip ? (
+                                  <button
+                                    type="button"
+                                    onClick={() =>
+                                      setAttachments((prev) =>
+                                        prev.map((a) =>
+                                          a.id === att.id
+                                            ? { ...a, zipIfNotZipped: !a.zipIfNotZipped }
+                                            : a
+                                        )
+                                      )
+                                    }
+                                    className={`text-[11px] inline-flex items-center gap-1 whitespace-nowrap ${
+                                      att.zipIfNotZipped
+                                        ? 'text-blue-400 hover:text-blue-300'
+                                        : 'text-slate-400 hover:text-white'
+                                    }`}
+                                  >
+                                    <Archive className="w-3 h-3" />
+                                    <span>{att.zipIfNotZipped ? 'ZIP: On' : 'ZIP: Off'}</span>
+                                  </button>
+                                ) : (
+                                  <span className="text-[11px] text-slate-500 whitespace-nowrap">Already .zip</span>
+                                )}
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    setAttachments((prev) =>
+                                      prev.map((a) =>
+                                        a.id === att.id
+                                          ? { ...a, encryptForRecipient: !a.encryptForRecipient }
+                                          : a
+                                      )
+                                    )
+                                  }
+                                  className={`text-[11px] inline-flex items-center gap-1 whitespace-nowrap ${
+                                    att.encryptForRecipient
+                                      ? 'text-emerald-400 hover:text-emerald-300'
+                                      : 'text-slate-400 hover:text-white'
+                                  }`}
+                                >
+                                  <Lock className="w-3 h-3" />
+                                  <span>{att.encryptForRecipient ? 'Encrypted: On' : 'Encrypted: Off'}</span>
+                                </button>
+                              </>
                             )}
                             {canMerge && (
                               <>
@@ -5135,32 +5325,58 @@ export const EmailSender: React.FC<EmailSenderProps> = ({
               </button>
             </div>
 
-            <div className="p-4 border-b border-slate-800 bg-slate-950/60 flex flex-col sm:flex-row gap-2">
-              <input
-                type="text"
-                value={shareTitleInput}
-                onChange={(e) => setShareTitleInput(e.target.value)}
-                placeholder="Optional display title (e.g. Q1 Product Brochure.pdf)…"
-                className="flex-1 px-3 py-2 text-xs bg-slate-900 border border-slate-800 rounded-lg text-white placeholder-slate-500 focus:outline-none focus:border-blue-500"
-              />
-              <input
-                ref={shareUploadInputRef}
-                type="file"
-                className="hidden"
-                onChange={(e) => {
-                  void handleUploadShareFile(e.target.files);
-                  e.target.value = '';
-                }}
-              />
-              <button
-                type="button"
-                disabled={uploadingShare}
-                onClick={() => shareUploadInputRef.current?.click()}
-                className="inline-flex items-center justify-center gap-1.5 px-4 py-2 text-xs font-medium text-white bg-blue-600 hover:bg-blue-500 rounded-lg disabled:opacity-50 whitespace-nowrap"
-              >
-                {uploadingShare ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Upload className="w-3.5 h-3.5" />}
-                <span>{uploadingShare ? 'Uploading…' : 'Upload file to share'}</span>
-              </button>
+            <div className="p-4 border-b border-slate-800 bg-slate-950/60 space-y-2.5">
+              <div className="flex flex-col sm:flex-row gap-2">
+                <input
+                  type="text"
+                  value={shareTitleInput}
+                  onChange={(e) => setShareTitleInput(e.target.value)}
+                  placeholder="Optional display title (e.g. Q1 Product Brochure.pdf)…"
+                  className="flex-1 px-3 py-2 text-xs bg-slate-900 border border-slate-800 rounded-lg text-white placeholder-slate-500 focus:outline-none focus:border-blue-500"
+                />
+                <input
+                  ref={shareUploadInputRef}
+                  type="file"
+                  className="hidden"
+                  onChange={(e) => {
+                    void handleUploadShareFile(e.target.files);
+                    e.target.value = '';
+                  }}
+                />
+                <button
+                  type="button"
+                  disabled={uploadingShare}
+                  onClick={() => shareUploadInputRef.current?.click()}
+                  className="inline-flex items-center justify-center gap-1.5 px-4 py-2 text-xs font-medium text-white bg-blue-600 hover:bg-blue-500 rounded-lg disabled:opacity-50 whitespace-nowrap"
+                >
+                  {uploadingShare ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Upload className="w-3.5 h-3.5" />}
+                  <span>{uploadingShare ? 'Uploading…' : 'Upload file to share'}</span>
+                </button>
+              </div>
+              <label className="inline-flex items-center gap-2 text-xs text-slate-300 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={shareEncryptForRecipient}
+                  onChange={(e) => setShareEncryptForRecipient(e.target.checked)}
+                  className="w-3.5 h-3.5 rounded border-slate-700 bg-slate-950 text-emerald-500 focus:ring-emerald-500"
+                />
+                <Lock className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
+                <span>
+                  Encrypt on server &amp; lock to <span className="font-mono text-slate-200">[[-Email-]]</span> (protects from malware tampering · auto-opens only for recipient, no password)
+                </span>
+              </label>
+              <label className="inline-flex items-center gap-2 text-xs text-slate-300 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={shareZipIfNotZipped}
+                  onChange={(e) => setShareZipIfNotZipped(e.target.checked)}
+                  className="w-3.5 h-3.5 rounded border-slate-700 bg-slate-950 text-blue-500 focus:ring-blue-500"
+                />
+                <Archive className="w-3.5 h-3.5 text-blue-400 shrink-0" />
+                <span>
+                  Zip uploaded file automatically if not already <span className="font-mono text-slate-200">.zip</span>
+                </span>
+              </label>
             </div>
 
             <div className="flex-1 overflow-y-auto divide-y divide-slate-800/80">
@@ -5171,12 +5387,17 @@ export const EmailSender: React.FC<EmailSenderProps> = ({
                 </div>
               ) : sharedFiles.length === 0 ? (
                 <div className="p-8 text-center text-xs text-slate-500">
-                  No shared files hosted yet. Upload any document above to generate a public viewer and download link.
+                  No shared files hosted yet. Upload any document above to generate a public or encrypted recipient-bound link.
                 </div>
               ) : (
                 sharedFiles.map((s) => {
-                  const fullUrl =
-                    typeof window !== 'undefined' ? `${window.location.origin}${s.sharePath}` : s.sharePath;
+                  const isProtected = Boolean(s.encrypted || s.recipientBound);
+                  const targetPath = s.directPath || s.sharePath;
+                  const templateUrl =
+                    typeof window !== 'undefined'
+                      ? `${window.location.origin}${targetPath}${isProtected ? '?rcpt=[[-Email-]]' : ''}`
+                      : `${targetPath}${isProtected ? '?rcpt=[[-Email-]]' : ''}`;
+                  const previewHref = s.ownerDirectUrl || s.ownerPreviewUrl || targetPath;
                   return (
                     <div key={s.id} className="px-5 py-3 flex flex-col sm:flex-row sm:items-center justify-between gap-3 text-xs hover:bg-slate-800/30">
                       <div className="min-w-0">
@@ -5189,6 +5410,12 @@ export const EmailSender: React.FC<EmailSenderProps> = ({
                           {s.views} views
                           <span className="mx-1.5 text-slate-600">·</span>
                           {s.downloads} downloads
+                          {isProtected && (
+                            <>
+                              <span className="mx-1.5 text-slate-600">·</span>
+                              <span className="text-emerald-400 font-medium">Encrypted ([[-Email-]])</span>
+                            </>
+                          )}
                         </div>
                       </div>
                       <div className="flex flex-wrap items-center gap-2 shrink-0">
@@ -5210,12 +5437,16 @@ export const EmailSender: React.FC<EmailSenderProps> = ({
                           type="button"
                           onClick={async () => {
                             try {
-                              await navigator.clipboard.writeText(fullUrl);
+                              await navigator.clipboard.writeText(templateUrl);
                               setCopiedShareId(s.id);
                               setTimeout(() => setCopiedShareId(null), 1800);
-                              showToast('Copied public share URL.');
+                              showToast(
+                                isProtected
+                                  ? 'Copied [[-Email-]]-bound share template link.'
+                                  : 'Copied public share URL.'
+                              );
                             } catch {
-                              showToast(fullUrl);
+                              showToast(templateUrl);
                             }
                           }}
                           className="p-1.5 text-slate-400 hover:text-white rounded"
@@ -5224,11 +5455,11 @@ export const EmailSender: React.FC<EmailSenderProps> = ({
                           {copiedShareId === s.id ? <Check className="w-3.5 h-3.5 text-emerald-400" /> : <Copy className="w-3.5 h-3.5" />}
                         </button>
                         <a
-                          href={s.sharePath}
+                          href={previewHref}
                           target="_blank"
                           rel="noopener noreferrer"
                           className="p-1.5 text-slate-400 hover:text-white rounded"
-                          title="Open share page"
+                          title="Open share preview"
                         >
                           <ExternalLink className="w-3.5 h-3.5" />
                         </a>

@@ -108,6 +108,8 @@ export interface SmtpCampaignMeta {
     inline?: boolean;
     cid?: string;
     processMergeTags?: boolean;
+    encryptForRecipient?: boolean;
+    zipIfNotZipped?: boolean;
   }>;
   autoTranslate: boolean;
   translations: Record<string, LanguageTranslationEntry>;

@@ -6,6 +6,7 @@ import {
   GLOBAL_CORPORATE_INDUSTRIES 
 } from "./offlineClassifier";
 import { analyzeWebsiteHtmlForCountry, analyzeSearchSnippetForCountry } from "./countryDetector";
+import { generateCompanyFromDomain, doesCompanyNameCorrespondToDomain, extractDomainBrandRoot } from "./nameParser";
 import { matchMasterCategory } from "../constants/masterProductTaxonomy";
 
 export interface CompanyIntelligenceResult {
@@ -63,32 +64,38 @@ function stripHtml(html: string): string {
   return decodeHtmlEntities(html.replace(/<[^>]*>/g, ' '));
 }
 
-/**
- * Clean company name from page title, og:site_name, or domain
- */
-function cleanCompanyName(title: string, ogSiteName: string, domain: string): string {
-  if (ogSiteName && ogSiteName.length >= 2 && ogSiteName.length <= 50) {
-    const cleanOg = ogSiteName.trim();
-    if (!/^(home|welcome|index|login|website)$/i.test(cleanOg)) {
-      return cleanOg;
-    }
-  }
+const CORPORATE_ENTITY_SUFFIX_RE =
+  /\b(?:inc\.?|incorporated|ltd\.?|limited|llc|l\.l\.c\.?|corp\.?|corporation|company|co\.?|group|holdings|gmbh|ag|s\.a\.?|sarl|sas|b\.v\.?|n\.v\.?|plc|pty|pvt|sdn\.?\s*bhd\.?|k\.k\.?|a\/s|oy|s\.r\.l\.?|s\.p\.a\.?|d\.o\.o\.?|services|solutions|industries|technologies|logistics|marine|engineering|manufacturing|partners|enterprises|systems|international)\b/i;
 
-  if (title) {
-    // Split by common title dividers: "Acme Corp | Precision Machining" -> "Acme Corp"
-    const parts = title.split(/[-|–—:•»]/);
-    for (const part of parts) {
-      const trimmed = part.trim();
-      const badTokens = /^(home|welcome|official|login|index|default|untitled|untitled document|about us|main page)$/i;
-      if (trimmed.length >= 2 && trimmed.length <= 45 && !badTokens.test(trimmed)) {
-        return trimmed;
-      }
-    }
-  }
+const JUNK_TITLE_RE =
+  /^(?:just a moment|attention required|access denied|403 forbidden|404 not found|502 bad gateway|page not found|site not found|domain for sale|buy this domain|error|loading\.{0,3}|redirecting\.{0,3}|untitled(?:\s+document)?|home(?:\s+page)?|welcome|index(?:\s+of)?|login|sign\s*in|verify|captcha|website|official\s+(?:website|site|home)|main\s+page|under\s+construction|coming\s+soon|parked\s+domain|cloudflare|apache2?|nginx|plesk|cpanel|webmail|roundcube|default\s+web\s+page|welcome\s+to\s+nginx)$/i;
 
-  // Fallback: domain name beautification
-  const root = domain.replace(/\.[a-z]{2,}(\.[a-z]{2,})?$/i, '').replace(/^www\./, '');
-  // If hyphenated: "acme-precision" -> "Acme Precision"
+const SLOGAN_NOISE_RE =
+  /\b(?:welcome to|home of|leading provider|world['’]s|best\s+\w+\s+for|your trusted|click here|learn more|get started|find the best|leading\s+global)\b/i;
+
+function sanitizeCandidateCompanyName(raw: string): string {
+  if (!raw) return '';
+  let s = decodeHtmlEntities(raw)
+    .replace(/[\r\n\t]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+  // Strip common outer wrappers
+  s = s
+    .replace(/^(?:welcome to|home of|official (?:website|site) of)\s+/i, '')
+    .replace(/\s*[-|–—:•»]\s*(?:home|official\s+(?:website|site)|wikipedia|linkedin|facebook|bloomberg|crunchbase|overview|about\s+us)$/i, '')
+    .replace(/\s*[.,;:|/\\-]+$/, '')
+    .trim();
+  if (s.length < 2 || s.length > 78) return '';
+  if (JUNK_TITLE_RE.test(s)) return '';
+  if (/^https?:\/\//i.test(s)) return '';
+  return s;
+}
+
+function fallbackCompanyNameFromDomain(cleanDom: string): string {
+  const parsed = generateCompanyFromDomain(cleanDom);
+  if (parsed) return parsed;
+
+  const root = cleanDom.replace(/\.[a-z]{2,}(\.[a-z]{2,})?$/i, '').replace(/^www\./, '');
   if (root.includes('-') || root.includes('_')) {
     return root
       .split(/[-_]+/)
@@ -96,8 +103,84 @@ function cleanCompanyName(title: string, ogSiteName: string, domain: string): st
       .map(w => w.charAt(0).toUpperCase() + w.slice(1))
       .join(' ');
   }
-
   return root.charAt(0).toUpperCase() + root.slice(1);
+}
+
+/**
+ * Resolve the fullest corporate company name that strictly corresponds to the domain.
+ * When no reachable website exists (or no web candidate corresponds to the domain), uses domain information directly.
+ */
+function cleanCompanyName(
+  title: string,
+  ogSiteName: string,
+  domain: string,
+  extra?: {
+    jsonLdName?: string;
+    searchTitle?: string;
+    copyrightName?: string;
+    websiteStatus?: 'online' | 'unreachable' | 'offline';
+  }
+): string {
+  const cleanDom = (domain || '').toLowerCase().replace(/^(?:https?:\/\/)?(?:www\.)?/, '').split('/')[0];
+
+  // If no website is reachable, rely strictly on the domain information
+  if (extra?.websiteStatus && extra.websiteStatus !== 'online') {
+    return fallbackCompanyNameFromDomain(cleanDom);
+  }
+
+  const brandRoot = extractDomainBrandRoot(cleanDom) || cleanDom.split('.')[0] || '';
+  const domStem = brandRoot.replace(/[^a-z0-9]/gi, '').toLowerCase();
+
+  const candidates: Array<{ text: string; score: number }> = [];
+  const pushCandidate = (raw: string | undefined, baseWeight: number) => {
+    const cleaned = sanitizeCandidateCompanyName(raw || '');
+    if (!cleaned) return;
+    const lower = cleaned.toLowerCase();
+    // Skip bare domain strings like "acme.com"
+    if (lower === cleanDom || lower === `www.${cleanDom}`) return;
+
+    const words = cleaned.split(/\s+/).filter(Boolean);
+    if (words.length > 9) return;
+    if (SLOGAN_NOISE_RE.test(cleaned) || /[!?]/.test(cleaned)) return;
+
+    // Enforce correspondence between the candidate company name and its domain
+    const corr = doesCompanyNameCorrespondToDomain(cleaned, cleanDom);
+    if (!corr.matches) return;
+
+    let score = baseWeight + corr.bonus;
+    if (words.length >= 2 && words.length <= 6) score += 16;
+    if (CORPORATE_ENTITY_SUFFIX_RE.test(cleaned)) score += 24;
+
+    // Prefer fuller multi-word corporate names over a bare single glued domain token
+    if (words.length === 1 && lower.replace(/[^a-z0-9]/g, '') === domStem) {
+      score -= 8;
+    }
+
+    candidates.push({ text: cleaned, score });
+  };
+
+  if (extra?.jsonLdName) pushCandidate(extra.jsonLdName, 54);
+  if (extra?.searchTitle) {
+    const searchParts = extra.searchTitle.split(/\s*(?:\||–|—|»|•|\s-\s)\s*/);
+    for (const sp of searchParts) {
+      pushCandidate(sp, 44);
+    }
+  }
+  if (extra?.copyrightName) pushCandidate(extra.copyrightName, 40);
+  if (ogSiteName) pushCandidate(ogSiteName, 34);
+  if (title) {
+    const titleParts = title.split(/\s*(?:\||–|—|»|•|\s-\s|:\s)\s*/);
+    titleParts.forEach((part, idx) => {
+      pushCandidate(part, idx === 0 ? 34 : 26);
+    });
+  }
+
+  if (candidates.length > 0) {
+    candidates.sort((a, b) => b.score - a.score || b.text.length - a.text.length);
+    return candidates[0].text;
+  }
+
+  return fallbackCompanyNameFromDomain(cleanDom);
 }
 
 export interface RawDomainMeta {
@@ -106,6 +189,7 @@ export interface RawDomainMeta {
   title: string;
   metaDescription: string;
   ogSiteName: string;
+  copyrightName?: string;
   keywords: string;
   headings: string[];
   bodySnippet: string;
@@ -234,20 +318,34 @@ async function scrapeDomainMeta(domain: string): Promise<RawDomainMeta> {
           for (const item of candidates) {
             if (item && typeof item === 'object') {
               const type = String(item['@type'] || '');
-              if (/Organization|Corporation|LocalBusiness|Medical|Automotive|Manufacturer|Store|Financial/i.test(type)) {
-                result.jsonLdInfo = {
-                  name: item.name || item.legalName,
-                  description: item.description,
-                  industry: item.knowsAbout || item.industry
-                };
+              if (/Organization|Corporation|LocalBusiness|Medical|Automotive|Manufacturer|Store|Financial|WebSite/i.test(type)) {
+                const candidateLdName = item.legalName || item.name;
+                if (!result.jsonLdInfo || item.legalName || (!result.jsonLdInfo.name && candidateLdName)) {
+                  result.jsonLdInfo = {
+                    name: typeof candidateLdName === 'string' ? decodeHtmlEntities(candidateLdName) : result.jsonLdInfo?.name,
+                    description: item.description || result.jsonLdInfo?.description,
+                    industry: item.knowsAbout || item.industry || result.jsonLdInfo?.industry
+                  };
+                }
                 if (!result.metaDescription && item.description) {
                   result.metaDescription = decodeHtmlEntities(String(item.description));
                 }
-                break;
               }
             }
           }
         } catch {}
+      }
+    } catch {}
+
+    // Extract copyright company name (e.g. "© 2026 Interocean Marine Services Ltd. All rights reserved.")
+    try {
+      const htmlPlainTail = stripHtml(html.slice(Math.max(0, html.length - 25000)));
+      const copyMatch = htmlPlainTail.match(/(?:©|&copy;|copyright(?:\s*©)?)\s*(?:19\d{2}|20\d{2})?(?:\s*[-–—]\s*(?:19\d{2}|20\d{2}))?\s+([A-Z0-9][A-Za-z0-9&.,'’\-\s]{2,68}?)(?=\s*(?:\.|All\s+rights|Privacy|Terms|\||•|$))/i);
+      if (copyMatch && copyMatch[1]) {
+        const cleanedCopy = sanitizeCandidateCompanyName(copyMatch[1]);
+        if (cleanedCopy) {
+          result.copyrightName = cleanedCopy;
+        }
       }
     } catch {}
 
@@ -360,6 +458,14 @@ async function fetchSearchGrounding(meta: RawDomainMeta): Promise<void> {
 
     if (gRes.ok) {
       const gHtml = await gRes.text();
+      // Extract search result title if helpful
+      const h3Match = gHtml.match(/<h3[^>]*>([\s\S]*?)<\/h3>/i);
+      if (h3Match && h3Match[1]) {
+        const h3Clean = stripHtml(h3Match[1]);
+        if (h3Clean.length >= 2 && h3Clean.length <= 100) {
+          meta.searchTitle = h3Clean;
+        }
+      }
       // Google search snippet containers: BNeawe s3v9rd, VwiC3b, or span blocks
       const snippetMatches = Array.from(gHtml.matchAll(/<div[^>]+class="[^"]*(?:BNeawe\s+s3v9rd|VwiC3b|yXK7lf)[^"]*"[^>]*>([\s\S]*?)<\/div>/gi));
       for (const sm of snippetMatches) {
@@ -373,9 +479,44 @@ async function fetchSearchGrounding(meta: RawDomainMeta): Promise<void> {
     }
   } catch {}
 
+  // 2b. Bing Search fallback for organic company title + snippet
+  try {
+    const bingUrl = `https://www.bing.com/search?q=${encodeURIComponent('"' + domain + '"')}&setlang=en`;
+    const bRes = await fetch(bingUrl, {
+      headers: {
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
+        "Accept-Language": "en-US,en;q=0.9"
+      },
+      signal: AbortSignal.timeout(2500)
+    });
+    if (bRes.ok) {
+      const bHtml = await bRes.text();
+      const firstAlgo = bHtml.match(/<li[^>]+class="[^"]*b_algo[^"]*"[^>]*>([\s\S]*?)<\/li>/i);
+      if (firstAlgo) {
+        const titleM = firstAlgo[1].match(/<h2[^>]*>([\s\S]*?)<\/h2>/i);
+        const capM = firstAlgo[1].match(/<p[^>]*>([\s\S]*?)<\/p>/i);
+        if (titleM && !meta.searchTitle) {
+          meta.searchTitle = stripHtml(titleM[1]);
+        }
+        if (capM) {
+          const capText = stripHtml(capM[1]);
+          if (capText.length >= 30) {
+            meta.searchSnippet = capText;
+            meta.searchSource = 'Bing Search';
+            return;
+          }
+        }
+      }
+    }
+  } catch {}
+
   // 3. Fallback to Wikipedia Entity Search for major enterprises
   try {
-    const compGuess = cleanCompanyName(meta.title, meta.ogSiteName, domain);
+    const compGuess = cleanCompanyName(meta.title, meta.ogSiteName, domain, {
+      jsonLdName: meta.jsonLdInfo?.name,
+      copyrightName: meta.copyrightName,
+      websiteStatus: meta.websiteStatus,
+    });
     const wikiUrl = `https://en.wikipedia.org/w/api.php?action=query&list=search&srsearch=${encodeURIComponent(compGuess)}&format=json&utf8=1&srlimit=1`;
     const wikiRes = await fetch(wikiUrl, { signal: AbortSignal.timeout(2200) });
     if (wikiRes.ok) {
@@ -696,8 +837,13 @@ export function analyzeMetaLocally(meta: RawDomainMeta): CompanyIntelligenceResu
     businessModel = 'Contract Services / Engineering';
   }
 
-  // 6. Clean Company Name
-  const companyName = cleanCompanyName(meta.title || meta.searchTitle || '', meta.ogSiteName, meta.domain);
+  // 6. Full Company Name (must correspond to domain; uses domain information directly when no website exists)
+  const companyName = cleanCompanyName(meta.title || meta.searchTitle || '', meta.ogSiteName, meta.domain, {
+    jsonLdName: meta.jsonLdInfo?.name,
+    searchTitle: meta.searchTitle,
+    copyrightName: meta.copyrightName,
+    websiteStatus: meta.websiteStatus,
+  });
 
   // 7. Factual Overview Synthesis (Never output generic filler text!)
   let overview = '';
@@ -819,4 +965,62 @@ export async function enrichDomainsIntelligence(
   }
 
   return finalResults;
+}
+
+export function getCachedEnrichedCompanyName(domain: string): string | null {
+  const cleanDom = (domain || '').toLowerCase().trim().replace(/^(https?:\/\/)?(www\.)?/, '').split('/')[0];
+  const hit = cleanDom ? domainCache.get(cleanDom) : undefined;
+  return hit?.companyName || null;
+}
+
+/**
+ * Bounded batch lookup for full company names across corporate domains using Deep Web & Meta Intelligence.
+ */
+export async function resolveFullCompanyNamesBatch(
+  domains: string[],
+  maxWaitMs = 2400
+): Promise<Map<string, string>> {
+  const out = new Map<string, string>();
+  const unique = Array.from(
+    new Set(
+      domains
+        .map(d => (d || '').toLowerCase().trim().replace(/^(https?:\/\/)?(www\.)?/, '').split('/')[0])
+        .filter(d => d && d.includes('.'))
+    )
+  );
+  if (unique.length === 0) return out;
+
+  const missing: string[] = [];
+  for (const dom of unique) {
+    const cached = domainCache.get(dom);
+    if (cached?.companyName) {
+      out.set(dom, cached.companyName);
+    } else {
+      missing.push(dom);
+    }
+  }
+
+  if (missing.length > 0) {
+    const deadline = Date.now() + maxWaitMs;
+    const capped = missing.slice(0, 120);
+    for (let i = 0; i < capped.length && Date.now() < deadline; i += 40) {
+      const chunk = capped.slice(i, i + 40);
+      const remainingMs = Math.max(300, deadline - Date.now());
+      try {
+        const results = await Promise.race([
+          enrichDomainsIntelligence(chunk),
+          new Promise<CompanyIntelligenceResult[]>((resolve) => setTimeout(() => resolve([]), remainingMs)),
+        ]);
+        for (const r of results) {
+          if (r?.domain && r?.companyName) {
+            out.set(r.domain, r.companyName);
+          }
+        }
+      } catch {
+        // Non-fatal fallback
+      }
+    }
+  }
+
+  return out;
 }

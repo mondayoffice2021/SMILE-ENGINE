@@ -282,11 +282,7 @@ function formatCompanyToken(token: string): string {
   return lower.charAt(0).toUpperCase() + lower.slice(1);
 }
 
-/**
- * Generates a clean, human-readable company name from an email address or domain.
- * Returns '' for generic free webmail domains (gmail, yahoo, outlook, etc.).
- */
-export function generateCompanyFromDomain(emailOrDomain: string): string {
+export function extractDomainBrandRoot(emailOrDomain: string): string {
   if (!emailOrDomain) return '';
   let domain = emailOrDomain.toLowerCase().trim();
   if (domain.includes('@')) domain = domain.split('@')[1] || '';
@@ -297,13 +293,11 @@ export function generateCompanyFromDomain(emailOrDomain: string): string {
   const parts = domain.split('.').filter(Boolean);
   if (parts.length < 2) return '';
 
-  // Strip trailing TLD (including multi-part ccTLDs like .co.uk, .com.au)
   const lastTwo = `${parts[parts.length - 2]}.${parts[parts.length - 1]}`;
   let coreParts = MULTI_PART_TLDS.has(lastTwo) && parts.length >= 3
     ? parts.slice(0, -2)
     : parts.slice(0, -1);
 
-  // Strip common leading technical subdomains (www, mail, shop, etc.)
   while (coreParts.length > 1 && SUBDOMAIN_PREFIXES.has(coreParts[0])) {
     coreParts = coreParts.slice(1);
   }
@@ -311,34 +305,153 @@ export function generateCompanyFromDomain(emailOrDomain: string): string {
   const primary = coreParts[coreParts.length - 1] || '';
   if (!primary || primary.length < 2) return '';
 
-  // Also check if stripping subdomain left a free webmail root (e.g. mail.gmail.com)
   const rootDomain = `${primary}.${parts.slice(coreParts.length).join('.')}`;
   if (FREE_WEBMAIL_DOMAINS_SET.has(rootDomain)) return '';
+  return primary;
+}
 
-  // Split explicit hyphens / underscores
+function splitDomainBrandTokens(primary: string): string[] {
+  if (!primary) return [];
   const hyphenTokens = primary
     .split(/[-_]+/)
-    .map((t) => t.replace(/[^a-z0-9]/gi, ''))
+    .map((t) => t.replace(/[^a-z0-9]/gi, '').toLowerCase())
     .filter(Boolean);
 
   if (hyphenTokens.length >= 2) {
-    return hyphenTokens.map(formatCompanyToken).join(' ');
+    return hyphenTokens;
   }
 
-  // Single continuous token: split obvious trailing business word (e.g. nordicmarine -> Nordic Marine, acmegmbh -> Acme GmbH)
-  const word = hyphenTokens[0] || primary;
+  const word = (hyphenTokens[0] || primary).toLowerCase();
   if (word.length >= 7) {
     for (const suffix of GLUED_SUFFIX_WORDS) {
       if (word.endsWith(suffix) && word.length - suffix.length >= 3) {
         const stem = word.slice(0, word.length - suffix.length);
-        // Avoid splitting normal words that end in short generic suffixes accidentally
         if (suffix.length <= 3 && stem.length < 4) continue;
-        return `${formatCompanyToken(stem)} ${formatCompanyToken(suffix)}`;
+        return [stem, suffix];
       }
     }
   }
+  return [word];
+}
 
-  return formatCompanyToken(word);
+const DOMAIN_CORRESPONDENCE_STOPWORDS = new Set([
+  'the', 'and', 'for', 'of', 'de', 'la', 'le', 'du', 'des', 'et', 'van', 'der', 'von', 'und',
+  'inc', 'incorporated', 'ltd', 'limited', 'llc', 'corp', 'corporation', 'co', 'company',
+  'gmbh', 'mbh', 'ag', 'kg', 'ohg', 'sa', 'sas', 'sarl', 'sl', 'srl', 'spa', 'bv', 'nv',
+  'ab', 'as', 'aps', 'oy', 'sro', 'kft', 'zrt', 'plc', 'pty', 'pvt', 'sdn', 'bhd', 'kk', 'doo',
+  'home', 'official', 'website', 'site', 'page', 'portal', 'welcome',
+]);
+
+const GENERIC_SECTOR_WORDS = new Set([
+  'group', 'global', 'international', 'holdings', 'partners', 'enterprises', 'systems',
+  'services', 'solutions', 'industries', 'technologies', 'tech', 'corp', 'world', 'online',
+]);
+
+/**
+ * Checks whether a candidate company name genuinely corresponds to the given domain.
+ * Prevents unrelated page slogans, error titles, or directory pages from replacing the company name.
+ */
+export function doesCompanyNameCorrespondToDomain(
+  candidate: string,
+  domain: string
+): { matches: boolean; bonus: number } {
+  const root = extractDomainBrandRoot(domain);
+  if (!root || !candidate) return { matches: false, bonus: 0 };
+
+  const domStem = root.replace(/[^a-z0-9]/gi, '').toLowerCase();
+  if (domStem.length < 2) return { matches: false, bonus: 0 };
+
+  const domTokens = splitDomainBrandTokens(root);
+  const candNorm = candidate
+    .toLowerCase()
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '');
+
+  const rawWords = candNorm
+    .split(/[^a-z0-9]+/)
+    .map((w) => w.trim())
+    .filter(Boolean);
+  if (rawWords.length === 0) return { matches: false, bonus: 0 };
+
+  const sigWords = rawWords.filter(
+    (w) => w.length >= 2 && !DOMAIN_CORRESPONDENCE_STOPWORDS.has(w)
+  );
+  if (sigWords.length === 0) return { matches: false, bonus: 0 };
+
+  const candAlpha = rawWords.join('');
+  const candSigAlpha = sigWords.join('');
+
+  // 1. Direct full domain-stem containment (e.g. "somasteel" in "Soma Steel SARL", or "interoceanmarine" in "Interocean Marine Services")
+  if (domStem.length >= 3) {
+    if (
+      candAlpha.includes(domStem) ||
+      candSigAlpha.includes(domStem) ||
+      (candSigAlpha.length >= 3 && domStem.includes(candSigAlpha))
+    ) {
+      return { matches: true, bonus: 46 };
+    }
+  } else if (sigWords[0] === domStem) {
+    return { matches: true, bonus: 44 };
+  }
+
+  // 2. Significant word overlap with domain stem / domain tokens
+  const matchingWords = sigWords.filter((w) => {
+    if (w.length < 3) return false;
+    if (domStem.includes(w)) return true;
+    return domTokens.some((dt) => dt.length >= 3 && (dt.includes(w) || w.includes(dt)));
+  });
+
+  if (matchingWords.length >= 2) {
+    return { matches: true, bonus: 40 };
+  }
+
+  // First primary brand word matches domain stem (including prefix e.g. "somasteel" -> "Soma...")
+  const firstBrand = sigWords[0];
+  if (firstBrand.length >= 3 && domStem.includes(firstBrand)) {
+    return { matches: true, bonus: 32 };
+  }
+  if (firstBrand.length >= 4 && domStem.startsWith(firstBrand.slice(0, 4))) {
+    return { matches: true, bonus: 26 };
+  }
+  if (
+    matchingWords.some(
+      (w) => w.length >= 4 && !GENERIC_SECTOR_WORDS.has(w)
+    )
+  ) {
+    return { matches: true, bonus: 28 };
+  }
+
+  // 3. Acronym / initialism match (e.g. ibm -> International Business Machines, ims -> Interocean Marine Services)
+  if (domStem.length >= 2 && domStem.length <= 6 && sigWords.length >= 2) {
+    const initialsAll = sigWords.map((w) => w[0]).join('');
+    const initialsFirst = sigWords.slice(0, domStem.length).map((w) => w[0]).join('');
+    if (initialsAll === domStem || initialsFirst === domStem) {
+      return { matches: true, bonus: 34 };
+    }
+    // Partial acronym prefix + brand suffix (e.g. "abctools" <-> "Alpha Beta Corp Tools")
+    if (initialsFirst.length >= 2 && domStem.startsWith(initialsFirst) && sigWords.some((w) => w.length >= 3 && domStem.endsWith(w))) {
+      return { matches: true, bonus: 26 };
+    }
+  }
+
+  // 4. Shared 4-char leading stem between domain and first brand word (e.g. "maritech" <-> "Maritime Technologies")
+  if (domStem.length >= 4 && firstBrand.length >= 4 && domStem.slice(0, 4) === firstBrand.slice(0, 4)) {
+    return { matches: true, bonus: 22 };
+  }
+
+  return { matches: false, bonus: 0 };
+}
+
+/**
+ * Generates a clean, human-readable company name from an email address or domain.
+ * Returns '' for generic free webmail domains (gmail, yahoo, outlook, etc.).
+ */
+export function generateCompanyFromDomain(emailOrDomain: string): string {
+  const primary = extractDomainBrandRoot(emailOrDomain);
+  if (!primary) return '';
+
+  const tokens = splitDomainBrandTokens(primary);
+  return tokens.map(formatCompanyToken).join(' ');
 }
 
 /**

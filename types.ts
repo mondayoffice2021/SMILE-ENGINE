@@ -148,6 +148,8 @@ export interface EmailAttachment {
   inline?: boolean; // True for embedded inline CID images (<img src="cid:..." />)
   cid?: string; // Content-ID referenced by inline <img> tags
   processMergeTags?: boolean; // Process G-Merge / {{variable}} codes in text/HTML attachment content & filename
+  encryptForRecipient?: boolean; // Seal attachment with AES-256-GCM + SHA-256 uniquely bound to [[-Email-]]
+  zipIfNotZipped?: boolean; // Package non-.zip attachment into a standard transparent .zip archive
 }
 
 export interface EmailComposerState {

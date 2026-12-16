@@ -19,6 +19,7 @@ import { detectCountryAndLanguage } from '../services/countryLanguageDetector';
 import { classifyCountryOffline } from '../services/offlineClassifier';
 import { detectCountryFromPhone, type DomainCountryResolution } from '../services/countryDetector';
 import { resolveDomainDeeply, getCachedDomainCountry } from '../services/deepCountryResolver';
+import { resolveFullCompanyNamesBatch, getCachedEnrichedCompanyName } from '../services/domainEnricher';
 import { translateEmailContent } from '../services/emailTranslator';
 import { substituteTemplateVariables } from '../services/emailDeliverabilityService';
 import { evaluateGMergeTemplate } from '../services/gmergeEngine';
@@ -34,6 +35,9 @@ import {
   getExclusionSettings,
   setExclusionSettings,
 } from './sentExclusionStore';
+import { injectShareAccessTokens, sealAttachmentForRecipient } from './recipientCrypto';
+import { isEncryptedShare } from './fileShareRoutes';
+import { packageSingleFileAsZip, isZipFilenameOrMime } from './streamingZip';
 
 function applyResolvedDomainResult(
   emailLower: string,
@@ -178,6 +182,8 @@ export interface CampaignAttachment {
   inline?: boolean;
   cid?: string;
   processMergeTags?: boolean;
+  encryptForRecipient?: boolean;
+  zipIfNotZipped?: boolean;
 }
 
 export interface LanguageTranslationEntry {
@@ -253,6 +259,8 @@ export interface SmtpCampaignMeta {
     inline?: boolean;
     cid?: string;
     processMergeTags?: boolean;
+    encryptForRecipient?: boolean;
+    zipIfNotZipped?: boolean;
   }>;
 
   // Translation settings & dictionary
@@ -731,7 +739,7 @@ function renderTemplateText(
       unsubscribeUrl: unsub,
     });
   }
-  return out;
+  return injectShareAccessTokens(out, rec.email, isEncryptedShare);
 }
 
 function deriveLeadRoleLabel(emailLower: string, rawRole?: string): string {
@@ -881,7 +889,7 @@ export function extractInlineDataUriImagesFromHtml(html: string): {
   return { html: replacedHtml, inlineAttachments };
 }
 
-function prepareRecipientMailPayload(
+async function prepareRecipientMailPayload(
   htmlInput: string | undefined,
   attachments: CampaignAttachment[],
   rec: CloudRecipientRecord,
@@ -889,7 +897,7 @@ function prepareRecipientMailPayload(
   fromEmail: string,
   organization: string,
   unsubVal: string
-): {
+): Promise<{
   html?: string;
   attachments?: Array<{
     filename: string;
@@ -898,7 +906,7 @@ function prepareRecipientMailPayload(
     cid?: string;
     contentDisposition?: 'inline' | 'attachment';
   }>;
-} {
+}> {
   let finalHtml = htmlInput;
   const autoInlineAttachments: Array<{
     filename: string;
@@ -938,6 +946,31 @@ function prepareRecipientMailPayload(
       finalContent = a.content;
     }
 
+    let outFilename = safeFilename;
+    let outContentType = a.contentType || (a.isHtml ? 'text/html' : 'application/octet-stream');
+
+    if (!a.inline && a.encryptForRecipient) {
+      const rawBuf = Buffer.isBuffer(finalContent)
+        ? finalContent
+        : Buffer.from(String(finalContent || ''), 'utf8');
+      const sealed = sealAttachmentForRecipient({
+        filename: outFilename,
+        contentType: outContentType,
+        contentBuffer: rawBuf,
+        recipientEmail: rec.email,
+      });
+      outFilename = sealed.filename;
+      finalContent = sealed.content;
+      outContentType = sealed.contentType;
+    }
+
+    if (!a.inline && a.zipIfNotZipped && !isZipFilenameOrMime(outFilename, outContentType)) {
+      const zipped = await packageSingleFileAsZip(outFilename, finalContent, outContentType);
+      outFilename = zipped.filename;
+      finalContent = zipped.content;
+      outContentType = zipped.contentType;
+    }
+
     const attObj: {
       filename: string;
       content: string | Buffer;
@@ -945,9 +978,9 @@ function prepareRecipientMailPayload(
       cid?: string;
       contentDisposition?: 'inline' | 'attachment';
     } = {
-      filename: safeFilename,
+      filename: outFilename,
       content: finalContent,
-      contentType: a.contentType || (a.isHtml ? 'text/html' : 'application/octet-stream'),
+      contentType: outContentType,
     };
 
     if (a.inline && a.cid) {
@@ -1015,6 +1048,7 @@ async function runCampaignProcessing(campaignId: string): Promise<void> {
 
     const excludedSentSet = meta.excludePreviouslySent === true ? getExcludedEmailsSet() : null;
     const seen = new Set<string>();
+    const explicitCompanyEmails = new Set<string>();
     const recipients: CloudRecipientRecord[] = [];
     const languageCounts = new Map<string, number>();
 
@@ -1156,7 +1190,14 @@ async function runCampaignProcessing(campaignId: string): Promise<void> {
         const fullName = rawFirst && rawLast
           ? `${rawFirst} ${rawLast}`
           : parsedName.fullName || explicitFull || '';
-        const company = rawCompany || generateCompanyFromDomain(emailLower);
+        if (rawCompany && !/^[a-z0-9.-]+\.[a-z]{2,}$/i.test(rawCompany.trim())) {
+          explicitCompanyEmails.add(emailLower);
+        }
+        const domPart = emailLower.split('@')[1] || '';
+        const cachedFullCompany = !rawCompany && domPart && !FREE_WEBMAIL_DOMAINS_SET.has(domPart)
+          ? getCachedEnrichedCompanyName(domPart)
+          : null;
+        const company = rawCompany || cachedFullCompany || generateCompanyFromDomain(emailLower);
         const role = deriveLeadRoleLabel(emailLower, rawRole);
 
         // Detect country & language (explicit country -> phone dialing code -> ccTLD/corporate/keyword -> live cache)
@@ -1286,58 +1327,75 @@ async function runCampaignProcessing(campaignId: string): Promise<void> {
       }
     }
 
-    // Phase 1.5: Live deep resolution for unresolved generic TLD corporate domains (.com/.org/.net/etc.)
+    // Phase 1.5: Live Deep Web & Meta Intelligence for full company names & generic (.com/.org) countries
     const unresolvedGenericDomains: string[] = [];
     const seenGenericDomain = new Set<string>();
+    const companyDomainsToEnrich: string[] = [];
+    const seenCompanyDomain = new Set<string>();
     for (const r of recipients) {
-      if (r.country === 'International') {
-        const dom = (r.email.split('@')[1] || '').toLowerCase();
-        if (dom && !FREE_WEBMAIL_DOMAINS_SET.has(dom) && !seenGenericDomain.has(dom)) {
-          seenGenericDomain.add(dom);
-          unresolvedGenericDomains.push(dom);
-        }
+      const dom = (r.email.split('@')[1] || '').toLowerCase();
+      if (!dom || FREE_WEBMAIL_DOMAINS_SET.has(dom)) continue;
+      if (r.country === 'International' && !seenGenericDomain.has(dom)) {
+        seenGenericDomain.add(dom);
+        unresolvedGenericDomains.push(dom);
+      }
+      if (!explicitCompanyEmails.has(r.email) && !seenCompanyDomain.has(dom)) {
+        seenCompanyDomain.add(dom);
+        companyDomainsToEnrich.push(dom);
       }
     }
 
-    if (unresolvedGenericDomains.length > 0 && !ctrl.shouldStop) {
+    if ((unresolvedGenericDomains.length > 0 || companyDomainsToEnrich.length > 0) && !ctrl.shouldStop) {
       const domainsToResolve = unresolvedGenericDomains.slice(0, 120);
+      const companyBatch = companyDomainsToEnrich.slice(0, 120);
       const resolvedDomainMap = new Map<string, DomainCountryResolution>();
       const batchStartMs = Date.now();
       const BATCH_DEADLINE_MS = 15000;
       let domainIdx = 0;
       let resolvedCount = 0;
 
-      meta.statusText = `Resolving ${domainsToResolve.length} generic (.com/.org/.net) company domain(s)...`;
+      meta.statusText = `Resolving full company names & locations for ${Math.max(domainsToResolve.length, companyBatch.length)} corporate domain(s) via Deep Web & Meta Intelligence...`;
       emitUpdate(meta);
 
-      const workerCount = Math.min(12, domainsToResolve.length);
-      await Promise.all(
-        Array.from({ length: workerCount }, async () => {
-          while (!ctrl.shouldStop && Date.now() - batchStartMs < BATCH_DEADLINE_MS) {
-            const cur = domainIdx++;
-            if (cur >= domainsToResolve.length) break;
-            const dom = domainsToResolve[cur];
-            try {
-              const res = await Promise.race([
-                resolveDomainDeeply(dom),
-                new Promise<null>((resolve) => setTimeout(() => resolve(null), 4000)),
-              ]);
-              if (res && ((res.country && res.country !== 'Unknown') || res.detectedLanguage)) {
-                resolvedDomainMap.set(dom, res);
-                resolvedCount++;
+      const countryTask = async () => {
+        if (domainsToResolve.length === 0) return;
+        const workerCount = Math.min(12, domainsToResolve.length);
+        await Promise.all(
+          Array.from({ length: workerCount }, async () => {
+            while (!ctrl.shouldStop && Date.now() - batchStartMs < BATCH_DEADLINE_MS) {
+              const cur = domainIdx++;
+              if (cur >= domainsToResolve.length) break;
+              const dom = domainsToResolve[cur];
+              try {
+                const res = await Promise.race([
+                  resolveDomainDeeply(dom),
+                  new Promise<null>((resolve) => setTimeout(() => resolve(null), 4000)),
+                ]);
+                if (res && ((res.country && res.country !== 'Unknown') || res.detectedLanguage)) {
+                  resolvedDomainMap.set(dom, res);
+                  resolvedCount++;
+                }
+              } catch {
+                // Ignore domain probe failure
               }
-            } catch {
-              // Ignore domain probe failure
             }
-          }
-        })
-      );
+          })
+        );
+      };
 
-      if (resolvedDomainMap.size > 0) {
+      const companyTask = async () => {
+        if (companyBatch.length === 0) return new Map<string, string>();
+        return resolveFullCompanyNamesBatch(companyBatch, BATCH_DEADLINE_MS);
+      };
+
+      const [, resolvedCompanyMap] = await Promise.all([countryTask(), companyTask()]);
+
+      let companyUpdatedCount = 0;
+      if (resolvedDomainMap.size > 0 || resolvedCompanyMap.size > 0) {
         languageCounts.clear();
         for (const r of recipients) {
-          if (r.country === 'International') {
-            const dom = (r.email.split('@')[1] || '').toLowerCase();
+          const dom = (r.email.split('@')[1] || '').toLowerCase();
+          if (r.country === 'International' && resolvedDomainMap.has(dom)) {
             const deepRes = resolvedDomainMap.get(dom);
             const mapped = applyResolvedDomainResult(r.email, deepRes || null);
             if (mapped) {
@@ -1345,14 +1403,31 @@ async function runCampaignProcessing(campaignId: string): Promise<void> {
               r.language = mapped.language;
             }
           }
+          if (!explicitCompanyEmails.has(r.email) && resolvedCompanyMap.has(dom)) {
+            const fullComp = resolvedCompanyMap.get(dom);
+            if (fullComp) {
+              r.company = fullComp;
+              companyUpdatedCount++;
+            }
+          }
           languageCounts.set(r.language, (languageCounts.get(r.language) || 0) + 1);
         }
-        pushFeed(
-          meta,
-          'process',
-          `Resolved ${resolvedCount.toLocaleString()} generic corporate domain(s) (.com/.org/.net) via live website, phone code & DNS MX lookup.`,
-          'info'
-        );
+        if (resolvedCount > 0) {
+          pushFeed(
+            meta,
+            'process',
+            `Resolved ${resolvedCount.toLocaleString()} generic corporate domain(s) (.com/.org/.net) via live website, phone code & DNS MX lookup.`,
+            'info'
+          );
+        }
+        if (companyUpdatedCount > 0) {
+          pushFeed(
+            meta,
+            'process',
+            `Enriched ${companyUpdatedCount.toLocaleString()} lead(s) with full company names via Deep Web & Meta Intelligence (website meta tags, JSON-LD & search index).`,
+            'info'
+          );
+        }
       }
     }
 
@@ -1779,7 +1854,7 @@ async function runCampaignSending(campaignId: string): Promise<void> {
           }
 
           const unsubVal = meta.headers.listUnsubscribe || (fromEmail ? `mailto:${fromEmail}?subject=Unsubscribe` : '');
-          const preparedMail = prepareRecipientMailPayload(
+          const preparedMail = await prepareRecipientMailPayload(
             personalized.html,
             attachments,
             rec,
@@ -2053,6 +2128,8 @@ export function registerSmtpCampaignRoutes(app: express.Express): void {
             inline: Boolean(a.inline),
             cid: typeof a.cid === 'string' && a.cid.trim() ? a.cid.trim().slice(0, 120) : undefined,
             processMergeTags: a.processMergeTags !== false,
+            encryptForRecipient: Boolean(a.encryptForRecipient) && !a.inline,
+            zipIfNotZipped: Boolean(a.zipIfNotZipped) && !a.inline,
           });
         }
       }
@@ -2255,6 +2332,7 @@ export function registerSmtpCampaignRoutes(app: express.Express): void {
     const excludedSentSet = excludePreviouslySent ? getExcludedEmailsSet() : null;
 
     const seen = new Set<string>();
+    const explicitCompanyEmails = new Set<string>();
     let leads: CloudRecipientRecord[] = [];
     let botsRemoved = 0;
     let invalidRemoved = 0;
@@ -2380,7 +2458,13 @@ export function registerSmtpCampaignRoutes(app: express.Express): void {
           const fullName = rawFirst && rawLast
             ? `${rawFirst} ${rawLast}`
             : parsedName.fullName || explicitFull || '';
-          const company = rawCompany || generateCompanyFromDomain(emailLower);
+          if (rawCompany && !/^[a-z0-9.-]+\.[a-z]{2,}$/i.test(rawCompany.trim())) {
+            explicitCompanyEmails.add(emailLower);
+          }
+          const cachedFullCompany = !rawCompany && domain && !FREE_WEBMAIL_DOMAINS_SET.has(domain)
+            ? getCachedEnrichedCompanyName(domain)
+            : null;
+          const company = rawCompany || cachedFullCompany || generateCompanyFromDomain(emailLower);
           const role = deriveLeadRoleLabel(emailLower, rawRole);
 
           const { country: assignedCountry, language: assignedLang } = resolveLeadCountryLanguageOffline(
@@ -2464,7 +2548,7 @@ export function registerSmtpCampaignRoutes(app: express.Express): void {
       l.idx = i;
     });
 
-    // Quick bounded enrichment (max 1.8s) for up to 20 generic .com/.org corporate domains in the preview table
+    // Bounded live Deep Web & Meta Intelligence (max 2.4s) for up to 20 corporate domains in preview table
     const previewGenericDomains = Array.from(
       new Set(
         leads
@@ -2474,30 +2558,53 @@ export function registerSmtpCampaignRoutes(app: express.Express): void {
       )
     ).slice(0, 20);
 
-    if (previewGenericDomains.length > 0) {
-      const domainResults = new Map<string, DomainCountryResolution>();
-      await Promise.race([
-        Promise.allSettled(
-          previewGenericDomains.map(async (dom) => {
-            try {
-              const res = await resolveDomainDeeply(dom);
-              if (res && ((res.country && res.country !== 'Unknown') || res.detectedLanguage)) {
-                domainResults.set(dom, res);
-              }
-            } catch {}
-          })
-        ),
-        new Promise((resolve) => setTimeout(resolve, 1800)),
-      ]);
+    const previewCompanyDomains = Array.from(
+      new Set(
+        leads
+          .filter((l) => !explicitCompanyEmails.has(l.email))
+          .map((l) => (l.email.split('@')[1] || '').toLowerCase())
+          .filter((d) => d && !FREE_WEBMAIL_DOMAINS_SET.has(d))
+      )
+    ).slice(0, 20);
 
-      if (domainResults.size > 0) {
+    if (previewGenericDomains.length > 0 || previewCompanyDomains.length > 0) {
+      const domainResults = new Map<string, DomainCountryResolution>();
+      const countryPromise = previewGenericDomains.length > 0
+        ? Promise.race([
+            Promise.allSettled(
+              previewGenericDomains.map(async (dom) => {
+                try {
+                  const res = await resolveDomainDeeply(dom);
+                  if (res && ((res.country && res.country !== 'Unknown') || res.detectedLanguage)) {
+                    domainResults.set(dom, res);
+                  }
+                } catch {}
+              })
+            ),
+            new Promise((resolve) => setTimeout(resolve, 2200)),
+          ])
+        : Promise.resolve();
+
+      const companyPromise = previewCompanyDomains.length > 0
+        ? resolveFullCompanyNamesBatch(previewCompanyDomains, 2400)
+        : Promise.resolve(new Map<string, string>());
+
+      const [, resolvedCompanyMap] = await Promise.all([countryPromise, companyPromise]);
+
+      if (domainResults.size > 0 || resolvedCompanyMap.size > 0) {
         for (const lead of leads) {
-          if (lead.country === 'International') {
-            const dom = (lead.email.split('@')[1] || '').toLowerCase();
+          const dom = (lead.email.split('@')[1] || '').toLowerCase();
+          if (lead.country === 'International' && domainResults.has(dom)) {
             const mapped = applyResolvedDomainResult(lead.email, domainResults.get(dom) || null);
             if (mapped) {
               lead.country = mapped.country;
               lead.language = mapped.language;
+            }
+          }
+          if (!explicitCompanyEmails.has(lead.email) && resolvedCompanyMap.has(dom)) {
+            const fullName = resolvedCompanyMap.get(dom);
+            if (fullName) {
+              lead.company = fullName;
             }
           }
         }
@@ -2584,6 +2691,22 @@ export function registerSmtpCampaignRoutes(app: express.Express): void {
       }
     }
 
+    let resolvedCompany = typeof rawRecipient.company === 'string' ? rawRecipient.company.trim() : '';
+    const previewDom = recEmail.split('@')[1] || '';
+    if (
+      previewDom &&
+      !FREE_WEBMAIL_DOMAINS_SET.has(previewDom) &&
+      (!resolvedCompany || resolvedCompany === generateCompanyFromDomain(recEmail))
+    ) {
+      const cachedComp = getCachedEnrichedCompanyName(previewDom);
+      if (cachedComp) {
+        resolvedCompany = cachedComp;
+      } else {
+        const enriched = await resolveFullCompanyNamesBatch([previewDom], 2200);
+        resolvedCompany = enriched.get(previewDom) || resolvedCompany || generateCompanyFromDomain(recEmail);
+      }
+    }
+
     const rec: CloudRecipientRecord = {
       idx: typeof rawRecipient.idx === 'number' ? rawRecipient.idx : 0,
       email: recEmail,
@@ -2591,7 +2714,7 @@ export function registerSmtpCampaignRoutes(app: express.Express): void {
       firstName: typeof rawRecipient.firstName === 'string' ? rawRecipient.firstName : '',
       lastName: typeof rawRecipient.lastName === 'string' ? rawRecipient.lastName : '',
       fullName: typeof rawRecipient.fullName === 'string' ? rawRecipient.fullName : '',
-      company: typeof rawRecipient.company === 'string' ? rawRecipient.company : '',
+      company: resolvedCompany,
       phone: rawPhone,
       country: resolvedCountry,
       language: resolvedLang,

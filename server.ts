@@ -34,8 +34,10 @@ import { registerCompanyDiscoveryRoutes } from "./server/companyDiscoveryRoutes"
 import { registerServerProcessRoutes } from "./server/serverProcessor";
 import { registerBatchSortRoutes } from "./server/batchSortRoutes";
 import { registerSmtpCampaignRoutes, extractInlineDataUriImagesFromHtml } from "./server/smtpCampaignEngine";
-import { registerFileShareRoutes } from "./server/fileShareRoutes";
+import { registerFileShareRoutes, isEncryptedShare } from "./server/fileShareRoutes";
+import { injectShareAccessTokens, sealAttachmentForRecipient } from "./server/recipientCrypto";
 import { resolveMxCached, validateSmtp, runWithConcurrency, isPort25Blocked } from "./server/networkEngine";
+import { packageSingleFileAsZip, isZipFilenameOrMime } from "./server/streamingZip";
 
 // Network MX & SMTP validation helpers live in ./server/networkEngine.ts
 const resolveMx = promisify(dns.resolveMx);
@@ -1431,7 +1433,7 @@ async function startServer() {
         from: effectiveFrom,
         to: cleanTo,
         subject: subject || "(No Subject)",
-        text: effectiveText || "",
+        text: effectiveText ? injectShareAccessTokens(effectiveText, cleanTo, isEncryptedShare) : "",
         headers: mailHeaders,
         envelope: {
           from: envelopeSender,
@@ -1442,6 +1444,9 @@ async function startServer() {
 
       const preparedAttachments: any[] = [];
       let outgoingHtml = html && String(html).trim() ? String(html).trim() : undefined;
+      if (outgoingHtml) {
+        outgoingHtml = injectShareAccessTokens(outgoingHtml, cleanTo, isEncryptedShare);
+      }
       if (outgoingHtml && outgoingHtml.includes('data:image/')) {
         const extracted = extractInlineDataUriImagesFromHtml(outgoingHtml);
         outgoingHtml = extracted.html;
@@ -1466,10 +1471,42 @@ async function startServer() {
       if (Array.isArray(attachments) && attachments.length > 0) {
         for (const att of attachments) {
           const isB64 = att.encoding === 'base64' || (typeof att.content === 'string' && att.content.startsWith('data:'));
+          let attContent: Buffer | string =
+            isB64 && typeof att.content === 'string'
+              ? Buffer.from(att.content.includes(',') ? att.content.split(',')[1] : att.content, 'base64')
+              : att.content;
+          if (!isB64 && typeof attContent === 'string') {
+            attContent = injectShareAccessTokens(attContent, cleanTo, isEncryptedShare);
+          }
+
+          let outName = att.filename || 'attachment';
+          let outMime = att.contentType || 'application/octet-stream';
+          if (!att.inline && att.encryptForRecipient) {
+            const rawBuf = Buffer.isBuffer(attContent)
+              ? attContent
+              : Buffer.from(String(attContent || ''), 'utf8');
+            const sealed = sealAttachmentForRecipient({
+              filename: outName,
+              contentType: outMime,
+              contentBuffer: rawBuf,
+              recipientEmail: cleanTo,
+            });
+            outName = sealed.filename;
+            attContent = sealed.content;
+            outMime = sealed.contentType;
+          }
+
+          if (!att.inline && att.zipIfNotZipped && !isZipFilenameOrMime(outName, outMime)) {
+            const zipped = await packageSingleFileAsZip(outName, attContent, outMime);
+            outName = zipped.filename;
+            attContent = zipped.content;
+            outMime = zipped.contentType;
+          }
+
           const attObj: any = {
-            filename: att.filename || 'attachment',
-            content: isB64 && typeof att.content === 'string' ? Buffer.from(att.content.includes(',') ? att.content.split(',')[1] : att.content, 'base64') : att.content,
-            contentType: att.contentType,
+            filename: outName,
+            content: attContent,
+            contentType: outMime,
           };
           if (att.inline && att.cid) {
             attObj.cid = att.cid;

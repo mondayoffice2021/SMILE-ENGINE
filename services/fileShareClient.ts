@@ -12,9 +12,16 @@ export interface SharedFileItem {
   createdAt: string;
   expiresAt?: string;
   sharePath: string;
+  directPath?: string;
   shareUrl: string;
+  directUrl?: string;
+  ownerPreviewUrl?: string;
+  ownerDirectUrl?: string;
   downloadUrl: string;
   expired?: boolean;
+  encrypted?: boolean;
+  recipientBound?: boolean;
+  sha256?: string;
 }
 
 function getAuthHeaders(extra?: Record<string, string>): Record<string, string> {
@@ -39,13 +46,15 @@ export async function listSharedFiles(): Promise<SharedFileItem[]> {
 
 export async function uploadSharedFile(
   file: File,
-  options?: { title?: string; description?: string; expiresDays?: number }
+  options?: { title?: string; description?: string; expiresDays?: number; encryptForRecipient?: boolean; zipIfNotZipped?: boolean }
 ): Promise<SharedFileItem> {
   const formData = new FormData();
   formData.append('file', file);
   if (options?.title) formData.append('title', options.title);
   if (options?.description) formData.append('description', options.description);
   if (options?.expiresDays) formData.append('expiresDays', String(options.expiresDays));
+  if (options?.encryptForRecipient) formData.append('encryptForRecipient', 'true');
+  if (options?.zipIfNotZipped) formData.append('zipIfNotZipped', 'true');
 
   const res = await fetch('/api/shares/upload', {
     method: 'POST',

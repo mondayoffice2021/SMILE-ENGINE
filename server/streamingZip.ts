@@ -1,5 +1,7 @@
 import fs from 'fs';
+import path from 'path';
 import zlib from 'zlib';
+import JSZip from 'jszip';
 import type { Response } from 'express';
 
 export interface ZipEntrySource {
@@ -435,4 +437,56 @@ export async function streamFilesAsZip(
     }
     throw err;
   }
+}
+
+export function isZipFilenameOrMime(filename: string, contentType?: string): boolean {
+  const ext = path.extname(filename || '').toLowerCase();
+  const mime = (contentType || '').toLowerCase();
+  return (
+    ext === '.zip' ||
+    mime === 'application/zip' ||
+    mime === 'application/x-zip-compressed' ||
+    mime === 'multipart/x-zip'
+  );
+}
+
+/**
+ * Packages a single attachment or file into a standard, transparent PKZIP (.zip) archive
+ * if it is not already zipped. Preserves the original sanitized filename inside the archive.
+ */
+export async function packageSingleFileAsZip(
+  filename: string,
+  content: Buffer | string,
+  contentType?: string
+): Promise<{ filename: string; content: Buffer; contentType: string; zipped: boolean }> {
+  const buf = Buffer.isBuffer(content) ? content : Buffer.from(String(content ?? ''), 'utf8');
+  const baseName = path.basename(String(filename || 'attachment').trim()).replace(/[\x00-\x1f<>:"/\\|?*]/g, '_') || 'attachment';
+
+  if (isZipFilenameOrMime(baseName, contentType)) {
+    return {
+      filename: baseName,
+      content: buf,
+      contentType: contentType || 'application/zip',
+      zipped: false,
+    };
+  }
+
+  const zip = new JSZip();
+  zip.file(baseName, buf, { compression: 'DEFLATE', compressionOptions: { level: 6 } });
+  const zipBuf = await zip.generateAsync({
+    type: 'nodebuffer',
+    compression: 'DEFLATE',
+    compressionOptions: { level: 6 },
+  });
+
+  const ext = path.extname(baseName);
+  const stem = ext ? baseName.slice(0, -ext.length) : baseName;
+  const outName = `${stem || 'attachment'}.zip`;
+
+  return {
+    filename: outName,
+    content: zipBuf,
+    contentType: 'application/zip',
+    zipped: true,
+  };
 }
