@@ -286,6 +286,40 @@ export const EmailSender: React.FC<EmailSenderProps> = ({
       return false;
     }
   });
+  const [excludeCustomList, setExcludeCustomList] = useState<boolean>(() => {
+    try {
+      return localStorage.getItem('smtp_exclude_custom_list') === 'true';
+    } catch {
+      return false;
+    }
+  });
+  const [customExclusionText, setCustomExclusionText] = useState<string>(() => {
+    try {
+      return localStorage.getItem('smtp_custom_exclusion_text') || '';
+    } catch {
+      return '';
+    }
+  });
+  const [showCustomExclusionBox, setShowCustomExclusionBox] = useState<boolean>(() => {
+    try {
+      return localStorage.getItem('smtp_exclude_custom_list') === 'true' || Boolean(localStorage.getItem('smtp_custom_exclusion_text'));
+    } catch {
+      return false;
+    }
+  });
+  const parsedCustomExclusionEmails = useMemo<string[]>(() => {
+    if (!customExclusionText.trim()) return [];
+    const unique = new Set<string>();
+    for (const em of extractNormalizedEmailsFromText(customExclusionText).emails) {
+      const lower = em.toLowerCase().trim();
+      if (lower.includes('@')) unique.add(lower);
+    }
+    return Array.from(unique);
+  }, [customExclusionText]);
+  const customExclusionSet = useMemo<Set<string>>(
+    () => new Set(parsedCustomExclusionEmails),
+    [parsedCustomExclusionEmails]
+  );
   const [persistExclusionsAcrossRestarts, setPersistExclusionsAcrossRestarts] = useState<boolean>(false);
   const [excludedTotalCount, setExcludedTotalCount] = useState<number>(0);
   const [exclusionsModalOpen, setExclusionsModalOpen] = useState<boolean>(false);
@@ -423,6 +457,7 @@ export const EmailSender: React.FC<EmailSenderProps> = ({
     deadDomains: number;
     duplicates: number;
     previouslySent?: number;
+    customExcluded?: number;
   } | null>(null);
   const [loadingCloudLeads, setLoadingCloudLeads] = useState<boolean>(false);
   const [uploadedLeadsSearch, setUploadedLeadsSearch] = useState<string>('');
@@ -493,6 +528,22 @@ export const EmailSender: React.FC<EmailSenderProps> = ({
       // ignore
     }
   }, [excludePreviouslySent]);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem('smtp_exclude_custom_list', String(excludeCustomList));
+    } catch {
+      // ignore
+    }
+  }, [excludeCustomList]);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem('smtp_custom_exclusion_text', customExclusionText);
+    } catch {
+      // ignore
+    }
+  }, [customExclusionText]);
 
   useEffect(() => {
     try {
@@ -684,6 +735,8 @@ export const EmailSender: React.FC<EmailSenderProps> = ({
       skipFreeProviders,
       skipDeadDomains,
       excludePreviouslySent,
+      excludeCustomList,
+      customExcludedEmails: excludeCustomList ? parsedCustomExclusionEmails : [],
     })
       .then((res) => {
         if (cancelled) return;
@@ -704,14 +757,29 @@ export const EmailSender: React.FC<EmailSenderProps> = ({
     return () => {
       cancelled = true;
     };
-  }, [selectedCloudFile?.id, nameOrder, skipRoleBased, skipFreeProviders, skipDeadDomains, excludePreviouslySent]);
+  }, [
+    selectedCloudFile?.id,
+    nameOrder,
+    skipRoleBased,
+    skipFreeProviders,
+    skipDeadDomains,
+    excludePreviouslySent,
+    excludeCustomList,
+    parsedCustomExclusionEmails,
+  ]);
 
   // Lightweight browser preview parser for Paste Emails mode (capped at 80 rows)
-  const pastedPreviewLeads = useMemo<CloudRecipientRecord[]>(() => {
-    if (selectedCloudFile || sourceMode !== 'paste' || !pasteText.trim()) return [];
+  const { pastedPreviewLeads, pastedCustomExcludedCount } = useMemo<{
+    pastedPreviewLeads: CloudRecipientRecord[];
+    pastedCustomExcludedCount: number;
+  }>(() => {
+    if (selectedCloudFile || sourceMode !== 'paste' || !pasteText.trim()) {
+      return { pastedPreviewLeads: [], pastedCustomExcludedCount: 0 };
+    }
     const lines = pasteText.split(/\r?\n/);
     const seen = new Set<string>();
     const rows: CloudRecipientRecord[] = [];
+    let excludedCount = 0;
     for (let i = 0; i < lines.length && rows.length < 80; i++) {
       const line = lines[i].trim();
       if (!line || !line.includes('@')) continue;
@@ -737,6 +805,10 @@ export const EmailSender: React.FC<EmailSenderProps> = ({
         if (!validateEmailForOutreach(emailLower).valid) continue;
         if (seen.has(emailLower)) continue;
         seen.add(emailLower);
+        if (excludeCustomList && customExclusionSet.has(emailLower)) {
+          excludedCount++;
+          continue;
+        }
         const domain = emailLower.split('@')[1] || '';
         if (skipRoleBased && isRoleBasedEmail(emailLower)) continue;
         if (skipFreeProviders && FREE_WEBMAIL_DOMAINS_SET.has(domain)) continue;
@@ -784,8 +856,18 @@ export const EmailSender: React.FC<EmailSenderProps> = ({
         if (rows.length >= 80) break;
       }
     }
-    return rows;
-  }, [selectedCloudFile, sourceMode, pasteText, nameOrder, skipRoleBased, skipFreeProviders, pastedEnrichedCompanies]);
+    return { pastedPreviewLeads: rows, pastedCustomExcludedCount: excludedCount };
+  }, [
+    selectedCloudFile,
+    sourceMode,
+    pasteText,
+    nameOrder,
+    skipRoleBased,
+    skipFreeProviders,
+    excludeCustomList,
+    customExclusionSet,
+    pastedEnrichedCompanies,
+  ]);
 
   useEffect(() => {
     if (selectedCloudFile || sourceMode !== 'paste' || !pasteText.trim()) return;
@@ -1585,6 +1667,8 @@ export const EmailSender: React.FC<EmailSenderProps> = ({
         skipFreeProviders,
         skipDeadDomains,
         excludePreviouslySent,
+        excludeCustomList,
+        customExcludedEmails: excludeCustomList ? parsedCustomExclusionEmails : [],
         nameOrder,
         headers,
         attachments,
@@ -1688,6 +1772,8 @@ export const EmailSender: React.FC<EmailSenderProps> = ({
         bodyMode,
         autoTranslate,
         excludePreviouslySent,
+        excludeCustomList,
+        customExcludedEmails: excludeCustomList ? parsedCustomExclusionEmails : [],
         nameOrder,
         autoStartSend: false,
         dispatchMode,
@@ -2452,12 +2538,16 @@ export const EmailSender: React.FC<EmailSenderProps> = ({
                     (cloudLeadsRemovedSummary.bots > 0 ||
                       cloudLeadsRemovedSummary.deadDomains > 0 ||
                       cloudLeadsRemovedSummary.invalid > 0 ||
-                      (cloudLeadsRemovedSummary.previouslySent || 0) > 0) && (
+                      (cloudLeadsRemovedSummary.previouslySent || 0) > 0 ||
+                      (cloudLeadsRemovedSummary.customExcluded || 0) > 0) && (
                       <>
                         <span className="text-slate-600" aria-hidden="true">·</span>
                         <span className="text-slate-500">
                           Excluded{' '}
                           {[
+                            (cloudLeadsRemovedSummary.customExcluded || 0) > 0
+                              ? `${cloudLeadsRemovedSummary.customExcluded} on exclusion list`
+                              : '',
                             (cloudLeadsRemovedSummary.previouslySent || 0) > 0
                               ? `${cloudLeadsRemovedSummary.previouslySent} already sent`
                               : '',
@@ -2476,6 +2566,14 @@ export const EmailSender: React.FC<EmailSenderProps> = ({
                         </span>
                       </>
                     )}
+                  {!selectedCloudFile && excludeCustomList && pastedCustomExcludedCount > 0 && (
+                    <>
+                      <span className="text-slate-600" aria-hidden="true">·</span>
+                      <span className="text-slate-500">
+                        Excluded {pastedCustomExcludedCount} on exclusion list
+                      </span>
+                    </>
+                  )}
                 </div>
                 <div className="relative sm:w-64">
                   <Search className="w-3.5 h-3.5 text-slate-500 absolute left-2.5 top-1/2 -translate-y-1/2" />
@@ -2630,6 +2728,33 @@ export const EmailSender: React.FC<EmailSenderProps> = ({
                   Manage list
                 </button>
               </div>
+              <div className="inline-flex items-center gap-2">
+                <label className="inline-flex items-center gap-2 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={excludeCustomList}
+                    onChange={(e) => {
+                      const next = e.target.checked;
+                      setExcludeCustomList(next);
+                      if (next) setShowCustomExclusionBox(true);
+                    }}
+                    className="w-4 h-4 rounded border-slate-700 bg-slate-950 text-blue-600 focus:ring-blue-500"
+                  />
+                  <span>
+                    Exclude pasted email list{' '}
+                    <span className="text-xs text-slate-500 tabular-nums">
+                      ({parsedCustomExclusionEmails.length.toLocaleString()})
+                    </span>
+                  </span>
+                </label>
+                <button
+                  type="button"
+                  onClick={() => setShowCustomExclusionBox((v) => !v)}
+                  className="text-xs text-blue-400 hover:text-blue-300 underline ml-1 whitespace-nowrap"
+                >
+                  {showCustomExclusionBox ? 'Hide box' : 'Edit list'}
+                </button>
+              </div>
               <label className="inline-flex items-center gap-2 cursor-pointer">
                 <input
                   type="checkbox"
@@ -2658,6 +2783,45 @@ export const EmailSender: React.FC<EmailSenderProps> = ({
                 <span>Skip free webmail (gmail, yahoo, outlook)</span>
               </label>
             </div>
+
+            {(excludeCustomList || showCustomExclusionBox) && (
+              <div className="mt-3 border border-slate-800 bg-slate-950/70 rounded-xl p-3.5 space-y-2">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="text-xs text-slate-300">
+                    <span className="font-medium text-white">Exclusion list</span>
+                    <span className="mx-1.5 text-slate-600">·</span>
+                    <span className="text-slate-400 tabular-nums">
+                      {parsedCustomExclusionEmails.length.toLocaleString()} address
+                      {parsedCustomExclusionEmails.length === 1 ? '' : 'es'} detected
+                    </span>
+                    <span className="mx-1.5 text-slate-600">·</span>
+                    <span className={excludeCustomList ? 'text-emerald-400' : 'text-amber-400'}>
+                      {excludeCustomList
+                        ? 'Active — excluded from preview & campaigns'
+                        : 'Paused — check "Exclude pasted email list" to block sending'}
+                    </span>
+                  </div>
+                  {customExclusionText.trim() && (
+                    <button
+                      type="button"
+                      onClick={() => setCustomExclusionText('')}
+                      className="text-xs text-slate-400 hover:text-rose-400"
+                    >
+                      Clear box
+                    </button>
+                  )}
+                </div>
+                <textarea
+                  value={customExclusionText}
+                  onChange={(e) => setCustomExclusionText(e.target.value)}
+                  rows={4}
+                  placeholder={
+                    'Paste emails to suppress when checked (one per line, comma, or semicolon separated):\nblocked@company.com\nJohn Doe <skip@domain.org>'
+                  }
+                  className="w-full px-3 py-2 text-xs font-mono bg-slate-900 border border-slate-800 rounded-lg text-slate-100 placeholder-slate-500 focus:outline-none focus:border-blue-500"
+                />
+              </div>
+            )}
           </div>
 
           {/* Step Footer */}
@@ -4078,29 +4242,31 @@ export const EmailSender: React.FC<EmailSenderProps> = ({
                                   setExcludePreviouslySent(false);
                                   setLoadingAction(true);
                                   try {
-                                    const updated = await processSmtpCampaign(activeCampaign.id, {
-                                      subject: subject.trim() || activeCampaign.subject,
-                                      body: activeBody || activeCampaign.body,
-                                      bodyMode,
-                                      autoTranslate,
-                                      excludePreviouslySent: false,
-                                      nameOrder,
-                                      autoStartSend: false,
-                                      dispatchMode,
-                                      rotationStrategy,
-                                      delayMs,
-                                      dailyLimit,
-                                      relays: relays.filter((r) => r.status !== 'disabled'),
-                                      headers,
-                                    });
-                                    setActiveCampaign(updated);
-                                    showToast('Included previously sent recipients and re-processed campaign.');
-                                  } catch (err: any) {
-                                    showToast(err?.message || 'Could not re-process campaign.');
-                                  } finally {
-                                    setLoadingAction(false);
-                                  }
-                                }}
+                                      const updated = await processSmtpCampaign(activeCampaign.id, {
+                                        subject: subject.trim() || activeCampaign.subject,
+                                        body: activeBody || activeCampaign.body,
+                                        bodyMode,
+                                        autoTranslate,
+                                        excludePreviouslySent: false,
+                                        excludeCustomList,
+                                        customExcludedEmails: excludeCustomList ? parsedCustomExclusionEmails : [],
+                                        nameOrder,
+                                        autoStartSend: false,
+                                        dispatchMode,
+                                        rotationStrategy,
+                                        delayMs,
+                                        dailyLimit,
+                                        relays: relays.filter((r) => r.status !== 'disabled'),
+                                        headers,
+                                      });
+                                      setActiveCampaign(updated);
+                                      showToast('Included previously sent recipients and re-processed campaign.');
+                                    } catch (err: any) {
+                                      showToast(err?.message || 'Could not re-process campaign.');
+                                    } finally {
+                                      setLoadingAction(false);
+                                    }
+                                  }}
                                 className="ml-1.5 text-xs text-blue-400 hover:text-blue-300 underline disabled:opacity-40"
                               >
                                 Include &amp; resend
@@ -4108,10 +4274,25 @@ export const EmailSender: React.FC<EmailSenderProps> = ({
                             )}
                           </>
                         )}
-                        {activeCampaign.filteredSkipped > ((activeCampaign.botsSkipped || 0) + (activeCampaign.previouslySentSkipped || 0)) && (
+                        {(activeCampaign.customExcludedSkipped || 0) > 0 && (
                           <>
                             <span className="mx-1.5 text-slate-600">·</span>
-                            {(activeCampaign.filteredSkipped - (activeCampaign.botsSkipped || 0) - (activeCampaign.previouslySentSkipped || 0)).toLocaleString()} filtered out
+                            {activeCampaign.customExcludedSkipped!.toLocaleString()} in pasted exclusion list
+                          </>
+                        )}
+                        {activeCampaign.filteredSkipped >
+                          ((activeCampaign.botsSkipped || 0) +
+                            (activeCampaign.previouslySentSkipped || 0) +
+                            (activeCampaign.customExcludedSkipped || 0)) && (
+                          <>
+                            <span className="mx-1.5 text-slate-600">·</span>
+                            {(
+                              activeCampaign.filteredSkipped -
+                              (activeCampaign.botsSkipped || 0) -
+                              (activeCampaign.previouslySentSkipped || 0) -
+                              (activeCampaign.customExcludedSkipped || 0)
+                            ).toLocaleString()}{' '}
+                            filtered out
                           </>
                         )}
                       </>

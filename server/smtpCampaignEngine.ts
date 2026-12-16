@@ -243,6 +243,8 @@ export interface SmtpCampaignMeta {
   skipFreeProviders: boolean;
   skipDeadDomains?: boolean;
   excludePreviouslySent?: boolean;
+  excludeCustomList?: boolean;
+  customExcludedEmails?: string[];
   nameOrder: NameOrderMode;
 
   // Master email content
@@ -288,6 +290,7 @@ export interface SmtpCampaignMeta {
   deadDomainsSkipped?: number;
   botsSkipped?: number;
   previouslySentSkipped?: number;
+  customExcludedSkipped?: number;
   sentCount: number;
   failedCount: number;
   pendingCount: number;
@@ -342,6 +345,29 @@ function stripHeaderCrlf(value: unknown): string {
 
 function asParam(val: string | string[] | undefined): string {
   return Array.isArray(val) ? String(val[0] || '') : String(val || '');
+}
+
+function normalizeCustomExcludedList(emailsInput?: unknown, textInput?: unknown): string[] {
+  const out = new Set<string>();
+  const MAX_CUSTOM_EXCLUSIONS = 100000;
+  if (Array.isArray(emailsInput)) {
+    for (const raw of emailsInput) {
+      if (out.size >= MAX_CUSTOM_EXCLUSIONS) break;
+      if (typeof raw !== 'string') continue;
+      const cleaned = normalizeEmailToken(raw);
+      const candidate = (cleaned?.email || raw).toLowerCase().trim();
+      if (candidate.includes('@')) out.add(candidate);
+    }
+  }
+  if (typeof textInput === 'string' && textInput.trim()) {
+    const extracted = extractNormalizedEmailsFromText(textInput).emails;
+    for (const em of extracted) {
+      if (out.size >= MAX_CUSTOM_EXCLUSIONS) break;
+      const lower = em.toLowerCase().trim();
+      if (lower.includes('@')) out.add(lower);
+    }
+  }
+  return Array.from(out);
 }
 
 function isDisallowedSmtpHost(host: string): boolean {
@@ -1033,6 +1059,7 @@ async function runCampaignProcessing(campaignId: string): Promise<void> {
     meta.deadDomainsSkipped = 0;
     meta.botsSkipped = 0;
     meta.previouslySentSkipped = 0;
+    meta.customExcludedSkipped = 0;
     meta.sentCount = 0;
     meta.failedCount = 0;
     meta.pendingCount = 0;
@@ -1047,6 +1074,10 @@ async function runCampaignProcessing(campaignId: string): Promise<void> {
     emitUpdate(meta, true);
 
     const excludedSentSet = meta.excludePreviouslySent === true ? getExcludedEmailsSet() : null;
+    const customExcludedSet =
+      meta.excludeCustomList === true && Array.isArray(meta.customExcludedEmails) && meta.customExcludedEmails.length > 0
+        ? new Set(meta.customExcludedEmails.map((e) => e.toLowerCase().trim()).filter(Boolean))
+        : null;
     const seen = new Set<string>();
     const explicitCompanyEmails = new Set<string>();
     const recipients: CloudRecipientRecord[] = [];
@@ -1171,6 +1202,11 @@ async function runCampaignProcessing(campaignId: string): Promise<void> {
           meta.filteredSkipped++;
           continue;
         }
+        if (customExcludedSet && customExcludedSet.has(emailLower)) {
+          meta.customExcludedSkipped = (meta.customExcludedSkipped || 0) + 1;
+          meta.filteredSkipped++;
+          continue;
+        }
 
         const domain = emailLower.split('@')[1] || '';
         if (meta.skipRoleBased && isRoleBasedEmail(emailLower)) {
@@ -1244,6 +1280,15 @@ async function runCampaignProcessing(campaignId: string): Promise<void> {
       saveMeta(meta);
       emitUpdate(meta, true);
       return;
+    }
+
+    if ((meta.customExcludedSkipped || 0) > 0) {
+      pushFeed(
+        meta,
+        'process',
+        `Excluded ${(meta.customExcludedSkipped || 0).toLocaleString()} lead(s) matching pasted exclusion list.`,
+        'info'
+      );
     }
 
     if (recipients.length === 0) {
@@ -1769,6 +1814,11 @@ async function runCampaignSending(campaignId: string): Promise<void> {
     saveMeta(meta);
     emitUpdate(meta, true);
 
+    const customExcludedSet =
+      meta.excludeCustomList === true && Array.isArray(meta.customExcludedEmails) && meta.customExcludedEmails.length > 0
+        ? new Set(meta.customExcludedEmails.map((e) => e.toLowerCase().trim()).filter(Boolean))
+        : null;
+
     const sessionStartMs = Date.now();
     let sessionProcessed = 0;
     let sinceLastCheckpoint = 0;
@@ -1777,6 +1827,17 @@ async function runCampaignSending(campaignId: string): Promise<void> {
       if (ctrl.shouldPause || ctrl.shouldStop) break;
       const rec = recipients[i];
       if (rec.status === 'sent' || rec.status === 'failed') continue;
+
+      if (customExcludedSet && customExcludedSet.has(rec.email.toLowerCase().trim())) {
+        rec.status = 'failed';
+        rec.error = 'Blocked by pasted exclusion list';
+        meta.failedCount += 1;
+        meta.customExcludedSkipped = (meta.customExcludedSkipped || 0) + 1;
+        meta.pendingCount = Math.max(0, meta.totalRecipients - meta.sentCount - meta.failedCount);
+        pushFeed(meta, 'send', 'Skipped — address is in pasted exclusion list', 'warn', rec.email, rec.language);
+        emitUpdate(meta);
+        continue;
+      }
 
       // Check daily quota roll-over & cap
       const curDay = getUtcDateKey();
@@ -2060,6 +2121,9 @@ export function registerSmtpCampaignRoutes(app: express.Express): void {
         skipFreeProviders = false,
         skipDeadDomains = true,
         excludePreviouslySent = false,
+        excludeCustomList = false,
+        customExcludedEmails = [],
+        customExclusionText = '',
         nameOrder = 'auto',
         headers = {},
         attachments = [],
@@ -2153,6 +2217,8 @@ export function registerSmtpCampaignRoutes(app: express.Express): void {
         skipFreeProviders: Boolean(skipFreeProviders),
         skipDeadDomains: skipDeadDomains !== false,
         excludePreviouslySent: Boolean(excludePreviouslySent),
+        excludeCustomList: Boolean(excludeCustomList),
+        customExcludedEmails: normalizeCustomExcludedList(customExcludedEmails, customExclusionText),
         nameOrder: normalizeNameOrder(nameOrder),
         subject: cleanSubject,
         bodyMode: bodyMode === 'html' ? 'html' : 'plain',
@@ -2184,6 +2250,7 @@ export function registerSmtpCampaignRoutes(app: express.Express): void {
         deadDomainsSkipped: 0,
         botsSkipped: 0,
         previouslySentSkipped: 0,
+        customExcludedSkipped: 0,
         sentCount: 0,
         failedCount: 0,
         pendingCount: 0,
@@ -2315,21 +2382,33 @@ export function registerSmtpCampaignRoutes(app: express.Express): void {
   });
 
   // Lightweight streaming preview of an uploaded cloud file's parsed leads (zero full-file RAM load)
-  app.get('/api/cloud-files/:id/leads-preview', async (req: AuthRequest, res) => {
+  const handleCloudFileLeadsPreview = async (req: AuthRequest, res: express.Response) => {
     const fileId = asParam(req.params.id);
     const resolved = dbCloudFiles.getResolvedPath(fileId);
     if (!resolved || !fs.existsSync(resolved.filePath)) {
       return res.status(404).json({ success: false, error: 'Cloud file not found' });
     }
 
-    const limit = Math.max(10, Math.min(150, parseInt(String(req.query.limit || '80'), 10) || 80));
+    const src = req.method === 'POST' && req.body && typeof req.body === 'object' ? req.body : req.query;
+    const parseBoolFlag = (v: unknown, defaultVal = false) => {
+      if (v === undefined || v === null || v === '') return defaultVal;
+      if (typeof v === 'boolean') return v;
+      return v === 'true' || v === '1';
+    };
+
+    const limit = Math.max(10, Math.min(150, parseInt(String(src.limit || '80'), 10) || 80));
     const candidateCap = Math.min(180, Math.ceil(limit * 1.5));
-    const nameOrder = normalizeNameOrder(req.query.nameOrder);
-    const skipRoleBased = req.query.skipRoleBased === 'true' || req.query.skipRoleBased === '1';
-    const skipFreeProviders = req.query.skipFreeProviders === 'true' || req.query.skipFreeProviders === '1';
-    const skipDeadDomains = req.query.skipDeadDomains !== 'false' && req.query.skipDeadDomains !== '0';
-    const excludePreviouslySent = req.query.excludePreviouslySent === 'true' || req.query.excludePreviouslySent === '1';
+    const nameOrder = normalizeNameOrder(src.nameOrder);
+    const skipRoleBased = parseBoolFlag(src.skipRoleBased, false);
+    const skipFreeProviders = parseBoolFlag(src.skipFreeProviders, false);
+    const skipDeadDomains = src.skipDeadDomains !== false && src.skipDeadDomains !== 'false' && src.skipDeadDomains !== '0';
+    const excludePreviouslySent = parseBoolFlag(src.excludePreviouslySent, false);
+    const excludeCustomList = parseBoolFlag(src.excludeCustomList, false);
+    const customExcludedEmails = excludeCustomList
+      ? normalizeCustomExcludedList(src.customExcludedEmails, src.customExclusionText)
+      : [];
     const excludedSentSet = excludePreviouslySent ? getExcludedEmailsSet() : null;
+    const customExcludedSet = customExcludedEmails.length > 0 ? new Set(customExcludedEmails) : null;
 
     const seen = new Set<string>();
     const explicitCompanyEmails = new Set<string>();
@@ -2339,6 +2418,7 @@ export function registerSmtpCampaignRoutes(app: express.Express): void {
     let dupesRemoved = 0;
     let deadDomainsRemoved = 0;
     let previouslySentRemoved = 0;
+    let customExcludedRemoved = 0;
     let headerChecked = false;
     let delimiter = ',';
     let colEmail = -1;
@@ -2444,6 +2524,10 @@ export function registerSmtpCampaignRoutes(app: express.Express): void {
 
           if (excludedSentSet && excludedSentSet.has(emailLower)) {
             previouslySentRemoved++;
+            continue;
+          }
+          if (customExcludedSet && customExcludedSet.has(emailLower)) {
+            customExcludedRemoved++;
             continue;
           }
 
@@ -2622,9 +2706,12 @@ export function registerSmtpCampaignRoutes(app: express.Express): void {
         deadDomains: deadDomainsRemoved,
         duplicates: dupesRemoved,
         previouslySent: previouslySentRemoved,
+        customExcluded: customExcludedRemoved,
       },
     });
-  });
+  };
+  app.get('/api/cloud-files/:id/leads-preview', handleCloudFileLeadsPreview);
+  app.post('/api/cloud-files/:id/leads-preview', handleCloudFileLeadsPreview);
 
   // Independent per-lead translation + original preview (keyless, works before or during campaign)
   app.post('/api/smtp/preview-lead-translation', async (req: AuthRequest, res) => {
@@ -2901,13 +2988,17 @@ export function registerSmtpCampaignRoutes(app: express.Express): void {
       return res.status(409).json({ success: false, error: 'Campaign is currently running. Pause or stop it first.' });
     }
 
-    const { subject, body, bodyMode, autoTranslate, skipDeadDomains, excludePreviouslySent, nameOrder, autoStartSend, dispatchMode, rotationStrategy, delayMs, dailyLimit, relays, headers } = req.body || {};
+    const { subject, body, bodyMode, autoTranslate, skipDeadDomains, excludePreviouslySent, excludeCustomList, customExcludedEmails, customExclusionText, nameOrder, autoStartSend, dispatchMode, rotationStrategy, delayMs, dailyLimit, relays, headers } = req.body || {};
     if (typeof subject === 'string') meta.subject = subject.trim();
     if (typeof body === 'string') meta.body = body.trim();
     if (bodyMode === 'html' || bodyMode === 'plain') meta.bodyMode = bodyMode;
     if (typeof autoTranslate === 'boolean') meta.autoTranslate = autoTranslate;
     if (typeof skipDeadDomains === 'boolean') meta.skipDeadDomains = skipDeadDomains;
     if (typeof excludePreviouslySent === 'boolean') meta.excludePreviouslySent = excludePreviouslySent;
+    if (typeof excludeCustomList === 'boolean') meta.excludeCustomList = excludeCustomList;
+    if (customExcludedEmails !== undefined || customExclusionText !== undefined) {
+      meta.customExcludedEmails = normalizeCustomExcludedList(customExcludedEmails, customExclusionText);
+    }
     if (nameOrder !== undefined) meta.nameOrder = normalizeNameOrder(nameOrder);
     if (typeof autoStartSend === 'boolean') meta.autoStartSend = autoStartSend;
     if (dispatchMode === 'smtp' || dispatchMode === 'logger') meta.dispatchMode = dispatchMode;

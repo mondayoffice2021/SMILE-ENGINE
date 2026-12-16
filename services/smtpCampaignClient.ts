@@ -94,6 +94,8 @@ export interface SmtpCampaignMeta {
   skipFreeProviders: boolean;
   skipDeadDomains?: boolean;
   excludePreviouslySent?: boolean;
+  excludeCustomList?: boolean;
+  customExcludedEmails?: string[];
   nameOrder?: NameOrderMode;
   subject: string;
   bodyMode: 'plain' | 'html';
@@ -130,6 +132,7 @@ export interface SmtpCampaignMeta {
   deadDomainsSkipped?: number;
   botsSkipped?: number;
   previouslySentSkipped?: number;
+  customExcludedSkipped?: number;
   filteredSkipped: number;
   sentCount: number;
   failedCount: number;
@@ -221,6 +224,9 @@ export interface CreateCampaignInput {
   skipFreeProviders: boolean;
   skipDeadDomains?: boolean;
   excludePreviouslySent?: boolean;
+  excludeCustomList?: boolean;
+  customExcludedEmails?: string[];
+  customExclusionText?: string;
   nameOrder?: NameOrderMode;
   headers: CampaignHeaderSettings;
   attachments?: EmailAttachment[];
@@ -251,6 +257,9 @@ export async function processSmtpCampaign(
       | 'bodyMode'
       | 'autoTranslate'
       | 'excludePreviouslySent'
+      | 'excludeCustomList'
+      | 'customExcludedEmails'
+      | 'customExclusionText'
       | 'nameOrder'
       | 'autoStartSend'
       | 'dispatchMode'
@@ -365,6 +374,8 @@ export async function fetchCloudFileLeadsPreview(
     skipFreeProviders?: boolean;
     skipDeadDomains?: boolean;
     excludePreviouslySent?: boolean;
+    excludeCustomList?: boolean;
+    customExcludedEmails?: string[];
   }
 ): Promise<{
   leads: CloudRecipientRecord[];
@@ -376,8 +387,25 @@ export async function fetchCloudFileLeadsPreview(
     deadDomains: number;
     duplicates: number;
     previouslySent?: number;
+    customExcluded?: number;
   };
 }> {
+  const hasCustomEmails = Boolean(params?.excludeCustomList && params?.customExcludedEmails?.length);
+  if (hasCustomEmails) {
+    return requestJson(`/api/cloud-files/${encodeURIComponent(fileId)}/leads-preview`, {
+      method: 'POST',
+      body: JSON.stringify({
+        limit: params?.limit,
+        nameOrder: params?.nameOrder,
+        skipRoleBased: params?.skipRoleBased,
+        skipFreeProviders: params?.skipFreeProviders,
+        skipDeadDomains: params?.skipDeadDomains,
+        excludePreviouslySent: params?.excludePreviouslySent,
+        excludeCustomList: true,
+        customExcludedEmails: params?.customExcludedEmails || [],
+      }),
+    });
+  }
   const qs = new URLSearchParams();
   if (params?.limit) qs.set('limit', String(params.limit));
   if (params?.nameOrder) qs.set('nameOrder', params.nameOrder);
