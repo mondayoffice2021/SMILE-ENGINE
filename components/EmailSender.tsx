@@ -412,6 +412,14 @@ export const EmailSender: React.FC<EmailSenderProps> = ({
   const [isBulkSmtpOpen, setIsBulkSmtpOpen] = useState<boolean>(false);
   const [testEmailModalOpen, setTestEmailModalOpen] = useState<boolean>(false);
   const [testRecipient, setTestRecipient] = useState<string>('');
+  const [testRelaySourceId, setTestRelaySourceId] = useState<string>('__form__');
+  const [testEmailResult, setTestEmailResult] = useState<{
+    ok: boolean;
+    message: string;
+    messageId?: string;
+    response?: string;
+    latencyMs?: number;
+  } | null>(null);
   const [sendingTestEmail, setSendingTestEmail] = useState<boolean>(false);
 
   // Sending pace & launch options
@@ -1553,6 +1561,24 @@ export const EmailSender: React.FC<EmailSenderProps> = ({
     }
   };
 
+  const hasFormSmtpCreds = Boolean(
+    relayForm.host.trim() && relayForm.user.trim() && relayForm.pass
+  );
+
+  const openTestEmailModal = (preferredSourceId?: string) => {
+    setTestEmailResult(null);
+    if (preferredSourceId) {
+      setTestRelaySourceId(preferredSourceId);
+    } else if (hasFormSmtpCreds) {
+      setTestRelaySourceId('__form__');
+    } else if (activeRelays[0]) {
+      setTestRelaySourceId(activeRelays[0].id);
+    } else {
+      setTestRelaySourceId('__form__');
+    }
+    setTestEmailModalOpen(true);
+  };
+
   const handleSendTestEmail = async (e: React.FormEvent) => {
     e.preventDefault();
     const target = testRecipient.trim();
@@ -1560,15 +1586,42 @@ export const EmailSender: React.FC<EmailSenderProps> = ({
       showToast('Enter a valid recipient email address for the test.');
       return;
     }
-    const relay = activeRelays[0];
-    if (dispatchMode === 'smtp' && !relay) {
-      showToast('Save at least one active SMTP server first.');
+
+    const formRelayCfg = hasFormSmtpCreds
+      ? {
+          host: relayForm.host.trim(),
+          port: Number(relayForm.port) || 587,
+          secure: relayForm.secure || Number(relayForm.port) === 465,
+          user: relayForm.user.trim(),
+          pass: relayForm.pass,
+          fromEmail: relayForm.fromEmail.trim() || undefined,
+          senderName: relayForm.senderName.trim() || undefined,
+        }
+      : null;
+
+    const selectedSavedRelay =
+      testRelaySourceId !== '__form__'
+        ? activeRelays.find((r) => r.id === testRelaySourceId) || activeRelays[0]
+        : null;
+
+    const effectiveRelay =
+      testRelaySourceId === '__form__'
+        ? formRelayCfg || activeRelays[0]
+        : selectedSavedRelay || formRelayCfg;
+
+    if (dispatchMode === 'smtp' && !effectiveRelay) {
+      showToast('Enter SMTP credentials in the form or save an active SMTP server first.');
       return;
     }
+
     setSendingTestEmail(true);
+    setTestEmailResult(null);
+    const started = Date.now();
     try {
-      const fromEmail = headers.fromEmail || relay?.fromEmail || relay?.user || 'test@localhost';
-      const fromFormatted = headers.senderName ? `"${headers.senderName}" <${fromEmail}>` : fromEmail;
+      const fromEmail =
+        headers.fromEmail || effectiveRelay?.fromEmail || effectiveRelay?.user || 'test@localhost';
+      const senderDisplay = headers.senderName || effectiveRelay?.senderName || '';
+      const fromFormatted = senderDisplay ? `"${senderDisplay}" <${fromEmail}>` : fromEmail;
       const preparedAttachments = attachments.map((att) => {
         const mergeable = isMergeableTextAttachment(att) && att.processMergeTags !== false;
         const renderedName =
@@ -1587,8 +1640,14 @@ export const EmailSender: React.FC<EmailSenderProps> = ({
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           mode: dispatchMode,
-          smtpConfig: relay
-            ? { host: relay.host, port: relay.port, secure: relay.secure, user: relay.user, pass: relay.pass }
+          smtpConfig: effectiveRelay
+            ? {
+                host: effectiveRelay.host,
+                port: effectiveRelay.port,
+                secure: effectiveRelay.secure,
+                user: effectiveRelay.user,
+                pass: effectiveRelay.pass,
+              }
             : undefined,
           email: {
             from: fromFormatted,
@@ -1601,11 +1660,25 @@ export const EmailSender: React.FC<EmailSenderProps> = ({
           },
         }),
       });
+      const latencyMs = data?.latencyMs || Date.now() - started;
       if (ok && data?.success) {
+        setTestEmailResult({
+          ok: true,
+          message: `Test email accepted for ${target}.`,
+          messageId: data?.messageId,
+          response: data?.response,
+          latencyMs,
+        });
         showToast(`Test email accepted for ${target}.`);
-        setTestEmailModalOpen(false);
       } else {
-        showToast(data?.error || error || 'Test email failed.');
+        const errMsg = data?.error || error || 'Test email failed.';
+        setTestEmailResult({
+          ok: false,
+          message: errMsg,
+          response: data?.response,
+          latencyMs,
+        });
+        showToast(errMsg);
       }
     } finally {
       setSendingTestEmail(false);
@@ -3461,15 +3534,15 @@ export const EmailSender: React.FC<EmailSenderProps> = ({
                     >
                       Bulk import
                     </button>
-                    {activeRelays.length > 0 && (
-                      <button
-                        type="button"
-                        onClick={() => setTestEmailModalOpen(true)}
-                        className="text-xs font-medium text-slate-300 hover:text-white px-2.5 py-1.5 bg-slate-900 border border-slate-800 rounded-lg transition-colors"
-                      >
-                        Send test email
-                      </button>
-                    )}
+                    <button
+                      type="button"
+                      disabled={!hasFormSmtpCreds && activeRelays.length === 0}
+                      onClick={() => openTestEmailModal()}
+                      className="inline-flex items-center gap-1.5 text-xs font-medium text-slate-200 hover:text-white px-2.5 py-1.5 bg-slate-900 hover:bg-slate-800 border border-slate-700 rounded-lg transition-colors disabled:opacity-40 disabled:cursor-not-allowed"
+                    >
+                      <Send className="w-3.5 h-3.5 text-blue-400" />
+                      <span>Send test email</span>
+                    </button>
                   </div>
                 </div>
 
@@ -3630,6 +3703,15 @@ export const EmailSender: React.FC<EmailSenderProps> = ({
                     </button>
                     <button
                       type="button"
+                      disabled={!hasFormSmtpCreds && activeRelays.length === 0}
+                      onClick={() => openTestEmailModal(hasFormSmtpCreds ? '__form__' : activeRelays[0]?.id)}
+                      className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium text-blue-200 bg-blue-950/60 hover:bg-blue-900/60 border border-blue-500/40 rounded-lg transition-colors disabled:opacity-40 disabled:cursor-not-allowed"
+                    >
+                      <Send className="w-3.5 h-3.5 text-blue-400" />
+                      <span>Send test email</span>
+                    </button>
+                    <button
+                      type="button"
                       onClick={handleSaveRelayForm}
                       className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-medium text-white bg-blue-600 hover:bg-blue-500 rounded-lg transition-colors"
                     >
@@ -3744,6 +3826,14 @@ export const EmailSender: React.FC<EmailSenderProps> = ({
                                 )}
                               </td>
                               <td className="px-4 py-3 text-right whitespace-nowrap space-x-3 text-xs">
+                                <button
+                                  type="button"
+                                  disabled={isDisabled}
+                                  onClick={() => openTestEmailModal(r.id)}
+                                  className="text-blue-400 hover:text-blue-300 disabled:opacity-40"
+                                >
+                                  Send test
+                                </button>
                                 <button
                                   type="button"
                                   disabled={testingRelayId === r.id}
@@ -5194,8 +5284,29 @@ export const EmailSender: React.FC<EmailSenderProps> = ({
               </button>
             </div>
             <p className="text-xs text-slate-400">
-              Sends one preview email using <span className="font-mono text-slate-200">{activeRelays[0]?.host}</span> to confirm inbox delivery.
+              Dispatches one live test message with your current subject, body, and attachments to verify inbox delivery.
             </p>
+            {dispatchMode === 'smtp' && (hasFormSmtpCreds || activeRelays.length > 0) && (
+              <div>
+                <label className="block text-xs text-slate-400 mb-1">SMTP server to send with</label>
+                <select
+                  value={testRelaySourceId}
+                  onChange={(e) => setTestRelaySourceId(e.target.value)}
+                  className="w-full px-3 py-2 text-xs bg-slate-950 border border-slate-800 rounded-lg text-white focus:outline-none focus:border-blue-500"
+                >
+                  {hasFormSmtpCreds && (
+                    <option value="__form__">
+                      Current form: {relayForm.host}:{relayForm.port} ({relayForm.user})
+                    </option>
+                  )}
+                  {activeRelays.map((r) => (
+                    <option key={r.id} value={r.id}>
+                      {r.host}:{r.port} ({r.user})
+                    </option>
+                  ))}
+                </select>
+              </div>
+            )}
             <div>
               <label className="block text-xs text-slate-400 mb-1">Test recipient email</label>
               <input
@@ -5207,13 +5318,48 @@ export const EmailSender: React.FC<EmailSenderProps> = ({
                 className="w-full px-3.5 py-2 text-sm bg-slate-950 border border-slate-800 rounded-lg text-white placeholder-slate-500 focus:outline-none focus:border-blue-500"
               />
             </div>
+            {testEmailResult && (
+              <div
+                className={`p-3 rounded-lg border text-xs space-y-1 ${
+                  testEmailResult.ok
+                    ? 'bg-emerald-950/40 border-emerald-500/40 text-emerald-300'
+                    : 'bg-rose-950/40 border-rose-500/40 text-rose-300'
+                }`}
+              >
+                <div className="flex items-center justify-between gap-2 font-medium">
+                  <span className="inline-flex items-center gap-1.5">
+                    {testEmailResult.ok ? (
+                      <CheckCircle2 className="w-4 h-4 text-emerald-400 shrink-0" />
+                    ) : (
+                      <XCircle className="w-4 h-4 text-rose-400 shrink-0" />
+                    )}
+                    <span>{testEmailResult.message}</span>
+                  </span>
+                  {testEmailResult.latencyMs !== undefined && (
+                    <span className="text-[11px] font-mono opacity-80 shrink-0">
+                      {testEmailResult.latencyMs} ms
+                    </span>
+                  )}
+                </div>
+                {testEmailResult.response && (
+                  <div className="font-mono text-[11px] opacity-90 break-all">
+                    Response: {testEmailResult.response}
+                  </div>
+                )}
+                {testEmailResult.messageId && (
+                  <div className="font-mono text-[11px] opacity-80 break-all">
+                    Message-ID: {testEmailResult.messageId}
+                  </div>
+                )}
+              </div>
+            )}
             <div className="flex justify-end gap-2 pt-2">
               <button
                 type="button"
                 onClick={() => setTestEmailModalOpen(false)}
                 className="px-4 py-2 text-sm text-slate-300 hover:text-white"
               >
-                Cancel
+                Close
               </button>
               <button
                 type="submit"
