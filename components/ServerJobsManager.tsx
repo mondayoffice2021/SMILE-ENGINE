@@ -36,7 +36,7 @@ interface ServerJobsManagerProps {
   currentUser: UserProfile | null;
   showToast: (msg: string) => void;
   onOpenAuth: () => void;
-  onSendToDispatcher?: (leads: any[]) => void;
+  onSendToDispatcher?: (leads: any[], meta?: { label?: string; sourceTool?: string }) => void;
 }
 
 export const ServerJobsManager: React.FC<ServerJobsManagerProps> = ({
@@ -48,6 +48,7 @@ export const ServerJobsManager: React.FC<ServerJobsManagerProps> = ({
   const [activeSubTab, setActiveSubTab] = useState<'tasks' | 'database'>('tasks');
   const [jobs, setJobs] = useState<ServerJob[]>([]);
   const [isLoadingJobs, setIsLoadingJobs] = useState(false);
+  const [excludedDbLeadIds, setExcludedDbLeadIds] = useState<Set<string>>(new Set());
 
   // File Upload State
   const [droppedFile, setDroppedFile] = useState<File | null>(null);
@@ -240,9 +241,17 @@ export const ServerJobsManager: React.FC<ServerJobsManagerProps> = ({
     }
   };
 
+  const checkedDbLeads = dbLeads.filter(l => !excludedDbLeadIds.has(l.id));
+  const allDbLeadsChecked = dbLeads.length > 0 && checkedDbLeads.length === dbLeads.length;
+
   const handlePushToSender = () => {
-    if (!onSendToDispatcher || dbLeads.length === 0) return;
-    const formatted = dbLeads.map((l) => ({
+    if (!onSendToDispatcher || checkedDbLeads.length === 0) {
+      if (dbLeads.length > 0 && checkedDbLeads.length === 0) {
+        showToast('Select at least one database lead to push.');
+      }
+      return;
+    }
+    const formatted = checkedDbLeads.map((l) => ({
       email: l.email,
       companyName: l.companyName,
       country: l.country,
@@ -250,10 +259,15 @@ export const ServerJobsManager: React.FC<ServerJobsManagerProps> = ({
       isValid: l.isValid,
       mxStatus: l.mxStatus,
       phone: l.phone,
-      contactPerson: l.contactPerson
+      contactPerson: l.contactPerson,
+      sourceTool: 'Server Jobs',
+      feedGroup: l.country && l.country !== 'N/A' ? l.country : 'Internal DB Leads',
     }));
-    onSendToDispatcher(formatted);
-    showToast(`Pushed ${formatted.length} database leads to Rotational Email Dispatcher!`);
+    onSendToDispatcher(formatted, {
+      label: `Server DB Leads (${formatted.length})`,
+      sourceTool: 'Server Jobs',
+    });
+    showToast(`Pushed ${formatted.length} checked database leads to Email Sender!`);
   };
 
   if (!currentUser) {
@@ -744,21 +758,71 @@ export const ServerJobsManager: React.FC<ServerJobsManagerProps> = ({
               {onSendToDispatcher && (
                 <button
                   onClick={handlePushToSender}
-                  disabled={dbLeads.length === 0}
+                  disabled={checkedDbLeads.length === 0}
                   className="px-3 py-1.5 bg-blue-600 hover:bg-blue-500 disabled:opacity-50 text-white rounded-lg text-xs font-semibold flex items-center gap-1.5 transition-colors shadow-lg shadow-blue-600/20"
                 >
                   <Send className="w-3.5 h-3.5" />
-                  Push to Email Sender
+                  Push Checked ({checkedDbLeads.length})
                 </button>
               )}
             </div>
           </div>
+
+          {dbLeads.length > 0 && (
+            <div className="flex flex-wrap items-center justify-between gap-2 px-3 py-1.5 bg-gray-900/70 border border-gray-800 rounded-lg text-xs">
+              <span className="text-gray-300">
+                Checked on page: <strong className="text-blue-300 font-mono">{checkedDbLeads.length}</strong> / {dbLeads.length}
+              </span>
+              <div className="flex items-center gap-1.5">
+                <button
+                  type="button"
+                  onClick={() => setExcludedDbLeadIds(prev => {
+                    const next = new Set(prev);
+                    for (const l of dbLeads) next.delete(l.id);
+                    return next;
+                  })}
+                  className="px-2 py-0.5 rounded bg-blue-900/40 hover:bg-blue-800 text-blue-300 border border-blue-700/50 text-[11px] font-semibold transition"
+                >
+                  Select All
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setExcludedDbLeadIds(prev => {
+                    const next = new Set(prev);
+                    for (const l of dbLeads) next.add(l.id);
+                    return next;
+                  })}
+                  className="px-2 py-0.5 rounded bg-gray-800 hover:bg-gray-700 text-gray-400 hover:text-white border border-gray-700 text-[11px] font-semibold transition"
+                >
+                  Uncheck All
+                </button>
+              </div>
+            </div>
+          )}
 
           {/* Leads Table */}
           <div className="border border-gray-800 rounded-xl overflow-hidden bg-gray-950/60">
             <table className="w-full text-left text-xs">
               <thead className="bg-gray-800/80 text-gray-400 uppercase font-mono text-[10px] tracking-wider border-b border-gray-800">
                 <tr>
+                  <th className="py-3 px-3 w-9">
+                    <input
+                      type="checkbox"
+                      checked={allDbLeadsChecked}
+                      onChange={() => {
+                        setExcludedDbLeadIds(prev => {
+                          const next = new Set(prev);
+                          if (allDbLeadsChecked) {
+                            for (const l of dbLeads) next.add(l.id);
+                          } else {
+                            for (const l of dbLeads) next.delete(l.id);
+                          }
+                          return next;
+                        });
+                      }}
+                      className="rounded border-gray-600 bg-gray-900 text-blue-500 focus:ring-0 w-3.5 h-3.5 cursor-pointer"
+                    />
+                  </th>
                   <th className="py-3 px-4">Contact / Email</th>
                   <th className="py-3 px-4">Company</th>
                   <th className="py-3 px-4">Country</th>
@@ -770,20 +834,37 @@ export const ServerJobsManager: React.FC<ServerJobsManagerProps> = ({
               <tbody className="divide-y divide-gray-800/60">
                 {isLoadingLeads ? (
                   <tr>
-                    <td colSpan={6} className="py-12 text-center text-gray-400">
+                    <td colSpan={7} className="py-12 text-center text-gray-400">
                       <RefreshCw className="w-5 h-5 mx-auto animate-spin text-blue-400 mb-2" />
                       Loading records from internal database...
                     </td>
                   </tr>
                 ) : dbLeads.length === 0 ? (
                   <tr>
-                    <td colSpan={6} className="py-12 text-center text-gray-400">
+                    <td colSpan={7} className="py-12 text-center text-gray-400">
                       No leads match this filter. Run a background extraction or clear search filters.
                     </td>
                   </tr>
                 ) : (
-                  dbLeads.map((lead) => (
-                    <tr key={lead.id} className="hover:bg-gray-800/40 transition-colors">
+                  dbLeads.map((lead) => {
+                    const checked = !excludedDbLeadIds.has(lead.id);
+                    return (
+                    <tr key={lead.id} className={`hover:bg-gray-800/40 transition-colors ${!checked ? 'opacity-50' : ''}`}>
+                      <td className="py-2.5 px-3 w-9">
+                        <input
+                          type="checkbox"
+                          checked={checked}
+                          onChange={() => {
+                            setExcludedDbLeadIds(prev => {
+                              const next = new Set(prev);
+                              if (next.has(lead.id)) next.delete(lead.id);
+                              else next.add(lead.id);
+                              return next;
+                            });
+                          }}
+                          className="rounded border-gray-600 bg-gray-900 text-blue-500 focus:ring-0 w-3.5 h-3.5 cursor-pointer"
+                        />
+                      </td>
                       <td className="py-2.5 px-4">
                         <div className="font-semibold text-white font-mono flex items-center gap-1.5">
                           <Mail className="w-3.5 h-3.5 text-blue-400 shrink-0" />
@@ -826,7 +907,8 @@ export const ServerJobsManager: React.FC<ServerJobsManagerProps> = ({
                         {lead.extractedAt ? new Date(lead.extractedAt).toLocaleDateString() : '—'}
                       </td>
                     </tr>
-                  ))
+                    );
+                  })
                 )}
               </tbody>
             </table>

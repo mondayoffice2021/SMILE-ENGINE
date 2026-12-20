@@ -94,7 +94,7 @@ import type { ExtractedEmail } from '../types';
 interface CompanyEmailDiscoveryProps {
   showToast: (msg: string) => void;
   onSendToValidator?: (emails: string[]) => void;
-  onSendToEmailSender?: (leads: ExtractedEmail[]) => void;
+  onSendToEmailSender?: (leads: ExtractedEmail[], meta?: { label?: string; sourceTool?: string }) => void;
   currentUser?: UserProfile | null;
   onOpenAuth?: () => void;
   onNavigateToServerJobs?: () => void;
@@ -1302,14 +1302,21 @@ export const CompanyEmailDiscovery: React.FC<CompanyEmailDiscoveryProps> = ({
       phone: r.phone,
       role: r.category,
       isValid: true,
-      mxStatus: 'unknown'
+      mxStatus: 'unknown',
+      sourceTool: 'Company Discovery',
+      feedGroup: r.category || r.companyName,
     }));
 
     if (leads.length === 0) {
       showToast("No discovered leads to send to Email Sender.");
       return;
     }
-    onSendToEmailSender(leads);
+    onSendToEmailSender(leads, {
+      label: selectedOnly && selectedEmailIds.size > 0
+        ? `Company Discovery (${leads.length.toLocaleString()} checked)`
+        : `Company Discovery (${leads.length.toLocaleString()})`,
+      sourceTool: 'Company Discovery',
+    });
     showToast(`Transferred ${leads.length.toLocaleString()} company leads to Email Sender!`);
   };
 

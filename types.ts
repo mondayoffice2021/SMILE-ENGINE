@@ -20,7 +20,17 @@ export interface ExtractedEmail {
   isNew?: boolean;
   industry?: string;
   source?: string;
+  sourceTool?: string;
+  feedGroup?: string;
   confidence?: number;
+}
+
+export interface TransferredLeadBatch {
+  id: string;
+  label: string;
+  sourceTool: string;
+  createdAt: string;
+  leads: ExtractedEmail[];
 }
 
 export interface CompanyIntel {

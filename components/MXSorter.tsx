@@ -65,7 +65,7 @@ import { LiveProcessFeedBanner } from './LiveProcessFeedBanner';
 
 interface MXSorterProps {
   showToast: (msg: string) => void;
-  onSendToEmailSender?: (leads: ExtractedEmail[]) => void;
+  onSendToEmailSender?: (leads: ExtractedEmail[], meta?: { label?: string; sourceTool?: string; replace?: boolean }) => void;
   onNavigateTab?: (tab: string, emails?: string[]) => void;
   initialTargets?: string[];
   currentUser?: UserProfile | null;
@@ -296,6 +296,48 @@ const MXSorter: React.FC<MXSorterProps> = ({
     });
   }, [results]);
 
+  // Per-email exclusion set (O(1) default checked state across 100k+ items)
+  const [excludedTargetsSet, setExcludedTargetsSet] = useState<Set<string>>(() => new Set());
+
+  useEffect(() => {
+    if (results.length === 0 && cleanConsolidatedList.length === 0) {
+      setExcludedTargetsSet(new Set());
+    }
+  }, [results.length, cleanConsolidatedList.length]);
+
+  const isTargetChecked = (target: string) => !excludedTargetsSet.has(target.trim().toLowerCase());
+
+  const handleToggleTarget = (target: string) => {
+    const key = target.trim().toLowerCase();
+    if (!key) return;
+    setExcludedTargetsSet(prev => {
+      const next = new Set(prev);
+      if (next.has(key)) next.delete(key);
+      else next.add(key);
+      return next;
+    });
+  };
+
+  const handleSelectTargets = (targets: string[]) => {
+    setExcludedTargetsSet(prev => {
+      const next = new Set(prev);
+      for (let i = 0; i < targets.length; i++) {
+        next.delete(targets[i].trim().toLowerCase());
+      }
+      return next;
+    });
+  };
+
+  const handleUncheckTargets = (targets: string[]) => {
+    setExcludedTargetsSet(prev => {
+      const next = new Set(prev);
+      for (let i = 0; i < targets.length; i++) {
+        next.add(targets[i].trim().toLowerCase());
+      }
+      return next;
+    });
+  };
+
   const handleToggleCategory = (provider: string) => {
     setSelectedComposeCategories(prev =>
       prev.includes(provider) ? prev.filter(p => p !== provider) : [...prev, provider]
@@ -308,26 +350,29 @@ const MXSorter: React.FC<MXSorterProps> = ({
 
   const handleSelectAllCategories = () => {
     setSelectedComposeCategories(results.map(r => r.provider));
+    setExcludedTargetsSet(new Set());
   };
 
   const handleClearAllCategories = () => {
     setSelectedComposeCategories([]);
   };
 
-  // Compile items from all selected categories in O(1) when all selected, or O(N) via Set.has
+  // Compile items from all selected categories, excluding any unchecked emails
   const selectedCategoriesItems = useMemo(() => {
     if (selectedComposeSet.size === 0) return [];
     if (cleanConsolidatedList.length > 0) {
-      if (results.length > 0 && selectedComposeSet.size === results.length) {
-        return cleanConsolidatedList;
-      }
-      return cleanConsolidatedList.filter(item => selectedComposeSet.has(item.provider));
+      return cleanConsolidatedList.filter(
+        item =>
+          selectedComposeSet.has(item.provider) &&
+          !excludedTargetsSet.has(item.target.trim().toLowerCase())
+      );
     }
     const list: { target: string; domain: string; provider: string; type: 'email' | 'domain' }[] = [];
     for (const g of results) {
       if (!selectedComposeSet.has(g.provider)) continue;
       for (let i = 0; i < g.emails.length; i++) {
         const target = g.emails[i];
+        if (excludedTargetsSet.has(target.trim().toLowerCase())) continue;
         const at = target.indexOf('@');
         list.push({
           target,
@@ -338,7 +383,7 @@ const MXSorter: React.FC<MXSorterProps> = ({
       }
     }
     return list;
-  }, [cleanConsolidatedList, results, selectedComposeSet]);
+  }, [cleanConsolidatedList, results, selectedComposeSet, excludedTargetsSet]);
 
   const selectedEmailsCount = useMemo(() => {
     let count = 0;
@@ -386,7 +431,7 @@ const MXSorter: React.FC<MXSorterProps> = ({
       const email = typeof item === 'string' ? item : item.target;
       if (!email || !email.includes('@')) return;
       const domain = typeof item === 'object' && item.domain ? item.domain : email.split('@')[1];
-      const provider = typeof item === 'object' && item.provider ? item.provider : providerName;
+      const provider = (typeof item === 'object' && item.provider ? item.provider : providerName) || 'MX Sorted';
 
       leads.push({
         email: email.trim().toLowerCase(),
@@ -396,16 +441,20 @@ const MXSorter: React.FC<MXSorterProps> = ({
         country: 'N/A',
         isValid: true,
         mxStatus: 'valid',
-        mxProvider: provider
+        mxProvider: provider,
+        source: 'MX Sorter',
+        sourceTool: 'MX Sorter',
+        feedGroup: provider
       });
     });
 
     if (leads.length === 0) {
-      showToast("No valid email addresses found to send to compose.");
+      showToast("No valid checked email addresses found to send to compose.");
       return;
     }
 
-    onSendToEmailSender(leads);
+    const feedLabel = providerName ? `MX Sorter: ${providerName}` : `MX Sorter (${leads.length.toLocaleString()})`;
+    onSendToEmailSender(leads, { label: feedLabel, sourceTool: 'MX Sorter' });
     showToast(`Transferred ${leads.length.toLocaleString()} ${providerName ? `(${providerName})` : ''} leads directly to Email Compose!`);
   };
 
@@ -1961,14 +2010,19 @@ const MXSorter: React.FC<MXSorterProps> = ({
       .filter(g => g.emails.length > 0);
   }, [results, selectedCategory, searchQuery]);
 
+  const filteredCleanCheckedList = useMemo(() => {
+    if (excludedTargetsSet.size === 0) return filteredCleanList;
+    return filteredCleanList.filter(item => !excludedTargetsSet.has(item.target.trim().toLowerCase()));
+  }, [filteredCleanList, excludedTargetsSet]);
+
   const filteredCleanEmailCount = useMemo(() => {
     let count = 0;
-    for (let i = 0; i < filteredCleanList.length; i++) {
-      const c = filteredCleanList[i];
+    for (let i = 0; i < filteredCleanCheckedList.length; i++) {
+      const c = filteredCleanCheckedList[i];
       if (c.type === 'email' || c.target.includes('@')) count++;
     }
     return count;
-  }, [filteredCleanList]);
+  }, [filteredCleanCheckedList]);
 
   const filteredComposeGroups = useMemo(() => {
     const q = categoryPillQuery.trim().toLowerCase();
@@ -2886,12 +2940,18 @@ const MXSorter: React.FC<MXSorterProps> = ({
                 {onSendToEmailSender && (
                   <button
                     type="button"
-                    onClick={() => handleSendToCompose(filteredCleanList, selectedCategory !== 'all' ? selectedCategory : 'Clean Consolidated')}
-                    className="flex items-center px-3 py-1.5 bg-gradient-to-r from-blue-600 to-indigo-600 hover:from-blue-500 hover:to-indigo-500 text-white rounded-lg text-xs font-bold transition shadow-md border border-blue-400/50"
-                    title="Send clean business leads directly to Email Compose"
+                    disabled={filteredCleanEmailCount === 0}
+                    onClick={() =>
+                      handleSendToCompose(
+                        filteredCleanCheckedList,
+                        selectedCategory !== 'all' ? selectedCategory : 'Clean Consolidated'
+                      )
+                    }
+                    className="flex items-center px-3 py-1.5 bg-gradient-to-r from-blue-600 to-indigo-600 hover:from-blue-500 hover:to-indigo-500 disabled:opacity-40 disabled:cursor-not-allowed text-white rounded-lg text-xs font-bold transition shadow-md border border-blue-400/50"
+                    title="Send checked clean business leads directly to Email Compose"
                   >
                     <Send className="w-3.5 h-3.5 mr-1.5 text-blue-200" />
-                    Send to Compose ({filteredCleanEmailCount.toLocaleString()})
+                    Send Checked to Compose ({filteredCleanEmailCount.toLocaleString()})
                   </button>
                 )}
                 <button
@@ -2943,16 +3003,16 @@ const MXSorter: React.FC<MXSorterProps> = ({
                     onClick={() => {
                       if (selectedCategory !== 'all') {
                         const grp = results.find(g => g.provider === selectedCategory);
-                        if (grp) handleSendToCompose(grp.emails, grp.provider);
+                        if (grp) handleSendToCompose(grp.emails.filter(isTargetChecked), grp.provider);
                       } else {
-                        handleSendToCompose(cleanConsolidatedList, 'All Providers');
+                        handleSendSelectedToCompose();
                       }
                     }}
                     className="flex items-center px-3 py-1.5 bg-gradient-to-r from-blue-600 to-indigo-600 hover:from-blue-500 hover:to-indigo-500 text-white rounded-lg text-xs font-bold transition shadow-md border border-blue-400/50"
-                    title="Send category leads to Email Compose"
+                    title="Send checked category leads to Email Compose"
                   >
                     <Send className="w-3.5 h-3.5 mr-1.5 text-blue-200" />
-                    Send to Compose ({selectedCategory !== 'all' ? (results.find(g => g.provider === selectedCategory)?.emails.filter(e => e.includes('@')).length || 0) : totalResultsCount})
+                    Send to Compose ({selectedCategory !== 'all' ? (results.find(g => g.provider === selectedCategory)?.emails.filter(e => e.includes('@') && isTargetChecked(e)).length || 0).toLocaleString() : selectedEmailsCount.toLocaleString()})
                   </button>
                 )}
                 <button
@@ -3139,8 +3199,24 @@ const MXSorter: React.FC<MXSorterProps> = ({
                   </div>
                 ) : (
                   <div className="bg-gray-900/60 border border-gray-800 rounded-xl overflow-hidden shadow-lg">
-                    <div className="grid grid-cols-12 px-4 py-2.5 bg-gray-900/90 border-b border-gray-800 text-xs font-bold text-gray-400 uppercase tracking-wider">
-                      <div className="col-span-5">Clean Contact / Target</div>
+                    <div className="grid grid-cols-12 px-4 py-2.5 bg-gray-900/90 border-b border-gray-800 text-xs font-bold text-gray-400 uppercase tracking-wider items-center">
+                      <div className="col-span-5 flex items-center gap-2.5">
+                        <input
+                          type="checkbox"
+                          checked={filteredCleanList.length > 0 && filteredCleanCheckedList.length === filteredCleanList.length}
+                          onChange={(e) => {
+                            const targets = filteredCleanList.map(i => i.target);
+                            if (e.target.checked) handleSelectTargets(targets);
+                            else handleUncheckTargets(targets);
+                          }}
+                          className="rounded border-gray-600 bg-gray-800 text-blue-500 focus:ring-0 w-3.5 h-3.5 shrink-0 cursor-pointer"
+                          title="Select All / Uncheck All filtered contacts"
+                        />
+                        <span>Clean Contact / Target</span>
+                        <span className="text-[10px] font-mono text-emerald-300 lowercase">
+                          ({filteredCleanCheckedList.length.toLocaleString()}/{filteredCleanList.length.toLocaleString()})
+                        </span>
+                      </div>
                       <div className="col-span-3">Domain</div>
                       <div className="col-span-3">MX Provider</div>
                       <div className="col-span-1 text-right">Action</div>
@@ -3149,11 +3225,18 @@ const MXSorter: React.FC<MXSorterProps> = ({
                       {filteredCleanList.slice(0, visibleCleanRows).map((item, idx) => {
                         const color = getProviderColor(item.provider);
                         const isCopied = copiedKey === item.target;
+                        const checked = isTargetChecked(item.target);
                         return (
-                          <div key={`${item.target}-${idx}`} className="grid grid-cols-12 px-4 py-2 hover:bg-gray-800/50 items-center transition">
-                            <div className="col-span-5 flex items-center gap-2 truncate font-medium text-emerald-300 select-all" title={item.target}>
-                              <span className="text-[10px] text-gray-500 font-mono w-10 text-right shrink-0">{(idx + 1).toLocaleString()}.</span>
-                              <span className="truncate">{item.target}</span>
+                          <div key={`${item.target}-${idx}`} className={`grid grid-cols-12 px-4 py-2 hover:bg-gray-800/50 items-center transition ${!checked ? 'opacity-50' : ''}`}>
+                            <div className="col-span-5 flex items-center gap-2 truncate font-medium text-emerald-300" title={item.target}>
+                              <input
+                                type="checkbox"
+                                checked={checked}
+                                onChange={() => handleToggleTarget(item.target)}
+                                className="rounded border-gray-600 bg-gray-800 text-blue-500 focus:ring-0 w-3.5 h-3.5 shrink-0 cursor-pointer"
+                              />
+                              <span className="text-[10px] text-gray-500 font-mono w-9 text-right shrink-0">{(idx + 1).toLocaleString()}.</span>
+                              <span className="truncate select-all">{item.target}</span>
                             </div>
                             <div className="col-span-3 text-gray-400 truncate" title={item.domain}>
                               {item.domain}
@@ -3302,81 +3385,117 @@ const MXSorter: React.FC<MXSorterProps> = ({
 
                               {/* CARD ACTION BUTTONS */}
                               <div className="flex items-center gap-1.5 flex-wrap">
-                                {onSendToEmailSender && (
+                                  {onSendToEmailSender && (
+                                    <button
+                                      type="button"
+                                      onClick={() => handleSendToCompose(group.emails.filter(isTargetChecked), group.provider)}
+                                      className="flex items-center gap-1 px-2 py-1 rounded bg-blue-600 hover:bg-blue-500 text-white transition text-xs font-bold shadow-sm"
+                                      title={`Send checked ${group.provider} leads to Email Compose`}
+                                    >
+                                      <Send className="w-3 h-3" />
+                                      <span>Compose</span>
+                                    </button>
+                                  )}
+                                  {onNavigateTab && (
+                                    <>
+                                      <button
+                                        type="button"
+                                        onClick={() => handleTransferToTab('validator', group.emails.filter(isTargetChecked), group.provider)}
+                                        className="px-1.5 py-1 rounded bg-gray-800 hover:bg-emerald-950/70 text-emerald-300 hover:text-white transition text-xs font-semibold border border-gray-700 hover:border-emerald-600/50"
+                                        title={`Send ${group.provider} leads to Email Validator`}
+                                      >
+                                        Validate
+                                      </button>
+                                      <button
+                                        type="button"
+                                        onClick={() => handleTransferToTab('batch-sorter', group.emails.filter(isTargetChecked), group.provider)}
+                                        className="px-1.5 py-1 rounded bg-gray-800 hover:bg-cyan-950/70 text-cyan-300 hover:text-white transition text-xs font-semibold border border-gray-700 hover:border-cyan-600/50"
+                                        title={`Group & split ${group.provider} leads by batch size or delimiter`}
+                                      >
+                                        Group
+                                      </button>
+                                    </>
+                                  )}
                                   <button
                                     type="button"
-                                    onClick={() => handleSendToCompose(group.emails, group.provider)}
-                                    className="flex items-center gap-1 px-2 py-1 rounded bg-blue-600 hover:bg-blue-500 text-white transition text-xs font-bold shadow-sm"
-                                    title={`Send ${group.provider} leads to Email Compose`}
+                                    onClick={() => handleCopyCategory(group)}
+                                    className="p-1.5 rounded bg-gray-800/80 hover:bg-gray-700 text-gray-300 hover:text-white transition text-xs border border-gray-700"
+                                    title={`Copy ${group.provider} targets`}
                                   >
-                                    <Send className="w-3 h-3" />
-                                    <span>Compose</span>
+                                    {isCopied ? (
+                                      <CheckIcon className="w-3.5 h-3.5 text-green-400" />
+                                    ) : (
+                                      <ClipboardIcon className="w-3.5 h-3.5" />
+                                    )}
                                   </button>
-                                )}
-                                {onNavigateTab && (
-                                  <>
-                                    <button
-                                      type="button"
-                                      onClick={() => handleTransferToTab('validator', group.emails, group.provider)}
-                                      className="px-1.5 py-1 rounded bg-gray-800 hover:bg-emerald-950/70 text-emerald-300 hover:text-white transition text-xs font-semibold border border-gray-700 hover:border-emerald-600/50"
-                                      title={`Send ${group.provider} leads to Email Validator`}
+                                  <button
+                                    type="button"
+                                    onClick={() => handleExportCategoryTxt(group)}
+                                    className="p-1.5 rounded bg-gray-800/80 hover:bg-gray-700 text-gray-300 hover:text-white transition text-xs border border-gray-700"
+                                    title={`Download ${group.provider} as TXT`}
+                                  >
+                                    <FolderOpenIcon className="w-3.5 h-3.5 text-blue-400" />
+                                  </button>
+                                </div>
+                              </div>
+
+                              {/* PER-CARD EMAIL SELECT ALL / UNCHECK TOOLBAR */}
+                              <div className="flex items-center justify-between text-[11px] text-gray-400 mb-1.5 px-1">
+                                <span>
+                                  Checked:{' '}
+                                  <strong className="text-blue-300 font-mono">
+                                    {group.emails.filter(isTargetChecked).length.toLocaleString()}
+                                  </strong>{' '}
+                                  / {group.emails.length.toLocaleString()}
+                                </span>
+                                <div className="flex items-center gap-2">
+                                  <button
+                                    type="button"
+                                    onClick={() => handleSelectTargets(group.emails)}
+                                    className="text-blue-300 hover:text-white underline font-medium"
+                                  >
+                                    Select All
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={() => handleUncheckTargets(group.emails)}
+                                    className="text-gray-400 hover:text-rose-300 underline font-medium"
+                                  >
+                                    Uncheck All
+                                  </button>
+                                </div>
+                              </div>
+
+                              {/* SCROLLABLE TARGETS LIST (PREVIEW CAPPED AT 150 FOR SPEED; ALL INCLUDED IN EXPORT) */}
+                              <div className="flex-grow h-40 overflow-y-auto font-mono text-[11px] text-gray-300 bg-gray-950/70 p-2.5 rounded-lg border border-gray-800 custom-scrollbar space-y-1">
+                                {previewEmails.map((item, idx) => {
+                                  const checked = isTargetChecked(item);
+                                  return (
+                                    <label
+                                      key={idx}
+                                      className={`flex items-center gap-2 truncate hover:text-white hover:bg-gray-800/50 px-1 py-0.5 rounded transition cursor-pointer ${!checked ? 'opacity-45 line-through' : ''}`}
+                                      title={item}
                                     >
-                                      Validate
-                                    </button>
-                                    <button
-                                      type="button"
-                                      onClick={() => handleTransferToTab('batch-sorter', group.emails, group.provider)}
-                                      className="px-1.5 py-1 rounded bg-gray-800 hover:bg-cyan-950/70 text-cyan-300 hover:text-white transition text-xs font-semibold border border-gray-700 hover:border-cyan-600/50"
-                                      title={`Group & split ${group.provider} leads by batch size or delimiter`}
-                                    >
-                                      Group
-                                    </button>
-                                  </>
+                                      <input
+                                        type="checkbox"
+                                        checked={checked}
+                                        onChange={() => handleToggleTarget(item)}
+                                        className="rounded border-gray-600 bg-gray-900 text-blue-500 focus:ring-0 w-3 h-3 shrink-0"
+                                      />
+                                      <span className="truncate">{item}</span>
+                                    </label>
+                                  );
+                                })}
+                                {group.emails.length > previewEmails.length && (
+                                  <div className="text-[10px] text-center text-gray-400 italic py-1.5 border-t border-gray-800/80 mt-1 font-sans">
+                                    +{(group.emails.length - previewEmails.length).toLocaleString()} more targets (all checked targets included in Compose / Export / ZIP)
+                                  </div>
                                 )}
-                                <button
-                                  type="button"
-                                  onClick={() => handleCopyCategory(group)}
-                                  className="p-1.5 rounded bg-gray-800/80 hover:bg-gray-700 text-gray-300 hover:text-white transition text-xs border border-gray-700"
-                                  title={`Copy ${group.provider} targets`}
-                                >
-                                  {isCopied ? (
-                                    <CheckIcon className="w-3.5 h-3.5 text-green-400" />
-                                  ) : (
-                                    <ClipboardIcon className="w-3.5 h-3.5" />
-                                  )}
-                                </button>
-                                <button
-                                  type="button"
-                                  onClick={() => handleExportCategoryTxt(group)}
-                                  className="p-1.5 rounded bg-gray-800/80 hover:bg-gray-700 text-gray-300 hover:text-white transition text-xs border border-gray-700"
-                                  title={`Download ${group.provider} as TXT`}
-                                >
-                                  <FolderOpenIcon className="w-3.5 h-3.5 text-blue-400" />
-                                </button>
                               </div>
                             </div>
-
-                            {/* SCROLLABLE TARGETS LIST (PREVIEW CAPPED AT 150 FOR SPEED; ALL INCLUDED IN EXPORT) */}
-                            <div className="flex-grow h-40 overflow-y-auto font-mono text-[11px] text-gray-300 bg-gray-950/70 p-2.5 rounded-lg border border-gray-800 custom-scrollbar space-y-1">
-                              {previewEmails.map((item, idx) => (
-                                <div
-                                  key={idx}
-                                  className="truncate hover:text-white hover:bg-gray-800/50 px-1 py-0.5 rounded transition select-all"
-                                  title={item}
-                                >
-                                  {item}
-                                </div>
-                              ))}
-                              {group.emails.length > previewEmails.length && (
-                                <div className="text-[10px] text-center text-gray-400 italic py-1.5 border-t border-gray-800/80 mt-1 font-sans">
-                                  +{(group.emails.length - previewEmails.length).toLocaleString()} more targets (all included in Copy / Download / ZIP)
-                                </div>
-                              )}
-                            </div>
-                          </div>
-                        );
-                      })}
-                    </div>
+                          );
+                        })}
+                      </div>
                     {filteredResults.length > visibleCategoryCards && (
                       <div className="p-3 bg-gray-900/80 border border-gray-800 rounded-xl flex items-center justify-between gap-3 flex-wrap">
                         <span className="text-xs text-gray-400">

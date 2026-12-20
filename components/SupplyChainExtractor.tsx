@@ -27,13 +27,14 @@ import { useActiveWakeLock } from '../hooks/useWakeLock';
 import { CloudDbActionBar } from './CloudDbActionBar';
 import type { UserProfile } from '../services/serverApiClient';
 import type { ExtractedEmail } from '../types';
+import { Send } from 'lucide-react';
 
 interface SupplyChainExtractorProps {
   showToast: (msg: string) => void;
   currentUser?: UserProfile | null;
   onOpenAuth?: () => void;
   onNavigateToServerJobs?: () => void;
-  onSendToEmailSender?: (leads: ExtractedEmail[]) => void;
+  onSendToEmailSender?: (leads: ExtractedEmail[], meta?: { label?: string; sourceTool?: string }) => void;
 }
 
 const SupplyChainExtractor: React.FC<SupplyChainExtractorProps> = ({ 
@@ -67,6 +68,30 @@ const SupplyChainExtractor: React.FC<SupplyChainExtractorProps> = ({
 
   const batchFileRef = useRef<HTMLInputElement>(null);
   const stopBatchRef = useRef<boolean>(false);
+  const [excludedSingleKeys, setExcludedSingleKeys] = useState<Set<string>>(new Set());
+  const [excludedBatchKeys, setExcludedBatchKeys] = useState<Set<string>>(new Set());
+
+  const getSupplyKey = (c: SupplyChainContact, idx: number) =>
+    `${c.companyName}|${c.ceoEmail || ''}|${idx}`;
+
+  const buildLeadsFromContacts = (items: SupplyChainContact[]): ExtractedEmail[] =>
+    items
+      .filter(c => c.ceoEmail && c.ceoEmail.includes('@'))
+      .map(c => {
+        const domain = c.ceoEmail!.split('@')[1] || '';
+        return {
+          email: c.ceoEmail!.trim(),
+          domain,
+          sourceUrl: c.websiteUrl || c.sourceUrl || (domain ? `https://${domain}` : ''),
+          companyName: c.companyName,
+          fullName: c.ceoName && c.ceoName !== 'Not Found' ? c.ceoName : undefined,
+          role: c.role,
+          country: c.country || 'N/A',
+          isValid: true,
+          sourceTool: 'Supply Chain Finder',
+          feedGroup: c.type || 'Executive Lead',
+        };
+      });
 
   const handlePasteFromClipboard = async () => {
     try {
@@ -913,10 +938,75 @@ const SupplyChainExtractor: React.FC<SupplyChainExtractorProps> = ({
       <div className="flex-grow bg-gray-800/30 backdrop-blur-sm border border-gray-700 rounded-xl overflow-hidden flex flex-col shadow-xl">
         {/* SINGLE SEARCH RESULT TABLE */}
         {activeSubTab === 'single' && (
+          <div className="flex flex-col">
+            {results.filter(c => !c.distributesFor).length > 0 && (
+              <div className="flex flex-wrap items-center justify-between gap-2 px-6 py-3 bg-gray-900/50 border-b border-gray-700 text-xs">
+                {(() => {
+                  const baseSingle = results.filter(c => !c.distributesFor);
+                  const checkedSingle = baseSingle.filter((c, i) => !excludedSingleKeys.has(getSupplyKey(c, i)));
+                  const checkedWithEmail = checkedSingle.filter(c => c.ceoEmail && c.ceoEmail.includes('@'));
+                  return (
+                    <>
+                      <span className="text-gray-300">
+                        Checked: <strong className="text-purple-300 font-mono">{checkedSingle.length}</strong> / {baseSingle.length} ({checkedWithEmail.length} emails)
+                      </span>
+                      <div className="flex items-center gap-2 flex-wrap">
+                        <button
+                          type="button"
+                          onClick={() => setExcludedSingleKeys(new Set())}
+                          className="px-2 py-1 rounded bg-purple-900/40 hover:bg-purple-800 text-purple-300 border border-purple-700/50 text-[11px] font-semibold transition"
+                        >
+                          Select All
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setExcludedSingleKeys(new Set(baseSingle.map((c, i) => getSupplyKey(c, i))))}
+                          className="px-2 py-1 rounded bg-gray-800 hover:bg-gray-700 text-gray-400 hover:text-white border border-gray-700 text-[11px] font-semibold transition"
+                        >
+                          Uncheck All
+                        </button>
+                        {onSendToEmailSender && (
+                          <button
+                            type="button"
+                            disabled={checkedWithEmail.length === 0}
+                            onClick={() => {
+                              const leads = buildLeadsFromContacts(checkedWithEmail);
+                              if (leads.length === 0) {
+                                showToast('No checked contacts have email addresses.');
+                                return;
+                              }
+                              onSendToEmailSender(leads, {
+                                label: `Supply Chain (${leads.length})`,
+                                sourceTool: 'Supply Chain Finder',
+                              });
+                            }}
+                            className="px-3 py-1 rounded bg-blue-600 hover:bg-blue-500 disabled:opacity-40 text-white text-[11px] font-bold flex items-center gap-1 transition"
+                          >
+                            <Send className="w-3 h-3" /> Send Checked ({checkedWithEmail.length})
+                          </button>
+                        )}
+                      </div>
+                    </>
+                  );
+                })()}
+              </div>
+            )}
           <div className="overflow-x-auto">
             <table className="w-full text-left">
               <thead>
                 <tr className="bg-gray-900/50 border-b border-gray-700">
+                  <th className="px-3 py-4 w-10">
+                    <input
+                      type="checkbox"
+                      checked={results.filter(c => !c.distributesFor).length > 0 && results.filter(c => !c.distributesFor).every((c, i) => !excludedSingleKeys.has(getSupplyKey(c, i)))}
+                      onChange={() => {
+                        const baseSingle = results.filter(c => !c.distributesFor);
+                        const allChecked = baseSingle.every((c, i) => !excludedSingleKeys.has(getSupplyKey(c, i)));
+                        setExcludedSingleKeys(allChecked ? new Set(baseSingle.map((c, i) => getSupplyKey(c, i))) : new Set());
+                      }}
+                      className="rounded border-gray-600 bg-gray-900 text-purple-500 focus:ring-0 w-3.5 h-3.5 cursor-pointer"
+                    />
+                  </th>
                   <th className="px-6 py-4 text-xs font-bold text-gray-400 uppercase tracking-wider">Entity Details</th>
                   <th className="px-6 py-4 text-xs font-bold text-gray-400 uppercase tracking-wider">CEO / Lead</th>
                   <th className="px-6 py-4 text-xs font-bold text-gray-400 uppercase tracking-wider flex items-center gap-1">
@@ -930,7 +1020,7 @@ const SupplyChainExtractor: React.FC<SupplyChainExtractorProps> = ({
               <tbody className="divide-y divide-gray-700/50">
                 {results.length === 0 && !loading ? (
                   <tr>
-                    <td colSpan={5} className="px-6 py-20 text-center text-gray-500 italic">
+                    <td colSpan={6} className="px-6 py-20 text-center text-gray-500 italic">
                       <div className="flex flex-col items-center gap-3">
                         <MagnifyingGlassIcon className="w-12 h-12 text-gray-700" />
                         <span>Enter a company or domain above to begin global deep-dive CEO research.</span>
@@ -938,9 +1028,27 @@ const SupplyChainExtractor: React.FC<SupplyChainExtractorProps> = ({
                     </td>
                   </tr>
                 ) : (
-                  results.filter(c => !c.distributesFor).map((contact, idx) => (
+                  results.filter(c => !c.distributesFor).map((contact, idx) => {
+                    const rowKey = getSupplyKey(contact, idx);
+                    const isChecked = !excludedSingleKeys.has(rowKey);
+                    return (
                     <React.Fragment key={idx}>
-                      <tr className="hover:bg-gray-700/20 transition-colors">
+                      <tr className={`hover:bg-gray-700/20 transition-colors ${!isChecked ? 'opacity-50' : ''}`}>
+                        <td className="px-3 py-4 align-top">
+                          <input
+                            type="checkbox"
+                            checked={isChecked}
+                            onChange={() => {
+                              setExcludedSingleKeys(prev => {
+                                const next = new Set(prev);
+                                if (next.has(rowKey)) next.delete(rowKey);
+                                else next.add(rowKey);
+                                return next;
+                              });
+                            }}
+                            className="rounded border-gray-600 bg-gray-900 text-purple-500 focus:ring-0 w-3.5 h-3.5 cursor-pointer mt-1"
+                          />
+                        </td>
                         <td className="px-6 py-4">
                           <div className="flex flex-col">
                             <div className="flex items-center gap-2">
@@ -1070,7 +1178,7 @@ const SupplyChainExtractor: React.FC<SupplyChainExtractorProps> = ({
                       </tr>
                       {expandedManufacturers.has(contact.companyName) && distributorsMap[contact.companyName] && (
                         <tr className="bg-purple-900/10 border-l-4 border-purple-500/50 transition-all">
-                          <td colSpan={5} className="px-8 py-4">
+                          <td colSpan={6} className="px-8 py-4">
                             <div className="bg-gray-900/50 rounded-lg border border-purple-500/20 overflow-hidden shadow-inner">
                               <table className="w-full text-left text-xs">
                                 <thead>
@@ -1159,35 +1267,88 @@ const SupplyChainExtractor: React.FC<SupplyChainExtractorProps> = ({
                         </tr>
                       )}
                     </React.Fragment>
-                  ))
+                    );
+                  })
                 )}
               </tbody>
             </table>
+          </div>
           </div>
         )}
 
         {/* BATCH RESULTS TABLE */}
         {activeSubTab === 'batch' && (
           <div className="flex flex-col">
-            <div className="flex items-center justify-between px-6 py-4 bg-gray-900/40 border-b border-gray-700">
+            <div className="flex flex-wrap items-center justify-between gap-2 px-6 py-4 bg-gray-900/40 border-b border-gray-700">
               <span className="text-sm font-bold text-gray-200">
                 Processed Entries Directory ({batchResults.length})
               </span>
-              
-              <button 
-                onClick={exportToCsv}
-                disabled={batchResults.length === 0}
-                className="bg-green-600 hover:bg-green-700 hover:scale-[1.02] disabled:hover:scale-100 disabled:opacity-40 text-white font-bold py-1.5 px-4 rounded text-xs transition-all flex items-center gap-1.5"
-              >
-                <DocumentArrowUpIcon className="w-3.5 h-3.5 rotate-180" />
-                Export to CSV
-              </button>
+
+              <div className="flex items-center gap-2 flex-wrap">
+                {batchResults.length > 0 && (
+                  <>
+                    <button
+                      type="button"
+                      onClick={() => setExcludedBatchKeys(new Set())}
+                      className="px-2.5 py-1 rounded bg-purple-900/40 hover:bg-purple-800 text-purple-300 border border-purple-700/50 text-xs font-semibold transition"
+                    >
+                      Select All
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setExcludedBatchKeys(new Set(batchResults.map((c, i) => getSupplyKey(c, i))))}
+                      className="px-2.5 py-1 rounded bg-gray-800 hover:bg-gray-700 text-gray-400 hover:text-white border border-gray-700 text-xs font-semibold transition"
+                    >
+                      Uncheck All
+                    </button>
+                  </>
+                )}
+                {onSendToEmailSender && (() => {
+                  const checkedBatchEmails = batchResults.filter((c, i) => !excludedBatchKeys.has(getSupplyKey(c, i)) && c.ceoEmail && c.ceoEmail.includes('@'));
+                  return (
+                    <button
+                      type="button"
+                      disabled={checkedBatchEmails.length === 0}
+                      onClick={() => {
+                        const leads = buildLeadsFromContacts(checkedBatchEmails);
+                        onSendToEmailSender(leads, {
+                          label: `Supply Chain Batch (${leads.length})`,
+                          sourceTool: 'Supply Chain Finder',
+                        });
+                      }}
+                      className="bg-blue-600 hover:bg-blue-500 disabled:opacity-40 text-white font-bold py-1.5 px-3.5 rounded text-xs transition-all flex items-center gap-1.5"
+                    >
+                      <Send className="w-3.5 h-3.5" />
+                      Send Checked ({checkedBatchEmails.length})
+                    </button>
+                  );
+                })()}
+                <button 
+                  onClick={exportToCsv}
+                  disabled={batchResults.length === 0}
+                  className="bg-green-600 hover:bg-green-700 hover:scale-[1.02] disabled:hover:scale-100 disabled:opacity-40 text-white font-bold py-1.5 px-4 rounded text-xs transition-all flex items-center gap-1.5"
+                >
+                  <DocumentArrowUpIcon className="w-3.5 h-3.5 rotate-180" />
+                  Export to CSV
+                </button>
+              </div>
             </div>
 
             <div className="overflow-x-auto">
               <table className="w-full text-left">
                 <thead>
                   <tr className="bg-gray-900/20 border-b border-gray-700">
+                    <th className="px-3 py-3 w-10">
+                      <input
+                        type="checkbox"
+                        checked={batchResults.length > 0 && batchResults.every((c, i) => !excludedBatchKeys.has(getSupplyKey(c, i)))}
+                        onChange={() => {
+                          const allChecked = batchResults.every((c, i) => !excludedBatchKeys.has(getSupplyKey(c, i)));
+                          setExcludedBatchKeys(allChecked ? new Set(batchResults.map((c, i) => getSupplyKey(c, i))) : new Set());
+                        }}
+                        className="rounded border-gray-600 bg-gray-900 text-purple-500 focus:ring-0 w-3.5 h-3.5 cursor-pointer"
+                      />
+                    </th>
                     <th className="px-6 py-3 text-xs font-bold text-gray-400 uppercase tracking-wider">Company Details</th>
                     <th className="px-6 py-3 text-xs font-bold text-gray-400 uppercase tracking-wider">Top Executive / Lead</th>
                     <th className="px-6 py-3 text-xs font-bold text-gray-400 uppercase tracking-wider">Contact Email</th>
@@ -1198,7 +1359,7 @@ const SupplyChainExtractor: React.FC<SupplyChainExtractorProps> = ({
                 <tbody className="divide-y divide-gray-750">
                   {batchResults.length === 0 ? (
                     <tr>
-                      <td colSpan={5} className="px-6 py-20 text-center text-gray-500 italic">
+                      <td colSpan={6} className="px-6 py-20 text-center text-gray-500 italic">
                         <div className="flex flex-col items-center gap-3">
                           <DocumentArrowUpIcon className="w-12 h-12 text-gray-700" />
                           <span>No bulk results analyzed yet. Paste lines or upload a spreadsheet above, then click 'Start Batch Scan'.</span>
@@ -1206,8 +1367,26 @@ const SupplyChainExtractor: React.FC<SupplyChainExtractorProps> = ({
                       </td>
                     </tr>
                   ) : (
-                    batchResults.map((contact, idx) => (
-                      <tr key={idx} className="hover:bg-gray-750/30 transition-colors">
+                    batchResults.map((contact, idx) => {
+                      const rowKey = getSupplyKey(contact, idx);
+                      const isChecked = !excludedBatchKeys.has(rowKey);
+                      return (
+                      <tr key={idx} className={`hover:bg-gray-750/30 transition-colors ${!isChecked ? 'opacity-50' : ''}`}>
+                        <td className="px-3 py-4 align-top">
+                          <input
+                            type="checkbox"
+                            checked={isChecked}
+                            onChange={() => {
+                              setExcludedBatchKeys(prev => {
+                                const next = new Set(prev);
+                                if (next.has(rowKey)) next.delete(rowKey);
+                                else next.add(rowKey);
+                                return next;
+                              });
+                            }}
+                            className="rounded border-gray-600 bg-gray-900 text-purple-500 focus:ring-0 w-3.5 h-3.5 cursor-pointer mt-1"
+                          />
+                        </td>
                         <td className="px-6 py-4">
                           <div className="flex flex-col">
                             <span className="text-white font-semibold text-sm">{contact.companyName}</span>
@@ -1306,7 +1485,8 @@ const SupplyChainExtractor: React.FC<SupplyChainExtractorProps> = ({
                           )}
                         </td>
                       </tr>
-                    ))
+                      );
+                    })
                   )}
                 </tbody>
               </table>

@@ -1,5 +1,5 @@
 import React, { useState, useCallback, useRef, useEffect, useMemo } from 'react';
-import type { ExtractedEmail } from './types';
+import type { ExtractedEmail, TransferredLeadBatch } from './types';
 import CountrySelector from './components/CountrySelector';
 import ResultsDisplay from './components/ResultsDisplay';
 import EmailSorter from './components/EmailSorter';
@@ -305,6 +305,7 @@ const App: React.FC = () => {
   const mainFolderInputRef = useRef<HTMLInputElement>(null);
   const pasteModalFolderInputRef = useRef<HTMLInputElement>(null);
   const [senderInitialLeads, setSenderInitialLeads] = useState<ExtractedEmail[]>([]);
+  const [transferredBatches, setTransferredBatches] = useState<TransferredLeadBatch[]>([]);
 
   const handleFolderExtract = useCallback(async (event: React.ChangeEvent<HTMLInputElement>) => {
     const files = event.target.files;
@@ -350,17 +351,91 @@ const App: React.FC = () => {
     }
   }, [country, results, avoidDuplicateCompanies, showToast]);
 
-  const handleTransferToEmailSender = useCallback((leads?: ExtractedEmail[]) => {
+  const handleTransferToEmailSender = useCallback((
+    leads?: ExtractedEmail[],
+    meta?: { label?: string; sourceTool?: string; replace?: boolean }
+  ) => {
     const candidateLeads = leads && leads.length > 0 ? leads : results;
-    const cleanLeads = candidateLeads.filter(r => r.isValid !== false && r.email && r.email.includes('@'));
+    const inferredSourceTool =
+      meta?.sourceTool ||
+      candidateLeads.find(l => l.sourceTool)?.sourceTool ||
+      candidateLeads.find(l => l.source)?.source ||
+      (leads && leads.length > 0 ? 'Workspace Feed' : 'Lead Extractor');
+
+    const seenInBatch = new Set<string>();
+    const cleanLeads: ExtractedEmail[] = [];
+    for (const r of candidateLeads) {
+      if (r.isValid === false || !r.email || !r.email.includes('@')) continue;
+      const emailLower = r.email.trim().toLowerCase();
+      if (seenInBatch.has(emailLower)) continue;
+      seenInBatch.add(emailLower);
+      cleanLeads.push({
+        ...r,
+        email: emailLower,
+        sourceTool: r.sourceTool || inferredSourceTool,
+        feedGroup:
+          r.feedGroup ||
+          r.mxProvider ||
+          (r.country && r.country !== 'N/A' ? r.country : undefined) ||
+          r.role ||
+          meta?.label ||
+          inferredSourceTool
+      });
+    }
+
     if (cleanLeads.length === 0) {
       showToast('No valid clean emails available to transfer.');
       return;
     }
-    setSenderInitialLeads(cleanLeads);
+
+    const batchLabel =
+      meta?.label ||
+      `${inferredSourceTool} (${cleanLeads.length.toLocaleString()} leads)`;
+
+    const newBatch: TransferredLeadBatch = {
+      id: `tbatch_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
+      label: batchLabel,
+      sourceTool: inferredSourceTool,
+      createdAt: new Date().toISOString(),
+      leads: cleanLeads
+    };
+
+    setTransferredBatches(prev => {
+      const next = meta?.replace ? [newBatch] : [newBatch, ...prev];
+      const mergedMap = new Map<string, ExtractedEmail>();
+      next.forEach(b => {
+        b.leads.forEach(l => {
+          const key = l.email.toLowerCase();
+          if (!mergedMap.has(key)) mergedMap.set(key, l);
+        });
+      });
+      setSenderInitialLeads(Array.from(mergedMap.values()));
+      return next;
+    });
+
     setActiveTab('email-sender');
-    showToast(`Transferred ${cleanLeads.length} clean leads to Email Sender queue!`);
+    showToast(`Transferred ${cleanLeads.length.toLocaleString()} organized leads from ${inferredSourceTool} to SMTP Sending!`);
   }, [results, showToast]);
+
+  const handleRemoveTransferredBatch = useCallback((batchId: string) => {
+    setTransferredBatches(prev => {
+      const next = prev.filter(b => b.id !== batchId);
+      const mergedMap = new Map<string, ExtractedEmail>();
+      next.forEach(b => {
+        b.leads.forEach(l => {
+          const key = l.email.toLowerCase();
+          if (!mergedMap.has(key)) mergedMap.set(key, l);
+        });
+      });
+      setSenderInitialLeads(Array.from(mergedMap.values()));
+      return next;
+    });
+  }, []);
+
+  const handleClearTransferredBatches = useCallback(() => {
+    setTransferredBatches([]);
+    setSenderInitialLeads([]);
+  }, []);
 
   const handleDorkDirectSearch = useCallback(async () => {
     if (isLoading || isCrawlerRunning) return;
@@ -1750,6 +1825,7 @@ const App: React.FC = () => {
                 <BatchSorterExporter
                   showToast={showToast}
                   initialEmails={batchSorterInitialEmails}
+                  onSendToEmailSender={handleTransferToEmailSender}
                 />
               </div>
 
@@ -1779,6 +1855,9 @@ const App: React.FC = () => {
                 <EmailSender 
                   showToast={showToast} 
                   extractedLeads={senderInitialLeads.length > 0 ? senderInitialLeads : results}
+                  transferredBatches={transferredBatches}
+                  onRemoveTransferredBatch={handleRemoveTransferredBatch}
+                  onClearTransferredBatches={handleClearTransferredBatches}
                   currentUser={currentUser}
                   onOpenAuth={() => setIsAuthModalOpen(true)}
                   onNavigateToServerJobs={() => setActiveTab('server-jobs')}

@@ -8,10 +8,13 @@ import {
   Eye as EyeIcon,
   FolderOpen as FolderOpenIcon,
   Search as MagnifyingGlassIcon,
+  Send,
   Square as StopIcon,
   Trash2 as TrashIcon,
   X as XMarkIcon
 } from 'lucide-react';
+import type { ExtractedEmail } from '../types';
+import { extractNormalizedEmailsFromText } from '../services/emailSanitizer';
 import { CloudFileHubBar } from './CloudFileHubBar';
 import { clearServerDatabase, type CloudFileRecord } from '../services/cloudFilesClient';
 import { extractEmailsFromFile } from '../services/fileService';
@@ -74,6 +77,7 @@ interface BatchSortJobSummary {
 interface BatchSorterExporterProps {
   showToast: (msg: string) => void;
   initialEmails?: string[];
+  onSendToEmailSender?: (leads: ExtractedEmail[], meta?: { label?: string; sourceTool?: string }) => void;
 }
 
 const DELIMITER_PRESETS: { label: string; symbol: string; hint: string }[] = [
@@ -112,7 +116,8 @@ function unescapePreviewDelimiter(raw: string): string {
 
 export const BatchSorterExporter: React.FC<BatchSorterExporterProps> = ({
   showToast,
-  initialEmails = []
+  initialEmails = [],
+  onSendToEmailSender
 }) => {
   const [inputText, setInputText] = useState('');
   const [largeFileMode, setLargeFileMode] = useState(false);
@@ -144,6 +149,8 @@ export const BatchSorterExporter: React.FC<BatchSorterExporterProps> = ({
   const [page, setPage] = useState(1);
   const [batchSearch, setBatchSearch] = useState('');
   const [zipClearedNotice, setZipClearedNotice] = useState(false);
+  const [excludedBatchIndices, setExcludedBatchIndices] = useState<Set<number>>(new Set());
+  const [isSendingToSender, setIsSendingToSender] = useState(false);
 
   // Range ZIP export
   const [zipRangeStart, setZipRangeStart] = useState<string>('1');
@@ -159,6 +166,10 @@ export const BatchSorterExporter: React.FC<BatchSorterExporterProps> = ({
   const [downloadingKey, setDownloadingKey] = useState<string | null>(null);
 
   const lastAppliedInitialEmailsRef = useRef<string[] | null>(null);
+
+  useEffect(() => {
+    setExcludedBatchIndices(new Set());
+  }, [job?.id]);
 
   // Populate initial emails whenever routed from another sorter/validator tab
   useEffect(() => {
@@ -467,6 +478,87 @@ export const BatchSorterExporter: React.FC<BatchSorterExporterProps> = ({
       });
     } catch (err: any) {
       showToast(err?.message || 'Could not load batch preview.');
+    }
+  };
+
+  const isBatchChecked = (idx: number) => !excludedBatchIndices.has(idx);
+
+  const handleToggleBatch = (idx: number) => {
+    setExcludedBatchIndices(prev => {
+      const next = new Set(prev);
+      if (next.has(idx)) next.delete(idx);
+      else next.add(idx);
+      return next;
+    });
+  };
+
+  const handleSelectAllPageBatches = () => {
+    setExcludedBatchIndices(prev => {
+      const next = new Set(prev);
+      for (const b of batches) next.delete(b.index);
+      return next;
+    });
+  };
+
+  const handleUncheckAllPageBatches = () => {
+    setExcludedBatchIndices(prev => {
+      const next = new Set(prev);
+      for (const b of batches) next.add(b.index);
+      return next;
+    });
+  };
+
+  const checkedPageBatches = batches.filter(b => !excludedBatchIndices.has(b.index));
+  const allPageBatchesChecked =
+    batches.length > 0 && checkedPageBatches.length === batches.length;
+
+  const handleSendBatchesToSender = async (targetBatches: BatchMeta[], customLabel?: string) => {
+    if (!job || !onSendToEmailSender || isSendingToSender) return;
+    if (targetBatches.length === 0) {
+      showToast('Select at least one batch group to send.');
+      return;
+    }
+    setIsSendingToSender(true);
+    try {
+      const allLeads: ExtractedEmail[] = [];
+      const seen = new Set<string>();
+      for (const b of targetBatches) {
+        const res = await fetch(`/api/batch-sort/${encodeURIComponent(job.id)}/file/${b.index}`);
+        if (!res.ok) continue;
+        const text = await res.text();
+        const extracted = extractNormalizedEmailsFromText(text).emails;
+        const feedGroup = b.groupLabel && b.groupLabel !== 'All' && b.groupLabel !== 'Batch'
+          ? b.groupLabel
+          : b.filename;
+        for (const email of extracted) {
+          const lower = email.toLowerCase();
+          if (seen.has(lower)) continue;
+          seen.add(lower);
+          const domain = lower.includes('@') ? lower.split('@')[1] : '';
+          allLeads.push({
+            email: lower,
+            domain,
+            sourceUrl: domain ? `https://${domain}` : '',
+            companyName: domain ? domain.split('.')[0].toUpperCase() : 'Company Contact',
+            country: 'N/A',
+            isValid: true,
+            sourceTool: 'Batch Sorter',
+            feedGroup,
+          });
+        }
+      }
+      if (allLeads.length === 0) {
+        showToast('No emails found in selected batch files.');
+        return;
+      }
+      onSendToEmailSender(allLeads, {
+        label: customLabel || `Batch Sorter (${targetBatches.length} group${targetBatches.length === 1 ? '' : 's'})`,
+        sourceTool: 'Batch Sorter',
+      });
+    } catch (err: any) {
+      showToast(err?.message || 'Failed to read selected batch files.');
+    } finally {
+      setIsSendingToSender(false);
     }
   };
 
@@ -903,6 +995,21 @@ export const BatchSorterExporter: React.FC<BatchSorterExporterProps> = ({
               </div>
 
               <div className="flex flex-wrap items-center gap-2">
+                {job && batches.length > 0 && !zipClearedNotice && !isRunning && onSendToEmailSender && (
+                  <button
+                    type="button"
+                    disabled={checkedPageBatches.length === 0 || isSendingToSender}
+                    onClick={() => void handleSendBatchesToSender(checkedPageBatches)}
+                    className="flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-blue-600 hover:bg-blue-500 disabled:opacity-50 text-white text-xs font-bold shadow-lg shadow-blue-950/50 transition"
+                    title="Transfer checked sorted groups to SMTP Email Sender"
+                  >
+                    <Send className={`w-3.5 h-3.5 ${isSendingToSender ? 'animate-pulse' : ''}`} />
+                    {isSendingToSender
+                      ? 'Preparing Batches...'
+                      : `Send Checked to SMTP (${checkedPageBatches.length})`}
+                  </button>
+                )}
+
                 {job && job.totalBatches > 0 && !zipClearedNotice && !isRunning && (
                   <button
                     type="button"
@@ -1063,65 +1170,119 @@ export const BatchSorterExporter: React.FC<BatchSorterExporterProps> = ({
                   No matching batch groups found.
                 </div>
               ) : (
-                <div className="overflow-x-auto border border-slate-800 rounded-xl bg-slate-950/60">
-                  <table className="w-full text-left border-collapse text-xs">
-                    <thead>
-                      <tr className="border-b border-slate-800 bg-slate-900/90 text-[11px] uppercase tracking-wider text-slate-400">
-                        <th className="py-2.5 px-3">#</th>
-                        <th className="py-2.5 px-3">Batch File</th>
-                        <th className="py-2.5 px-3">Email Range</th>
-                        <th className="py-2.5 px-3 text-right">Emails</th>
-                        <th className="py-2.5 px-3 text-right">File Size</th>
-                        <th className="py-2.5 px-3 text-right">Actions</th>
-                      </tr>
-                    </thead>
-                    <tbody className="divide-y divide-slate-800/70">
-                      {batches.map((b) => (
-                        <tr key={b.index} className="hover:bg-slate-900/60 transition">
-                          <td className="py-2 px-3 font-mono text-slate-400">{b.index}</td>
-                          <td className="py-2 px-3">
-                            <div className="font-mono font-semibold text-white truncate max-w-[200px]" title={b.filename}>
-                              {b.filename}
-                            </div>
-                            {b.groupLabel && b.groupLabel !== 'Batch' && b.groupLabel !== 'All' && (
-                              <div className="text-[10px] text-cyan-300 font-medium">{b.groupLabel}</div>
-                            )}
-                          </td>
-                          <td className="py-2 px-3 font-mono text-[11px] text-slate-400">
-                            <div className="truncate max-w-[200px]" title={`${b.firstEmail} → ${b.lastEmail}`}>
-                              {b.firstEmail} {b.lastEmail && b.lastEmail !== b.firstEmail ? `→ ${b.lastEmail}` : ''}
-                            </div>
-                          </td>
-                          <td className="py-2 px-3 text-right font-mono font-semibold text-emerald-300">
-                            {b.count.toLocaleString()}
-                          </td>
-                          <td className="py-2 px-3 text-right font-mono font-semibold text-slate-200 whitespace-nowrap">
-                            {b.sizeFormatted}
-                          </td>
-                          <td className="py-2 px-3 text-right whitespace-nowrap">
-                            <div className="inline-flex items-center gap-1.5">
-                              <button
-                                type="button"
-                                onClick={() => handleOpenPreview(b)}
-                                className="px-2 py-1 rounded bg-slate-800 hover:bg-slate-700 text-slate-200 text-[11px] font-medium inline-flex items-center gap-1 transition"
-                              >
-                                <EyeIcon className="w-3.5 h-3.5" /> Preview
-                              </button>
-                              <button
-                                type="button"
-                                disabled={!!downloadingKey || isRunning}
-                                onClick={() => handleDownloadSingleBatch(b)}
-                                className="px-2 py-1 rounded bg-cyan-600/25 hover:bg-cyan-600/40 disabled:opacity-50 text-cyan-200 border border-cyan-500/40 text-[11px] font-semibold inline-flex items-center gap-1 transition"
-                              >
-                                <ArrowDownTrayIcon className="w-3.5 h-3.5" />
-                                {downloadingKey === `file_${b.index}` ? 'Saving...' : 'Download'}
-                              </button>
-                            </div>
-                          </td>
+                <div className="space-y-2">
+                  <div className="flex flex-wrap items-center justify-between gap-2 px-3 py-1.5 rounded-lg bg-slate-900/80 border border-slate-800 text-xs">
+                    <span className="text-slate-300">
+                      Checked on page: <strong className="text-blue-300 font-mono">{checkedPageBatches.length}</strong> / {batches.length}
+                    </span>
+                    <div className="flex items-center gap-1.5">
+                      <button
+                        type="button"
+                        onClick={handleSelectAllPageBatches}
+                        className="px-2 py-0.5 rounded bg-blue-900/40 hover:bg-blue-800 text-blue-300 border border-blue-700/50 text-[11px] font-semibold transition"
+                      >
+                        Select All
+                      </button>
+                      <button
+                        type="button"
+                        onClick={handleUncheckAllPageBatches}
+                        className="px-2 py-0.5 rounded bg-slate-800 hover:bg-slate-700 text-slate-400 hover:text-white border border-slate-700 text-[11px] font-semibold transition"
+                      >
+                        Uncheck All
+                      </button>
+                    </div>
+                  </div>
+                  <div className="overflow-x-auto border border-slate-800 rounded-xl bg-slate-950/60">
+                    <table className="w-full text-left border-collapse text-xs">
+                      <thead>
+                        <tr className="border-b border-slate-800 bg-slate-900/90 text-[11px] uppercase tracking-wider text-slate-400">
+                          <th className="py-2.5 px-2.5 w-9">
+                            <input
+                              type="checkbox"
+                              checked={allPageBatchesChecked}
+                              onChange={() => (allPageBatchesChecked ? handleUncheckAllPageBatches() : handleSelectAllPageBatches())}
+                              title={allPageBatchesChecked ? 'Uncheck all shown batches' : 'Select all shown batches'}
+                              className="rounded border-slate-600 bg-slate-900 text-blue-500 focus:ring-0 w-3.5 h-3.5 cursor-pointer"
+                            />
+                          </th>
+                          <th className="py-2.5 px-3">#</th>
+                          <th className="py-2.5 px-3">Batch File</th>
+                          <th className="py-2.5 px-3">Email Range</th>
+                          <th className="py-2.5 px-3 text-right">Emails</th>
+                          <th className="py-2.5 px-3 text-right">File Size</th>
+                          <th className="py-2.5 px-3 text-right">Actions</th>
                         </tr>
-                      ))}
-                    </tbody>
-                  </table>
+                      </thead>
+                      <tbody className="divide-y divide-slate-800/70">
+                        {batches.map((b) => {
+                          const checked = isBatchChecked(b.index);
+                          return (
+                          <tr key={b.index} className={`hover:bg-slate-900/60 transition ${!checked ? 'opacity-50' : ''}`}>
+                            <td className="py-2 px-2.5 w-9">
+                              <input
+                                type="checkbox"
+                                checked={checked}
+                                onChange={() => handleToggleBatch(b.index)}
+                                className="rounded border-slate-600 bg-slate-900 text-blue-500 focus:ring-0 w-3.5 h-3.5 cursor-pointer"
+                              />
+                            </td>
+                            <td className="py-2 px-3 font-mono text-slate-400">{b.index}</td>
+                            <td className="py-2 px-3">
+                              <div className="font-mono font-semibold text-white truncate max-w-[200px]" title={b.filename}>
+                                {b.filename}
+                              </div>
+                              {b.groupLabel && b.groupLabel !== 'Batch' && b.groupLabel !== 'All' && (
+                                <div className="text-[10px] text-cyan-300 font-medium">{b.groupLabel}</div>
+                              )}
+                            </td>
+                            <td className="py-2 px-3 font-mono text-[11px] text-slate-400">
+                              <div className="truncate max-w-[200px]" title={`${b.firstEmail} → ${b.lastEmail}`}>
+                                {b.firstEmail} {b.lastEmail && b.lastEmail !== b.firstEmail ? `→ ${b.lastEmail}` : ''}
+                              </div>
+                            </td>
+                            <td className="py-2 px-3 text-right font-mono font-semibold text-emerald-300">
+                              {b.count.toLocaleString()}
+                            </td>
+                            <td className="py-2 px-3 text-right font-mono font-semibold text-slate-200 whitespace-nowrap">
+                              {b.sizeFormatted}
+                            </td>
+                            <td className="py-2 px-3 text-right whitespace-nowrap">
+                              <div className="inline-flex items-center gap-1.5">
+                                {onSendToEmailSender && (
+                                  <button
+                                    type="button"
+                                    disabled={isRunning || isSendingToSender}
+                                    onClick={() => void handleSendBatchesToSender([b], `Batch: ${b.groupLabel && b.groupLabel !== 'All' ? b.groupLabel : b.filename}`)}
+                                    className="px-2 py-1 rounded bg-blue-900/50 hover:bg-blue-600 disabled:opacity-40 text-blue-300 hover:text-white border border-blue-700/50 text-[11px] font-semibold inline-flex items-center gap-1 transition"
+                                    title="Send this sorted batch to SMTP Email Sender"
+                                  >
+                                    <Send className="w-3 h-3" /> Send
+                                  </button>
+                                )}
+                                <button
+                                  type="button"
+                                  onClick={() => handleOpenPreview(b)}
+                                  className="px-2 py-1 rounded bg-slate-800 hover:bg-slate-700 text-slate-200 text-[11px] font-medium inline-flex items-center gap-1 transition"
+                                >
+                                  <EyeIcon className="w-3.5 h-3.5" /> Preview
+                                </button>
+                                <button
+                                  type="button"
+                                  disabled={!!downloadingKey || isRunning}
+                                  onClick={() => handleDownloadSingleBatch(b)}
+                                  className="px-2 py-1 rounded bg-cyan-600/25 hover:bg-cyan-600/40 disabled:opacity-50 text-cyan-200 border border-cyan-500/40 text-[11px] font-semibold inline-flex items-center gap-1 transition"
+                                >
+                                  <ArrowDownTrayIcon className="w-3.5 h-3.5" />
+                                  {downloadingKey === `file_${b.index}` ? 'Saving...' : 'Download'}
+                                </button>
+                              </div>
+                            </td>
+                          </tr>
+                          );
+                        })}
+                      </tbody>
+                    </table>
+                  </div>
                 </div>
               )}
 
@@ -1182,6 +1343,20 @@ export const BatchSorterExporter: React.FC<BatchSorterExporterProps> = ({
                   {copiedPreview ? <CheckIcon className="w-3.5 h-3.5 text-emerald-400" /> : <ClipboardIcon className="w-3.5 h-3.5" />}
                   Copy
                 </button>
+                {onSendToEmailSender && (
+                  <button
+                    type="button"
+                    disabled={isSendingToSender}
+                    onClick={() => {
+                      const targetMeta = previewBatch.meta;
+                      setPreviewBatch(null);
+                      void handleSendBatchesToSender([targetMeta], `Batch: ${targetMeta.filename}`);
+                    }}
+                    className="px-2.5 py-1.5 rounded-lg bg-blue-600 hover:bg-blue-500 text-xs font-bold text-white inline-flex items-center gap-1"
+                  >
+                    <Send className="w-3.5 h-3.5" /> Send to SMTP
+                  </button>
+                )}
                 <button
                   type="button"
                   onClick={() => handleDownloadSingleBatch(previewBatch.meta)}

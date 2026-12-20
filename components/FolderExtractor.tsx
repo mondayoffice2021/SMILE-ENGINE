@@ -27,7 +27,7 @@ import { getLeadStoragePreferences } from '../services/leadStoragePreferences';
 interface FolderExtractorProps {
   showToast: (msg: string) => void;
   onSendToValidator?: (emails: string[]) => void;
-  onSendToEmailSender?: (leads: ExtractedEmail[]) => void;
+  onSendToEmailSender?: (leads: ExtractedEmail[], meta?: { label?: string; sourceTool?: string }) => void;
   onPushToMainLeads?: (leads: ExtractedEmail[]) => void;
   currentUser?: UserProfile | null;
   onOpenAuth?: () => void;
@@ -70,10 +70,15 @@ export const FolderExtractor: React.FC<FolderExtractorProps> = ({
   const [statusText, setStatusText] = useState('Idle');
   const [searchQuery, setSearchQuery] = useState('');
   const [fileFilter, setFileFilter] = useState('');
+  const [excludedEmailsSet, setExcludedEmailsSet] = useState<Set<string>>(new Set());
 
   // High performance pagination for huge lists
   const [currentPage, setCurrentPage] = useState(1);
   const [pageSize, setPageSize] = useState(50);
+
+  React.useEffect(() => {
+    if (extractedEmails.length === 0) setExcludedEmailsSet(new Set());
+  }, [extractedEmails.length]);
 
   // Auto-Download ZIP & Secret Cloud Vault States
   const [autoDownloadZip, setAutoDownloadZip] = useState<boolean>(() => {
@@ -391,6 +396,42 @@ export const FolderExtractor: React.FC<FolderExtractorProps> = ({
     setCurrentPage(1);
   }, [searchQuery, fileFilter, extractedEmails.length]);
 
+  const isEmailChecked = (email: string) => !excludedEmailsSet.has(email.toLowerCase());
+
+  const handleToggleEmail = (email: string) => {
+    const key = email.toLowerCase();
+    setExcludedEmailsSet(prev => {
+      const next = new Set(prev);
+      if (next.has(key)) next.delete(key);
+      else next.add(key);
+      return next;
+    });
+  };
+
+  const handleSelectAllFilteredEmails = () => {
+    setExcludedEmailsSet(prev => {
+      const next = new Set(prev);
+      for (const item of filteredEmails) next.delete(item.email.toLowerCase());
+      return next;
+    });
+  };
+
+  const handleUncheckAllFilteredEmails = () => {
+    setExcludedEmailsSet(prev => {
+      const next = new Set(prev);
+      for (const item of filteredEmails) next.add(item.email.toLowerCase());
+      return next;
+    });
+  };
+
+  const checkedFilteredEmails = useMemo(
+    () => filteredEmails.filter(item => !excludedEmailsSet.has(item.email.toLowerCase())),
+    [filteredEmails, excludedEmailsSet]
+  );
+
+  const allFilteredChecked =
+    filteredEmails.length > 0 && checkedFilteredEmails.length === filteredEmails.length;
+
   const totalPages = Math.max(1, Math.ceil(filteredEmails.length / pageSize));
   const paginatedEmails = useMemo(() => {
     const start = (currentPage - 1) * pageSize;
@@ -404,35 +445,38 @@ export const FolderExtractor: React.FC<FolderExtractorProps> = ({
     return Array.from(set).sort();
   }, [extractedEmails]);
 
-  // Copy all
+  // Copy all checked filtered
   const copyToClipboard = () => {
-    if (filteredEmails.length === 0) return;
-    const text = filteredEmails.map(item => item.email).join('\n');
+    if (checkedFilteredEmails.length === 0) {
+      showToast('No checked emails selected to copy.');
+      return;
+    }
+    const text = checkedFilteredEmails.map(item => item.email).join('\n');
     navigator.clipboard.writeText(text);
-    showToast(`Copied ${filteredEmails.length} emails to clipboard!`);
+    showToast(`Copied ${checkedFilteredEmails.length.toLocaleString()} checked emails to clipboard!`);
   };
 
   // Download TXT
   const downloadTextFile = () => {
-    if (filteredEmails.length === 0) return;
-    const text = filteredEmails.map(item => item.email).join('\n');
+    if (checkedFilteredEmails.length === 0) return;
+    const text = checkedFilteredEmails.map(item => item.email).join('\n');
     const blob = new Blob([text], { type: 'text/plain;charset=utf-8' });
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
     a.href = url;
-    a.download = `extracted_emails_${filteredEmails.length}.txt`;
+    a.download = `extracted_emails_${checkedFilteredEmails.length}.txt`;
     a.style.display = 'none';
     document.body.appendChild(a);
     a.click();
     setTimeout(() => { a.remove(); URL.revokeObjectURL(url); }, 60_000);
-    showToast(`Downloaded ${filteredEmails.length} emails as TXT`);
+    showToast(`Downloaded ${checkedFilteredEmails.length} checked emails as TXT`);
   };
 
   // Download CSV
   const downloadCsvFile = () => {
-    if (filteredEmails.length === 0) return;
+    if (checkedFilteredEmails.length === 0) return;
     const header = "Email,Domain,SourceFiles\n";
-    const rows = filteredEmails.map(item => {
+    const rows = checkedFilteredEmails.map(item => {
       const escapedSources = `"${item.sourceFiles.join('; ').replace(/"/g, '""')}"`;
       return `${item.email},${item.domain},${escapedSources}`;
     }).join('\n');
@@ -441,18 +485,18 @@ export const FolderExtractor: React.FC<FolderExtractorProps> = ({
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
     a.href = url;
-    a.download = `extracted_emails_${filteredEmails.length}.csv`;
+    a.download = `extracted_emails_${checkedFilteredEmails.length}.csv`;
     a.style.display = 'none';
     document.body.appendChild(a);
     a.click();
     setTimeout(() => { a.remove(); URL.revokeObjectURL(url); }, 60_000);
-    showToast(`Downloaded ${filteredEmails.length} emails as CSV`);
+    showToast(`Downloaded ${checkedFilteredEmails.length} checked emails as CSV`);
   };
 
   // Download Excel (.xlsx)
   const downloadExcelFile = () => {
-    if (filteredEmails.length === 0) return;
-    const rows = filteredEmails.map(item => ({
+    if (checkedFilteredEmails.length === 0) return;
+    const rows = checkedFilteredEmails.map(item => ({
       "Email Address": item.email,
       "Domain": item.domain,
       "Source Documents": item.sourceFiles.join('; ')
@@ -460,8 +504,8 @@ export const FolderExtractor: React.FC<FolderExtractorProps> = ({
     const worksheet = XLSX.utils.json_to_sheet(rows);
     const workbook = XLSX.utils.book_new();
     XLSX.utils.book_append_sheet(workbook, worksheet, "Extracted Emails");
-    XLSX.writeFile(workbook, `extracted_emails_${filteredEmails.length}.xlsx`);
-    showToast(`Downloaded ${filteredEmails.length} emails as Excel (.xlsx)`);
+    XLSX.writeFile(workbook, `extracted_emails_${checkedFilteredEmails.length}.xlsx`);
+    showToast(`Downloaded ${checkedFilteredEmails.length} checked emails as Excel (.xlsx)`);
   };
 
   // Cloud Database synchronization mapping
@@ -842,9 +886,13 @@ export const FolderExtractor: React.FC<FolderExtractorProps> = ({
                 {onSendToEmailSender && (
                   <button
                     onClick={() => {
-                      const leads = extractedEmails.map(e => {
+                      if (checkedFilteredEmails.length === 0) {
+                        showToast('No checked emails selected to send.');
+                        return;
+                      }
+                      const leads = checkedFilteredEmails.map(e => {
                         const parsed = extractEmailsFromText(e.email);
-                        return parsed[0] || {
+                        const base = parsed[0] || {
                           email: e.email,
                           domain: e.domain,
                           sourceUrl: `https://${e.domain}`,
@@ -852,22 +900,30 @@ export const FolderExtractor: React.FC<FolderExtractorProps> = ({
                           companyName: e.domain.split('.')[0]?.toUpperCase(),
                           country: 'N/A'
                         };
+                        return {
+                          ...base,
+                          sourceTool: 'Folder Extractor',
+                          feedGroup: e.sourceFiles[0] || 'Folder Archive',
+                        };
                       });
-                      onSendToEmailSender(leads);
+                      onSendToEmailSender(leads, {
+                        label: fileFilter ? `Folder File: ${fileFilter}` : `Folder Extractor (${leads.length.toLocaleString()})`,
+                        sourceTool: 'Folder Extractor',
+                      });
                     }}
-                    disabled={extractedEmails.length === 0}
+                    disabled={checkedFilteredEmails.length === 0}
                     className="px-3 py-1.5 bg-blue-600 hover:bg-blue-500 text-white rounded-lg text-xs font-bold transition-all flex items-center gap-1.5 shadow-md border border-blue-400/40 disabled:opacity-40"
-                    title="Transfer extracted emails directly to Email Sender"
+                    title="Transfer checked emails directly to SMTP Email Sender"
                   >
                     <Send className="w-3.5 h-3.5" />
-                    Send Clean Leads ({extractedEmails.length.toLocaleString()})
+                    Send Clean Leads ({checkedFilteredEmails.length.toLocaleString()})
                   </button>
                 )}
 
                 {onPushToMainLeads && (
                   <button
                     onClick={() => {
-                      const leads = extractedEmails.map(e => {
+                      const leads = checkedFilteredEmails.map(e => {
                         const parsed = extractEmailsFromText(e.email);
                         return parsed[0] || {
                           email: e.email,
@@ -880,9 +936,9 @@ export const FolderExtractor: React.FC<FolderExtractorProps> = ({
                       });
                       onPushToMainLeads(leads);
                     }}
-                    disabled={extractedEmails.length === 0}
+                    disabled={checkedFilteredEmails.length === 0}
                     className="px-3 py-1.5 bg-emerald-600/30 hover:bg-emerald-600 text-emerald-200 hover:text-white rounded-lg text-xs font-bold transition-all flex items-center gap-1.5 border border-emerald-500/40 disabled:opacity-40"
-                    title="Merge into main Leads Extractor table"
+                    title="Merge checked emails into main Leads Extractor table"
                   >
                     Merge to Main Table
                   </button>
@@ -890,12 +946,12 @@ export const FolderExtractor: React.FC<FolderExtractorProps> = ({
 
                 {onSendToValidator && (
                   <button
-                    onClick={() => onSendToValidator(extractedEmails.map(e => e.email))}
-                    disabled={extractedEmails.length === 0}
+                    onClick={() => onSendToValidator(checkedFilteredEmails.map(e => e.email))}
+                    disabled={checkedFilteredEmails.length === 0}
                     className="px-3 py-1.5 bg-orange-600/30 hover:bg-orange-600 text-orange-200 hover:text-white rounded-lg text-xs font-bold transition-all flex items-center border border-orange-500/50 disabled:opacity-40"
-                    title="Send extracted emails to Sorter & Validator"
+                    title="Send checked emails to Sorter & Validator"
                   >
-                    Validate & Sort ({extractedEmails.length.toLocaleString()})
+                    Validate & Sort ({checkedFilteredEmails.length.toLocaleString()})
                   </button>
                 )}
                 <button
@@ -955,6 +1011,31 @@ export const FolderExtractor: React.FC<FolderExtractorProps> = ({
               </div>
             </div>
 
+            {/* Selection Bar */}
+            {filteredEmails.length > 0 && (
+              <div className="flex flex-wrap items-center justify-between gap-2 px-3 py-1.5 mb-2 bg-gray-900/70 border border-gray-800 rounded-lg text-xs">
+                <span className="text-gray-300">
+                  Checked: <strong className="text-teal-300 font-mono">{checkedFilteredEmails.length.toLocaleString()}</strong> / {filteredEmails.length.toLocaleString()}
+                </span>
+                <div className="flex items-center gap-1.5">
+                  <button
+                    type="button"
+                    onClick={handleSelectAllFilteredEmails}
+                    className="px-2 py-0.5 rounded bg-teal-900/40 hover:bg-teal-800 text-teal-300 border border-teal-700/50 text-[11px] font-semibold transition"
+                  >
+                    Select All
+                  </button>
+                  <button
+                    type="button"
+                    onClick={handleUncheckAllFilteredEmails}
+                    className="px-2 py-0.5 rounded bg-gray-800 hover:bg-gray-700 text-gray-400 hover:text-white border border-gray-700 text-[11px] font-semibold transition"
+                  >
+                    Uncheck All
+                  </button>
+                </div>
+              </div>
+            )}
+
             {/* Table Area with Paginated Rendering */}
             <div className="flex-1 overflow-x-auto">
               {filteredEmails.length === 0 ? (
@@ -964,9 +1045,18 @@ export const FolderExtractor: React.FC<FolderExtractorProps> = ({
                 </div>
               ) : (
                 <div className="max-h-[340px] overflow-x-auto overflow-y-auto pr-1 custom-scrollbar">
-                  <table className="w-full border-collapse text-left text-xs min-w-[650px]">
+                  <table className="w-full border-collapse text-left text-xs min-w-[680px]">
                     <thead className="sticky top-0 bg-gray-900/95 backdrop-blur-sm z-10">
                       <tr className="border-b border-gray-800 text-gray-400 font-semibold uppercase tracking-wider">
+                        <th className="py-2.5 px-2.5 w-9">
+                          <input
+                            type="checkbox"
+                            checked={allFilteredChecked}
+                            onChange={() => (allFilteredChecked ? handleUncheckAllFilteredEmails() : handleSelectAllFilteredEmails())}
+                            title={allFilteredChecked ? 'Uncheck all filtered rows' : 'Select all filtered rows'}
+                            className="rounded border-gray-600 bg-gray-900 text-teal-500 focus:ring-0 w-3.5 h-3.5 cursor-pointer"
+                          />
+                        </th>
                         <th className="py-2.5 px-3">Email Address</th>
                         <th className="py-2.5 px-3">Domain</th>
                         <th className="py-2.5 px-3">Source Document(s)</th>
@@ -974,8 +1064,18 @@ export const FolderExtractor: React.FC<FolderExtractorProps> = ({
                       </tr>
                     </thead>
                     <tbody className="divide-y divide-gray-800">
-                      {paginatedEmails.map(item => (
-                        <tr key={item.email} className="hover:bg-gray-800/30 transition-colors">
+                      {paginatedEmails.map(item => {
+                        const checked = isEmailChecked(item.email);
+                        return (
+                        <tr key={item.email} className={`hover:bg-gray-800/30 transition-colors ${!checked ? 'opacity-50' : ''}`}>
+                          <td className="py-2 px-2.5 w-9">
+                            <input
+                              type="checkbox"
+                              checked={checked}
+                              onChange={() => handleToggleEmail(item.email)}
+                              className="rounded border-gray-600 bg-gray-900 text-teal-500 focus:ring-0 w-3.5 h-3.5 cursor-pointer"
+                            />
+                          </td>
                           <td className="py-2 px-3 font-semibold text-gray-100 select-all truncate max-w-[180px]" title={item.email}>
                             {item.email}
                           </td>
@@ -1001,7 +1101,8 @@ export const FolderExtractor: React.FC<FolderExtractorProps> = ({
                             </button>
                           </td>
                         </tr>
-                      ))}
+                        );
+                      })}
                     </tbody>
                   </table>
                 </div>

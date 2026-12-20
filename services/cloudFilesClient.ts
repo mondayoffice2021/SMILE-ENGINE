@@ -261,6 +261,28 @@ export async function listCloudFiles(): Promise<CloudFileRecord[]> {
   }
 }
 
+export async function mergeCloudFiles(
+  fileIds: string[],
+  filename?: string
+): Promise<{ file: CloudFileRecord; uniqueCount: number; duplicatesRemoved: number; mergedFileCount: number }> {
+  const res = await fetch('/api/cloud-files/merge', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ fileIds, filename })
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok || !data?.success || !data?.file) {
+    throw new Error(data?.error || `Failed to merge selected cloud files (${res.status})`);
+  }
+  window.dispatchEvent(new CustomEvent('smile-storage-updated'));
+  return {
+    file: data.file as CloudFileRecord,
+    uniqueCount: Number(data.uniqueCount || 0),
+    duplicatesRemoved: Number(data.duplicatesRemoved || 0),
+    mergedFileCount: Number(data.mergedFileCount || fileIds.length)
+  };
+}
+
 export async function getCloudFile(id: string): Promise<CloudFileRecord | null> {
   try {
     const res = await fetch(`/api/cloud-files/${id}`);

@@ -19,7 +19,7 @@ interface ResultsDisplayProps {
   onDeduplicateCompanies?: () => void;
   avoidDuplicateCompanies?: boolean;
   onSendToValidator?: () => void;
-  onSendToEmailSender?: (selectedLeads?: ExtractedEmail[]) => void;
+  onSendToEmailSender?: (selectedLeads?: ExtractedEmail[], meta?: { label?: string; sourceTool?: string }) => void;
   onDeepCrawlCompanyWebsites?: () => void;
   isDeepCrawling?: boolean;
 }
@@ -86,6 +86,11 @@ const ResultsDisplay: React.FC<ResultsDisplayProps> = ({
   // High-Performance Pagination state
   const [currentPage, setCurrentPage] = useState(1);
   const [pageSize, setPageSize] = useState<number>(50);
+  const [excludedEmailsSet, setExcludedEmailsSet] = useState<Set<string>>(new Set());
+
+  useEffect(() => {
+    if (results.length === 0) setExcludedEmailsSet(new Set());
+  }, [results.length]);
 
   const uniqueCompaniesCount = useMemo(() => {
     const set = new Set<string>();
@@ -169,6 +174,47 @@ const ResultsDisplay: React.FC<ResultsDisplayProps> = ({
     const start = (currentPage - 1) * pageSize;
     return filteredResults.slice(start, start + pageSize);
   }, [filteredResults, currentPage, pageSize]);
+
+  const isLeadChecked = (email: string) => !excludedEmailsSet.has(email.toLowerCase());
+
+  const handleToggleLead = (email: string) => {
+    const key = email.toLowerCase();
+    setExcludedEmailsSet(prev => {
+      const next = new Set(prev);
+      if (next.has(key)) next.delete(key);
+      else next.add(key);
+      return next;
+    });
+  };
+
+  const handleSelectAllFiltered = () => {
+    setExcludedEmailsSet(prev => {
+      const next = new Set(prev);
+      for (const r of filteredResults) next.delete(r.email.toLowerCase());
+      return next;
+    });
+  };
+
+  const handleUncheckAllFiltered = () => {
+    setExcludedEmailsSet(prev => {
+      const next = new Set(prev);
+      for (const r of filteredResults) next.add(r.email.toLowerCase());
+      return next;
+    });
+  };
+
+  const checkedFilteredResults = useMemo(
+    () => filteredResults.filter(r => !excludedEmailsSet.has(r.email.toLowerCase())),
+    [filteredResults, excludedEmailsSet]
+  );
+
+  const checkedValidLeads = useMemo(
+    () => checkedFilteredResults.filter(r => r.isValid !== false),
+    [checkedFilteredResults]
+  );
+
+  const allFilteredChecked =
+    filteredResults.length > 0 && checkedFilteredResults.length === filteredResults.length;
   
   const areFiltersActive = searchFilter || countryFilter || validityFilter !== 'all' || nameTypeFilter !== 'all' || phoneFilter !== 'all';
 
@@ -187,8 +233,8 @@ const ResultsDisplay: React.FC<ResultsDisplayProps> = ({
   };
   
   const handleCopyAll = () => {
-    if (filteredResults.length > 0) {
-      const allEmails = filteredResults.map(r => r.email).join('\n');
+    if (checkedFilteredResults.length > 0) {
+      const allEmails = checkedFilteredResults.map(r => r.email).join('\n');
       navigator.clipboard.writeText(allEmails);
       setAllCopied(true);
       setTimeout(() => setAllCopied(false), 2000);
@@ -197,7 +243,7 @@ const ResultsDisplay: React.FC<ResultsDisplayProps> = ({
 
   const handleExportCSV = () => {
     const header = "Email,FirstName,LastName,FullName,Role,Phone,CompanyName,Website,Country,AccountType,MXStatus\n";
-    const csvContent = filteredResults.map(r => {
+    const csvContent = checkedFilteredResults.map(r => {
       const company = r.companyName ? `"${r.companyName.replace(/"/g, '""')}"` : '';
       const fn = r.firstName ? `"${r.firstName.replace(/"/g, '""')}"` : '';
       const ln = r.lastName ? `"${r.lastName.replace(/"/g, '""')}"` : '';
@@ -208,11 +254,11 @@ const ResultsDisplay: React.FC<ResultsDisplayProps> = ({
       const mx = r.isValid ? '"Valid MX"' : '"Invalid / No MX"';
       return [r.email, fn, ln, full, role, phone, company, r.sourceUrl, r.country || 'N/A', accType, mx].join(',');
     }).join('\n');
-    downloadFile(header + csvContent, `extracted_leads_${filteredResults.length}.csv`, 'text/csv;charset=utf-8;');
+    downloadFile(header + csvContent, `extracted_leads_${checkedFilteredResults.length}.csv`, 'text/csv;charset=utf-8;');
   };
 
   const handleExportExcel = () => {
-    const rows = filteredResults.map(r => ({
+    const rows = checkedFilteredResults.map(r => ({
       "Email Address": r.email,
       "First Name": r.firstName || (r.isRoleBased ? "—" : ""),
       "Last Name": r.lastName || (r.isRoleBased ? "—" : ""),
@@ -229,12 +275,12 @@ const ResultsDisplay: React.FC<ResultsDisplayProps> = ({
     const worksheet = XLSX.utils.json_to_sheet(rows);
     const workbook = XLSX.utils.book_new();
     XLSX.utils.book_append_sheet(workbook, worksheet, "Extracted B2B Leads");
-    XLSX.writeFile(workbook, `Extracted_B2B_Leads_${filteredResults.length}.xlsx`);
+    XLSX.writeFile(workbook, `Extracted_B2B_Leads_${checkedFilteredResults.length}.xlsx`);
   };
 
   const handleExportTXT = () => {
-    const txtContent = filteredResults.map(r => r.email).join('\n');
-    downloadFile(txtContent, `extracted_emails_${filteredResults.length}.txt`, 'text/plain;charset=utf-8;');
+    const txtContent = checkedFilteredResults.map(r => r.email).join('\n');
+    downloadFile(txtContent, `extracted_emails_${checkedFilteredResults.length}.txt`, 'text/plain;charset=utf-8;');
   };
 
   const handleClearFilters = () => {
@@ -284,12 +330,43 @@ const ResultsDisplay: React.FC<ResultsDisplayProps> = ({
 
     return (
       <div className="flex flex-col h-full">
+        {/* Selection Bar */}
+        <div className="px-4 py-1.5 bg-gray-900/70 border-b border-gray-800 flex flex-wrap items-center justify-between gap-2 text-xs shrink-0">
+          <span className="text-gray-300">
+            Checked: <strong className="text-blue-300 font-mono">{checkedFilteredResults.length.toLocaleString()}</strong> / {filteredResults.length.toLocaleString()} filtered leads
+          </span>
+          <div className="flex items-center gap-1.5">
+            <button
+              type="button"
+              onClick={handleSelectAllFiltered}
+              className="px-2 py-0.5 rounded bg-blue-900/40 hover:bg-blue-800 text-blue-300 border border-blue-700/50 text-[11px] font-semibold transition"
+            >
+              Select All
+            </button>
+            <button
+              type="button"
+              onClick={handleUncheckAllFiltered}
+              className="px-2 py-0.5 rounded bg-gray-800 hover:bg-gray-700 text-gray-400 hover:text-white border border-gray-700 text-[11px] font-semibold transition"
+            >
+              Uncheck All
+            </button>
+          </div>
+        </div>
         {/* Table View with Paginated Rendering */}
         <div className="overflow-x-auto overflow-y-auto custom-scrollbar flex-grow w-full max-w-full">
-            <table className="w-full text-left border-collapse min-w-[960px] table-fixed">
+            <table className="w-full text-left border-collapse min-w-[990px] table-fixed">
             <thead className="bg-gray-900/95 sticky top-0 z-10 backdrop-blur-md border-b border-gray-700 shadow-sm">
                 <tr>
-                <th scope="col" className="py-3 pl-4 pr-3 text-xs font-bold uppercase tracking-wider text-gray-400 w-[24%] min-w-[190px]">Email Address & Type</th>
+                <th scope="col" className="py-3 pl-4 pr-2 w-[38px]">
+                  <input
+                    type="checkbox"
+                    checked={allFilteredChecked}
+                    onChange={() => (allFilteredChecked ? handleUncheckAllFiltered() : handleSelectAllFiltered())}
+                    title={allFilteredChecked ? 'Uncheck all filtered rows' : 'Select all filtered rows'}
+                    className="rounded border-gray-600 bg-gray-900 text-blue-500 focus:ring-0 w-3.5 h-3.5 cursor-pointer"
+                  />
+                </th>
+                <th scope="col" className="py-3 pl-2 pr-3 text-xs font-bold uppercase tracking-wider text-gray-400 w-[23%] min-w-[185px]">Email Address & Type</th>
                 <th scope="col" className="px-3 py-3 text-xs font-bold uppercase tracking-wider text-gray-400 w-[18%] min-w-[145px]">Contact & Role</th>
                 <th scope="col" className="px-3 py-3 text-xs font-bold uppercase tracking-wider text-gray-400 w-[15%] min-w-[130px]">Phone / Contact No.</th>
                 <th scope="col" className="px-3 py-3 text-xs font-bold uppercase tracking-wider text-gray-400 w-[19%] min-w-[155px]">Company & Website</th>
@@ -301,15 +378,24 @@ const ResultsDisplay: React.FC<ResultsDisplayProps> = ({
             <tbody className="divide-y divide-gray-800/50 bg-transparent">
                 {paginatedResults.map((item, index) => {
                   const contactName = item.fullName || (item.firstName ? `${item.firstName} ${item.lastName || ''}`.trim() : '');
+                  const checked = isLeadChecked(item.email);
                   return (
                     <tr 
                       key={`${item.email}-${index}`} 
                       className={`hover:bg-gray-700/40 odd:bg-gray-800/20 transition-all duration-200 group ${
                         item.isNew ? 'border-l-2 border-l-emerald-400 bg-emerald-950/20' : ''
-                      }`}
+                      } ${!checked ? 'opacity-50' : ''}`}
                     >
+                        <td className="py-3 pl-4 pr-2 align-top">
+                          <input
+                            type="checkbox"
+                            checked={checked}
+                            onChange={() => handleToggleLead(item.email)}
+                            className="rounded border-gray-600 bg-gray-900 text-blue-500 focus:ring-0 w-3.5 h-3.5 cursor-pointer mt-0.5"
+                          />
+                        </td>
                         {/* 1. Email Address & Type */}
-                        <td className="py-3 pl-5 pr-3 align-top truncate">
+                        <td className="py-3 pl-2 pr-3 align-top truncate">
                             <div className="flex flex-col">
                                 <span className="font-mono text-xs sm:text-sm text-blue-300 font-semibold selection:bg-blue-500/30 truncate" title={item.email}>
                                   {item.email}
@@ -431,7 +517,11 @@ const ResultsDisplay: React.FC<ResultsDisplayProps> = ({
                                 <CopyButton textToCopy={item.email} title="Copy email address" />
                                 {onSendToEmailSender && (
                                     <button
-                                        onClick={() => onSendToEmailSender([item])}
+                                        onClick={() => onSendToEmailSender([{
+                                          ...item,
+                                          sourceTool: 'Lead Extractor',
+                                          feedGroup: item.country && item.country !== 'N/A' ? item.country : 'Lead Extractor',
+                                        }], { label: item.companyName || item.email, sourceTool: 'Lead Extractor' })}
                                         className="p-1.5 rounded-md bg-blue-900/40 hover:bg-blue-600 text-blue-300 hover:text-white transition-all duration-200"
                                         title="Send to Email Sender"
                                     >
@@ -582,14 +672,22 @@ const ResultsDisplay: React.FC<ResultsDisplayProps> = ({
               {onSendToEmailSender && (
                 <button 
                   onClick={() => {
-                    const cleanLeads = filteredResults.filter(r => r.isValid !== false);
-                    onSendToEmailSender(cleanLeads);
+                    const stamped = checkedValidLeads.map(l => ({
+                      ...l,
+                      sourceTool: 'Lead Extractor',
+                      feedGroup: l.country && l.country !== 'N/A' ? l.country : 'Lead Extractor',
+                    }));
+                    onSendToEmailSender(stamped, {
+                      label: `Lead Extractor (${stamped.length.toLocaleString()})`,
+                      sourceTool: 'Lead Extractor',
+                    });
                   }} 
-                  className="flex items-center px-3 py-1.5 text-xs font-bold uppercase tracking-wider rounded-md bg-blue-600 hover:bg-blue-500 text-white transition-all duration-200 border border-blue-400/50 shadow-md shadow-blue-600/20"
-                  title="Dispatch personalized emails one-by-one with high inbox deliverability"
+                  disabled={checkedValidLeads.length === 0}
+                  className="flex items-center px-3 py-1.5 text-xs font-bold uppercase tracking-wider rounded-md bg-blue-600 hover:bg-blue-500 disabled:opacity-40 text-white transition-all duration-200 border border-blue-400/50 shadow-md shadow-blue-600/20"
+                  title="Dispatch checked valid emails one-by-one with high inbox deliverability"
                 >
                   <Send className="w-3.5 h-3.5 mr-1.5" />
-                  Send Clean Leads ({filteredResults.filter(r => r.isValid !== false).length.toLocaleString()})
+                  Send Clean Leads ({checkedValidLeads.length.toLocaleString()})
                 </button>
               )}
               {onDeepCrawlCompanyWebsites && (
@@ -612,13 +710,13 @@ const ResultsDisplay: React.FC<ResultsDisplayProps> = ({
                   ⚡ Deduplicate
                 </button>
               )}
-              <button onClick={handleCopyAll} disabled={filteredResults.length === 0} className="flex items-center px-3 py-1.5 text-xs font-bold uppercase tracking-wider rounded-md bg-gray-700 hover:bg-gray-600 text-white transition-all duration-200 disabled:opacity-50 border border-gray-600">
-                {allCopied ? <><CheckIcon className="w-4 h-4 mr-1.5 text-green-400" />Copied</> : <><ClipboardIcon className="w-4 h-4 mr-1.5" />Copy All</>}
+              <button onClick={handleCopyAll} disabled={checkedFilteredResults.length === 0} className="flex items-center px-3 py-1.5 text-xs font-bold uppercase tracking-wider rounded-md bg-gray-700 hover:bg-gray-600 text-white transition-all duration-200 disabled:opacity-50 border border-gray-600">
+                {allCopied ? <><CheckIcon className="w-4 h-4 mr-1.5 text-green-400" />Copied</> : <><ClipboardIcon className="w-4 h-4 mr-1.5" />Copy ({checkedFilteredResults.length})</>}
               </button>
               <div className="h-6 w-px bg-gray-700 mx-1"></div>
-              <button onClick={handleExportTXT} disabled={filteredResults.length === 0} className="px-3 py-1.5 text-xs font-bold uppercase tracking-wider rounded-md bg-blue-600/80 hover:bg-blue-600 text-white transition-all duration-200 disabled:opacity-50" title="Export as TXT text list">TXT</button>
-              <button onClick={handleExportCSV} disabled={filteredResults.length === 0} className="px-3 py-1.5 text-xs font-bold uppercase tracking-wider rounded-md bg-teal-600/80 hover:bg-teal-600 text-white transition-all duration-200 disabled:opacity-50" title="Export as CSV spreadsheet">CSV</button>
-              <button onClick={handleExportExcel} disabled={filteredResults.length === 0} className="px-3 py-1.5 text-xs font-bold uppercase tracking-wider rounded-md bg-green-600/80 hover:bg-green-600 text-white transition-all duration-200 disabled:opacity-50" title="Export as Microsoft Excel (.xlsx)">XLSX</button>
+              <button onClick={handleExportTXT} disabled={checkedFilteredResults.length === 0} className="px-3 py-1.5 text-xs font-bold uppercase tracking-wider rounded-md bg-blue-600/80 hover:bg-blue-600 text-white transition-all duration-200 disabled:opacity-50" title="Export checked leads as TXT text list">TXT</button>
+              <button onClick={handleExportCSV} disabled={checkedFilteredResults.length === 0} className="px-3 py-1.5 text-xs font-bold uppercase tracking-wider rounded-md bg-teal-600/80 hover:bg-teal-600 text-white transition-all duration-200 disabled:opacity-50" title="Export checked leads as CSV spreadsheet">CSV</button>
+              <button onClick={handleExportExcel} disabled={checkedFilteredResults.length === 0} className="px-3 py-1.5 text-xs font-bold uppercase tracking-wider rounded-md bg-green-600/80 hover:bg-green-600 text-white transition-all duration-200 disabled:opacity-50" title="Export checked leads as Microsoft Excel (.xlsx)">XLSX</button>
               <div className="h-6 w-px bg-gray-700 mx-1"></div>
               <button onClick={onClearResults} className="flex items-center px-3 py-1.5 text-xs font-bold uppercase tracking-wider rounded-md bg-red-600/20 hover:bg-red-600/40 text-red-200 hover:text-white transition-all duration-200 border border-red-900/30">
                 <XCircleIcon className="w-4 h-4 mr-1.5" /> Clear

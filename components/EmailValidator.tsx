@@ -55,7 +55,7 @@ import { LiveProcessFeedBanner } from './LiveProcessFeedBanner';
 interface EmailValidatorProps {
   showToast: (msg: string) => void;
   initialEmails?: string[];
-  onSendToEmailSender?: (leads: ExtractedEmail[]) => void;
+  onSendToEmailSender?: (leads: ExtractedEmail[], meta?: { label?: string; sourceTool?: string; replace?: boolean }) => void;
   onNavigateTab?: (tab: string, emails?: string[]) => void;
   currentUser?: UserProfile | null;
   onOpenAuth?: () => void;
@@ -1359,6 +1359,42 @@ const EmailValidator: React.FC<EmailValidatorProps> = ({
   // Default strictly selects ONLY pure Deliverable Corporate / B2B (never mixes in Public/Gov/Bank/Bots)
   const DEFAULT_SELECTED_FOLDERS = ['deliverable-biz'];
   const [selectedFolderCategories, setSelectedFolderCategories] = useState<string[]>(DEFAULT_SELECTED_FOLDERS);
+  const [excludedValidatorEmailsSet, setExcludedValidatorEmailsSet] = useState<Set<string>>(() => new Set());
+
+  useEffect(() => {
+    if (verifiedEmails.length === 0) {
+      setExcludedValidatorEmailsSet(new Set());
+    }
+  }, [verifiedEmails.length]);
+
+  const isValidatorEmailChecked = (email: string) => !excludedValidatorEmailsSet.has(email.trim().toLowerCase());
+
+  const handleToggleValidatorEmail = (email: string) => {
+    const key = email.trim().toLowerCase();
+    if (!key) return;
+    setExcludedValidatorEmailsSet(prev => {
+      const next = new Set(prev);
+      if (next.has(key)) next.delete(key);
+      else next.add(key);
+      return next;
+    });
+  };
+
+  const handleSelectFolderEmails = (emails: VerifiedEmail[]) => {
+    setExcludedValidatorEmailsSet(prev => {
+      const next = new Set(prev);
+      emails.forEach(item => next.delete(item.email.trim().toLowerCase()));
+      return next;
+    });
+  };
+
+  const handleUncheckFolderEmails = (emails: VerifiedEmail[]) => {
+    setExcludedValidatorEmailsSet(prev => {
+      const next = new Set(prev);
+      emails.forEach(item => next.add(item.email.trim().toLowerCase()));
+      return next;
+    });
+  };
 
   const handleToggleFolderCategory = (id: string) => {
     setSelectedFolderCategories(prev =>
@@ -1372,6 +1408,7 @@ const EmailValidator: React.FC<EmailValidatorProps> = ({
 
   const handleSelectAllFolders = () => {
     setSelectedFolderCategories(featureFolders.map(f => f.id));
+    setExcludedValidatorEmailsSet(new Set());
   };
 
   const handleSelectDeliverableOnly = () => {
@@ -1382,33 +1419,40 @@ const EmailValidator: React.FC<EmailValidatorProps> = ({
     setSelectedFolderCategories([]);
   };
 
-  // Gather unique emails from selected folders
-  const selectedFolderEmails = useMemo(() => {
-    const map = new Map<string, VerifiedEmail>();
+  // Gather unique checked emails from selected folders with their folder name metadata
+  const selectedFolderItems = useMemo(() => {
+    const map = new Map<string, { item: VerifiedEmail; folderName: string }>();
     featureFolders
       .filter(f => selectedFolderCategories.includes(f.id))
       .forEach(f => {
         f.emails.forEach(item => {
-          if (!map.has(item.email.toLowerCase())) {
-            map.set(item.email.toLowerCase(), item);
+          const key = item.email.toLowerCase();
+          if (excludedValidatorEmailsSet.has(key)) return;
+          if (!map.has(key)) {
+            map.set(key, { item, folderName: f.name });
           }
         });
       });
     return Array.from(map.values());
-  }, [featureFolders, selectedFolderCategories]);
+  }, [featureFolders, selectedFolderCategories, excludedValidatorEmailsSet]);
+
+  const selectedFolderEmails = useMemo(
+    () => selectedFolderItems.map(entry => entry.item),
+    [selectedFolderItems]
+  );
 
   const handleSendSelectedFoldersToCompose = () => {
     if (!onSendToEmailSender) {
       showToast("Email Sender is not connected.");
       return;
     }
-    if (selectedFolderEmails.length === 0) {
-      showToast("Please select at least one folder category with emails to send.");
+    if (selectedFolderItems.length === 0) {
+      showToast("Please select at least one folder category with checked emails to send.");
       return;
     }
-    const leads: ExtractedEmail[] = selectedFolderEmails.map(v => {
+    const leads: ExtractedEmail[] = selectedFolderItems.map(({ item: v, folderName }) => {
       const parsed = extractEmailsFromText(v.email);
-      return parsed[0] || {
+      const base = parsed[0] || {
         email: v.email,
         domain: v.domain,
         sourceUrl: `https://${v.domain}`,
@@ -1416,9 +1460,21 @@ const EmailValidator: React.FC<EmailValidatorProps> = ({
         companyName: v.domain.split('.')[0]?.toUpperCase(),
         country: 'N/A'
       };
+      return {
+        ...base,
+        mxStatus: v.status === 'Deliverable' ? 'valid' : v.status === 'Undeliverable' ? 'invalid' : 'unknown',
+        mxProvider: v.mxServer,
+        source: 'Sorter & Validator',
+        sourceTool: 'Sorter & Validator',
+        feedGroup: folderName
+      };
     });
-    onSendToEmailSender(leads);
-    showToast(`Transferred ${leads.length.toLocaleString()} leads from ${selectedFolderCategories.length} categories to Compose!`);
+    const selectedNames = featureFolders.filter(f => selectedFolderCategories.includes(f.id)).map(f => f.name);
+    const label = selectedNames.length <= 2
+      ? `Validator: ${selectedNames.join(', ')}`
+      : `Validator (${selectedNames.length} Categories)`;
+    onSendToEmailSender(leads, { label, sourceTool: 'Sorter & Validator' });
+    showToast(`Transferred ${leads.length.toLocaleString()} checked leads from ${selectedFolderCategories.length} categories to Compose!`);
   };
 
   const handleTransferSelectedFoldersToTab = (tab: string) => {
@@ -1941,10 +1997,10 @@ const EmailValidator: React.FC<EmailValidatorProps> = ({
                 {onSendToEmailSender && (
                   <button
                     onClick={() => {
-                      const cleanEmails = cleanVerifiedList.filter(e => e.status === 'Deliverable' || e.status === 'Risky');
+                      const cleanEmails = cleanVerifiedList.filter(e => (e.status === 'Deliverable' || e.status === 'Risky') && isValidatorEmailChecked(e.email));
                       const leads: ExtractedEmail[] = cleanEmails.map(v => {
                         const parsed = extractEmailsFromText(v.email);
-                        return parsed[0] || {
+                        const base = parsed[0] || {
                           email: v.email,
                           domain: v.domain,
                           sourceUrl: `https://${v.domain}`,
@@ -1952,12 +2008,20 @@ const EmailValidator: React.FC<EmailValidatorProps> = ({
                           companyName: v.domain.split('.')[0]?.toUpperCase(),
                           country: 'N/A'
                         };
+                        return {
+                          ...base,
+                          mxStatus: v.status === 'Deliverable' ? 'valid' : 'unknown',
+                          mxProvider: v.mxServer,
+                          source: 'Sorter & Validator',
+                          sourceTool: 'Sorter & Validator',
+                          feedGroup: v.status === 'Deliverable' ? 'Deliverable Business' : 'Risky / Catch-All'
+                        };
                       });
                       if (leads.length === 0) {
-                        showToast('No deliverable emails found to transfer.');
+                        showToast('No deliverable checked emails found to transfer.');
                         return;
                       }
-                      onSendToEmailSender(leads);
+                      onSendToEmailSender(leads, { label: 'Validator: Clean Deliverable Leads', sourceTool: 'Sorter & Validator' });
                     }}
                     className="flex items-center px-3 py-1.5 bg-blue-600 hover:bg-blue-500 text-white rounded-md text-xs font-bold transition-all shadow-md border border-blue-400/40"
                     title="Transfer deliverable clean leads directly into Email Sender Queue"
@@ -2352,29 +2416,63 @@ const EmailValidator: React.FC<EmailValidatorProps> = ({
 
                           {/* Email Preview List inside the Folder */}
                           <div className="flex-grow mb-3">
+                            {hasEmails && (
+                              <div className="flex items-center justify-between text-[11px] text-gray-400 mb-1.5 px-1">
+                                <span>
+                                  Checked:{' '}
+                                  <strong className="text-blue-300 font-mono">
+                                    {folder.emails.filter(e => isValidatorEmailChecked(e.email)).length.toLocaleString()}
+                                  </strong>{' '}
+                                  / {folder.emails.length.toLocaleString()}
+                                </span>
+                                <div className="flex items-center gap-2">
+                                  <button
+                                    type="button"
+                                    onClick={() => handleSelectFolderEmails(folder.emails)}
+                                    className="text-blue-300 hover:text-white underline font-medium"
+                                  >
+                                    Select All
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={() => handleUncheckFolderEmails(folder.emails)}
+                                    className="text-gray-400 hover:text-rose-300 underline font-medium"
+                                  >
+                                    Uncheck All
+                                  </button>
+                                </div>
+                              </div>
+                            )}
                             <div className="h-36 overflow-y-auto font-mono text-xs bg-gray-900/70 border border-gray-800/80 rounded-lg p-2 custom-scrollbar space-y-1.5">
                               {folder.emails.length === 0 ? (
                                 <div className="h-full flex items-center justify-center text-gray-600 text-[11px] italic">
                                   No matching emails in this category
                                 </div>
                               ) : (
-                                folder.emails.slice(0, 100).map((item, idx) => {
+                                folder.emails.slice(0, 150).map((item, idx) => {
                                   const isDeliv = item.status === 'Deliverable';
                                   const isDead = item.isDeadDomain || item.status === 'Undeliverable';
                                   const isDisp = item.isDisposable;
+                                  const checked = isValidatorEmailChecked(item.email);
                                   return (
                                     <div 
                                       key={`${item.email}-${idx}`} 
-                                      className="flex items-center justify-between gap-2 p-1 rounded hover:bg-gray-800/60 group text-[11px]"
+                                      className={`flex items-center justify-between gap-2 p-1 rounded hover:bg-gray-800/60 group text-[11px] ${!checked ? 'opacity-45' : ''}`}
                                     >
-                                      <div className="flex items-center gap-1.5 min-w-0 truncate">
+                                      <label className="flex items-center gap-1.5 min-w-0 truncate cursor-pointer">
+                                        <input
+                                          type="checkbox"
+                                          checked={checked}
+                                          onChange={() => handleToggleValidatorEmail(item.email)}
+                                          className="rounded border-gray-600 bg-gray-900 text-blue-500 focus:ring-0 w-3 h-3 shrink-0"
+                                        />
                                         <span className={`w-1.5 h-1.5 rounded-full shrink-0 ${
                                           isDeliv ? 'bg-emerald-400 animate-pulse' :
                                           isDead ? 'bg-rose-500' :
                                           isDisp ? 'bg-amber-400' : 'bg-blue-400'
                                         }`} />
-                                        <span className="text-gray-200 truncate">{item.email}</span>
-                                      </div>
+                                        <span className={`text-gray-200 truncate ${!checked ? 'line-through' : ''}`}>{item.email}</span>
+                                      </label>
 
                                       <div className="flex items-center gap-1.5 shrink-0">
                                         {item.mxServer ? (
@@ -2399,9 +2497,9 @@ const EmailValidator: React.FC<EmailValidatorProps> = ({
                                   );
                                 })
                               )}
-                              {folder.emails.length > 100 && (
+                              {folder.emails.length > 150 && (
                                 <div className="text-center text-[10px] text-gray-500 py-1 font-sans">
-                                  ... and {folder.emails.length - 100} more items
+                                  ... and {folder.emails.length - 150} more items
                                 </div>
                               )}
                             </div>
@@ -2410,18 +2508,48 @@ const EmailValidator: React.FC<EmailValidatorProps> = ({
                           {/* Folder Footer Action Buttons */}
                           <div className="flex items-center justify-between gap-2 pt-2 border-t border-gray-700/40">
                             <span className="text-[11px] text-gray-400 truncate">
-                              {hasEmails ? `${folder.emails.length} contacts` : 'Empty'}
+                              {hasEmails ? `${folder.emails.filter(e => isValidatorEmailChecked(e.email)).length}/${folder.emails.length} checked` : 'Empty'}
                             </span>
                             <div className="flex items-center gap-1.5 shrink-0">
+                              {onSendToEmailSender && hasEmails && (
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    const checkedEmails = folder.emails.filter(e => isValidatorEmailChecked(e.email));
+                                    if (checkedEmails.length === 0) {
+                                      showToast(`No checked emails left in ${folder.name}.`);
+                                      return;
+                                    }
+                                    const leads: ExtractedEmail[] = checkedEmails.map(v => ({
+                                      email: v.email,
+                                      domain: v.domain,
+                                      sourceUrl: `https://${v.domain}`,
+                                      isValid: v.status !== 'Undeliverable',
+                                      companyName: v.domain.split('.')[0]?.toUpperCase(),
+                                      country: 'N/A',
+                                      mxStatus: v.status === 'Deliverable' ? 'valid' : v.status === 'Undeliverable' ? 'invalid' : 'unknown',
+                                      mxProvider: v.mxServer,
+                                      source: 'Sorter & Validator',
+                                      sourceTool: 'Sorter & Validator',
+                                      feedGroup: folder.name
+                                    }));
+                                    onSendToEmailSender(leads, { label: `Validator: ${folder.name}`, sourceTool: 'Sorter & Validator' });
+                                  }}
+                                  className="px-2 py-1 text-[11px] font-bold bg-blue-600/80 hover:bg-blue-600 text-white rounded transition-colors inline-flex items-center gap-1"
+                                  title={`Send checked ${folder.name} leads to SMTP Sender`}
+                                >
+                                  <Send className="w-3 h-3" /> Send
+                                </button>
+                              )}
                               <button
-                                onClick={() => handleCopyFolder(folder.emails, folder.name)}
+                                onClick={() => handleCopyFolder(folder.emails.filter(e => isValidatorEmailChecked(e.email)), folder.name)}
                                 disabled={!hasEmails}
                                 className="px-2.5 py-1 text-[11px] font-bold bg-gray-700 hover:bg-gray-600 disabled:opacity-40 text-gray-200 hover:text-white rounded transition-colors"
                               >
                                 Copy
                               </button>
                               <button
-                                onClick={() => handleDownloadFolder(folder.emails, folder.name)}
+                                onClick={() => handleDownloadFolder(folder.emails.filter(e => isValidatorEmailChecked(e.email)), folder.name)}
                                 disabled={!hasEmails}
                                 className="px-2.5 py-1 text-[11px] font-bold bg-blue-600/80 hover:bg-blue-600 disabled:opacity-40 text-white rounded transition-colors"
                               >

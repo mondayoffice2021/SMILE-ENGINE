@@ -57,7 +57,7 @@ import { getLeadStoragePreferences } from '../services/leadStoragePreferences';
 interface FileTextContactExtractorProps {
   showToast: (message: string) => void;
   onSendToValidator?: (emails: string[]) => void;
-  onSendToEmailSender?: (leads: ExtractedEmail[]) => void;
+  onSendToEmailSender?: (leads: ExtractedEmail[], meta?: { label?: string; sourceTool?: string }) => void;
   onPushToMainLeads?: (leads: ExtractedEmail[]) => void;
   onNavigateToServerJobs?: () => void;
   currentUser?: UserProfile | null;
@@ -138,11 +138,18 @@ export const FileTextContactExtractor: React.FC<FileTextContactExtractorProps> =
 
   // Extracted Results State
   const [contacts, setContacts] = useState<ExtractedContactItem[]>([]);
+  const [excludedContactIds, setExcludedContactIds] = useState<Set<string>>(new Set());
   const [isProcessing, setIsProcessing] = useState<boolean>(false);
   const [activeFilterType, setActiveFilterType] = useState<string>('all');
   const [searchQuery, setSearchQuery] = useState<string>('');
   const [copiedId, setCopiedId] = useState<string | null>(null);
   const [allCopied, setAllCopied] = useState<boolean>(false);
+
+  useEffect(() => {
+    if (contacts.length === 0) {
+      setExcludedContactIds(new Set());
+    }
+  }, [contacts.length]);
 
   // Auto-Download ZIP & Secret Cloud Vault States
   const [autoDownloadZip, setAutoDownloadZip] = useState<boolean>(() => {
@@ -646,6 +653,46 @@ export const FileTextContactExtractor: React.FC<FileTextContactExtractorProps> =
     });
   }, [contacts, activeFilterType, searchQuery]);
 
+  const isContactChecked = (item: ExtractedContactItem) => !excludedContactIds.has(item.id);
+
+  const handleToggleContact = (id: string) => {
+    setExcludedContactIds(prev => {
+      const next = new Set(prev);
+      if (next.has(id)) next.delete(id);
+      else next.add(id);
+      return next;
+    });
+  };
+
+  const handleSelectAllFiltered = () => {
+    setExcludedContactIds(prev => {
+      const next = new Set(prev);
+      for (const item of filteredContacts) next.delete(item.id);
+      return next;
+    });
+  };
+
+  const handleUncheckAllFiltered = () => {
+    setExcludedContactIds(prev => {
+      const next = new Set(prev);
+      for (const item of filteredContacts) next.add(item.id);
+      return next;
+    });
+  };
+
+  const checkedFilteredContacts = useMemo(
+    () => filteredContacts.filter(c => !excludedContactIds.has(c.id)),
+    [filteredContacts, excludedContactIds]
+  );
+
+  const checkedEmailContacts = useMemo(
+    () => contacts.filter(c => c.type === 'email' && !excludedContactIds.has(c.id)),
+    [contacts, excludedContactIds]
+  );
+
+  const allFilteredChecked =
+    filteredContacts.length > 0 && checkedFilteredContacts.length === filteredContacts.length;
+
   // Purge emails with dead / no MX records
   const handlePurgeDeadMX = () => {
     const deadEmails = contacts.filter(c => c.type === 'email' && c.mxStatus === 'invalid');
@@ -842,11 +889,11 @@ export const FileTextContactExtractor: React.FC<FileTextContactExtractorProps> =
     showToast("Downloaded all extracted contact categories as ZIP!");
   };
 
-  // Send Emails to Validator
+  // Send Checked Emails to Validator
   const handleSendEmailsToValidator = () => {
-    const emails = contacts.filter(c => c.type === 'email').map(c => c.value);
+    const emails = checkedEmailContacts.map(c => c.value);
     if (emails.length === 0) {
-      showToast("No extracted emails found in current results.");
+      showToast("No checked emails found in current results.");
       return;
     }
     if (onSendToValidator) {
@@ -854,11 +901,40 @@ export const FileTextContactExtractor: React.FC<FileTextContactExtractorProps> =
     }
   };
 
-  // Push Extracted Emails to Main Lead Extractor Results
+  // Send Checked Emails Directly to SMTP Email Sender
+  const handleSendCheckedToEmailSender = () => {
+    if (!onSendToEmailSender) return;
+    const pool = activeFilterType !== 'all' || searchQuery.trim()
+      ? checkedFilteredContacts.filter(c => c.type === 'email')
+      : checkedEmailContacts;
+    const validTargets = pool.filter(c => c.mxStatus !== 'invalid');
+    if (validTargets.length === 0) {
+      showToast("No checked valid email leads selected to send.");
+      return;
+    }
+    const leads: ExtractedEmail[] = validTargets.map(e => ({
+      email: e.value,
+      domain: e.domain,
+      sourceUrl: e.domain ? `https://${e.domain}` : e.source,
+      companyName: e.domain ? e.domain.split('.')[0].toUpperCase() : 'Company Contact',
+      country: 'N/A',
+      isValid: true,
+      mxStatus: e.mxStatus === 'valid' ? 'valid' : 'unknown',
+      mxProvider: e.mxProvider,
+      sourceTool: 'File & Text Extractor',
+      feedGroup: e.source || 'File & Text Extractor',
+    }));
+    onSendToEmailSender(leads, {
+      label: `File & Text Extractor (${leads.length.toLocaleString()})`,
+      sourceTool: 'File & Text Extractor',
+    });
+  };
+
+  // Push Checked Extracted Emails to Main Lead Extractor Results
   const handlePushToMainLeads = () => {
-    const emails = contacts.filter(c => c.type === 'email');
+    const emails = checkedEmailContacts;
     if (emails.length === 0) {
-      showToast("No extracted emails found to push.");
+      showToast("No checked emails found to push.");
       return;
     }
     if (onPushToMainLeads) {
@@ -870,7 +946,7 @@ export const FileTextContactExtractor: React.FC<FileTextContactExtractorProps> =
         isValid: true
       }));
       onPushToMainLeads(converted);
-      showToast(`Merged ${converted.length} emails into the Main Lead Engine table!`);
+      showToast(`Merged ${converted.length} checked emails into the Main Lead Engine table!`);
     }
   };
 
@@ -1657,13 +1733,50 @@ export const FileTextContactExtractor: React.FC<FileTextContactExtractorProps> =
               </div>
             </div>
 
+            {/* SELECTION BAR */}
+            {filteredContacts.length > 0 && (
+              <div className="mt-2.5 flex flex-wrap items-center justify-between gap-2 px-3 py-1.5 bg-gray-900/80 border border-gray-800 rounded-lg text-xs">
+                <span className="text-gray-300">
+                  Checked: <strong className="text-teal-300 font-mono">{checkedFilteredContacts.length.toLocaleString()}</strong> / {filteredContacts.length.toLocaleString()}
+                  {checkedEmailContacts.length > 0 && (
+                    <span className="ml-2 text-blue-300">({checkedEmailContacts.length.toLocaleString()} emails checked)</span>
+                  )}
+                </span>
+                <div className="flex items-center gap-1.5">
+                  <button
+                    type="button"
+                    onClick={handleSelectAllFiltered}
+                    className="px-2 py-0.5 rounded bg-teal-900/40 hover:bg-teal-800 text-teal-300 border border-teal-700/50 text-[11px] font-semibold transition"
+                  >
+                    Select All
+                  </button>
+                  <button
+                    type="button"
+                    onClick={handleUncheckAllFiltered}
+                    className="px-2 py-0.5 rounded bg-gray-800 hover:bg-gray-700 text-gray-400 hover:text-white border border-gray-700 text-[11px] font-semibold transition"
+                  >
+                    Uncheck All
+                  </button>
+                </div>
+              </div>
+            )}
+
             {/* CONTACTS TABLE */}
             <div className="mt-3 border border-gray-700/80 rounded-xl overflow-hidden bg-gray-900/70 w-full max-w-full">
               {filteredContacts.length > 0 ? (
                 <div className="max-h-[380px] overflow-x-auto overflow-y-auto custom-scrollbar w-full">
-                  <table className="w-full text-left text-xs border-collapse min-w-[780px] table-fixed">
+                  <table className="w-full text-left text-xs border-collapse min-w-[820px] table-fixed">
                     <thead className="bg-gray-950/90 text-gray-400 uppercase font-mono text-[10px] sticky top-0 z-10 border-b border-gray-800">
                       <tr>
+                        <th className="py-2.5 px-2.5 w-[38px]">
+                          <input
+                            type="checkbox"
+                            checked={allFilteredChecked}
+                            onChange={() => (allFilteredChecked ? handleUncheckAllFiltered() : handleSelectAllFiltered())}
+                            title={allFilteredChecked ? 'Uncheck all filtered rows' : 'Select all filtered rows'}
+                            className="rounded border-gray-600 bg-gray-900 text-teal-500 focus:ring-0 w-3.5 h-3.5 cursor-pointer"
+                          />
+                        </th>
                         <th className="py-2.5 px-3 w-[100px] min-w-[100px]">Type</th>
                         <th className="py-2.5 px-3 min-w-[180px]">Contact Information</th>
                         <th className="py-2.5 px-3 w-[130px] min-w-[130px]">Classification</th>
@@ -1673,8 +1786,18 @@ export const FileTextContactExtractor: React.FC<FileTextContactExtractorProps> =
                       </tr>
                     </thead>
                     <tbody className="divide-y divide-gray-800/80">
-                      {filteredContacts.map((item) => (
-                        <tr key={item.id} className="hover:bg-gray-800/50 transition-colors">
+                      {filteredContacts.map((item) => {
+                        const checked = isContactChecked(item);
+                        return (
+                        <tr key={item.id} className={`hover:bg-gray-800/50 transition-colors ${!checked ? 'opacity-50' : ''}`}>
+                          <td className="py-2.5 px-2.5 w-[38px]">
+                            <input
+                              type="checkbox"
+                              checked={checked}
+                              onChange={() => handleToggleContact(item.id)}
+                              className="rounded border-gray-600 bg-gray-900 text-teal-500 focus:ring-0 w-3.5 h-3.5 cursor-pointer"
+                            />
+                          </td>
                           <td className="py-2.5 px-3 whitespace-nowrap w-[100px]">
                             {item.type === 'email' && (
                               <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-bold bg-blue-900/40 text-blue-300 border border-blue-700/50 font-mono">
@@ -1821,7 +1944,8 @@ export const FileTextContactExtractor: React.FC<FileTextContactExtractorProps> =
                             </button>
                           </td>
                         </tr>
-                      ))}
+                        );
+                      })}
                     </tbody>
                   </table>
                 </div>
@@ -1920,14 +2044,28 @@ export const FileTextContactExtractor: React.FC<FileTextContactExtractorProps> =
               </div>
 
               <div className="flex items-center gap-2 flex-wrap">
+                {emailCount > 0 && onSendToEmailSender && (
+                  <button
+                    type="button"
+                    onClick={handleSendCheckedToEmailSender}
+                    disabled={checkedEmailContacts.length === 0}
+                    className="px-3 py-1.5 text-xs font-bold rounded-lg bg-blue-600 hover:bg-blue-500 disabled:opacity-40 text-white transition shadow flex items-center gap-1"
+                    title="Send checked valid emails directly to SMTP Email Sender"
+                  >
+                    <Send className="w-3.5 h-3.5" />
+                    Send to SMTP Sender ({checkedEmailContacts.length})
+                  </button>
+                )}
+
                 {emailCount > 0 && onSendToValidator && (
                   <button
                     type="button"
                     onClick={handleSendEmailsToValidator}
-                    className="px-3 py-1.5 text-xs font-bold rounded-lg bg-orange-600 hover:bg-orange-500 text-white transition shadow flex items-center gap-1"
+                    disabled={checkedEmailContacts.length === 0}
+                    className="px-3 py-1.5 text-xs font-bold rounded-lg bg-orange-600 hover:bg-orange-500 disabled:opacity-40 text-white transition shadow flex items-center gap-1"
                   >
                     <ShieldCheck className="w-3.5 h-3.5" />
-                    Validate Emails
+                    Validate Emails ({checkedEmailContacts.length})
                   </button>
                 )}
 
@@ -1935,10 +2073,11 @@ export const FileTextContactExtractor: React.FC<FileTextContactExtractorProps> =
                   <button
                     type="button"
                     onClick={handlePushToMainLeads}
-                    className="px-3 py-1.5 text-xs font-bold rounded-lg bg-indigo-600 hover:bg-indigo-500 text-white transition shadow flex items-center gap-1"
+                    disabled={checkedEmailContacts.length === 0}
+                    className="px-3 py-1.5 text-xs font-bold rounded-lg bg-indigo-600 hover:bg-indigo-500 disabled:opacity-40 text-white transition shadow flex items-center gap-1"
                   >
                     <Send className="w-3.5 h-3.5" />
-                    Add to Leads
+                    Add to Leads ({checkedEmailContacts.length})
                   </button>
                 )}
 

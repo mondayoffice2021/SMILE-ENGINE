@@ -39,7 +39,7 @@ import {
   Lock,
   Archive,
 } from 'lucide-react';
-import type { ExtractedEmail, SmtpRelay, EmailAttachment } from '../types';
+import type { ExtractedEmail, SmtpRelay, EmailAttachment, TransferredLeadBatch } from '../types';
 import type { UserProfile } from '../services/serverApiClient';
 import {
   SMTP_PRESETS,
@@ -62,6 +62,7 @@ import {
   uploadToCloudFiles,
   uploadTextToCloudFiles,
   listCloudFiles,
+  mergeCloudFiles,
   deleteCloudFile,
   deleteAllCloudFiles,
   type CloudFileRecord,
@@ -109,6 +110,9 @@ import { useActiveWakeLock } from '../hooks/useWakeLock';
 interface EmailSenderProps {
   showToast: (msg: string) => void;
   extractedLeads?: ExtractedEmail[];
+  transferredBatches?: TransferredLeadBatch[];
+  onRemoveTransferredBatch?: (batchId: string) => void;
+  onClearTransferredBatches?: () => void;
   currentUser?: UserProfile | null;
   onOpenAuth?: () => void;
   onNavigateToServerJobs?: () => void;
@@ -251,6 +255,9 @@ function loadInitialHeaders(): CampaignHeaderSettings {
 export const EmailSender: React.FC<EmailSenderProps> = ({
   showToast,
   extractedLeads = [],
+  transferredBatches = [],
+  onRemoveTransferredBatch,
+  onClearTransferredBatches,
 }) => {
   // Primary 4-step workflow
   const [step, setStep] = useState<StepKey>('recipients');
@@ -261,6 +268,12 @@ export const EmailSender: React.FC<EmailSenderProps> = ({
   const [selectedCloudFile, setSelectedCloudFile] = useState<CloudFileRecord | null>(null);
   const [cloudFiles, setCloudFiles] = useState<CloudFileRecord[]>([]);
   const [loadingCloudFiles, setLoadingCloudFiles] = useState<boolean>(false);
+  const [checkedCloudFileIds, setCheckedCloudFileIds] = useState<Set<string>>(new Set());
+  const [isMergingCloudFiles, setIsMergingCloudFiles] = useState<boolean>(false);
+  const [activeFeedBatchFilter, setActiveFeedBatchFilter] = useState<string>('all');
+  const [feedSearchQuery, setFeedSearchQuery] = useState<string>('');
+  const [excludedFeedRowKeys, setExcludedFeedRowKeys] = useState<Set<string>>(new Set());
+  const [showTransferredQueue, setShowTransferredQueue] = useState<boolean>(true);
   const [confirmDeleteFileId, setConfirmDeleteFileId] = useState<string | null>(null);
   const [deletingFileId, setDeletingFileId] = useState<string | null>(null);
   const [confirmDeleteAllFiles, setConfirmDeleteAllFiles] = useState<boolean>(false);
@@ -1095,14 +1108,128 @@ export const EmailSender: React.FC<EmailSenderProps> = ({
     }
   };
 
+  const normalizedFeedBatches = useMemo<TransferredLeadBatch[]>(() => {
+    if (transferredBatches.length > 0) return transferredBatches;
+    if (extractedLeads.length === 0) return [];
+    return [
+      {
+        id: 'workspace_leads',
+        label: `Workspace Leads (${extractedLeads.length.toLocaleString()})`,
+        sourceTool: extractedLeads.find((l) => l.sourceTool)?.sourceTool || 'Workspace',
+        createdAt: '',
+        leads: extractedLeads,
+      },
+    ];
+  }, [transferredBatches, extractedLeads]);
+
+  useEffect(() => {
+    if (activeFeedBatchFilter !== 'all' && !normalizedFeedBatches.some((b) => b.id === activeFeedBatchFilter)) {
+      setActiveFeedBatchFilter('all');
+    }
+  }, [normalizedFeedBatches, activeFeedBatchFilter]);
+
+  const makeFeedRowKey = (batchId: string, email: string) => `${batchId}::${email.toLowerCase()}`;
+
+  const filteredFeedRows = useMemo(() => {
+    const q = feedSearchQuery.trim().toLowerCase();
+    const out: { batchId: string; batchLabel: string; sourceTool: string; lead: ExtractedEmail }[] = [];
+    for (const batch of normalizedFeedBatches) {
+      if (activeFeedBatchFilter !== 'all' && batch.id !== activeFeedBatchFilter) continue;
+      for (const lead of batch.leads) {
+        if (!lead?.email) continue;
+        if (q) {
+          const hay = `${lead.email} ${lead.companyName || ''} ${lead.country || ''} ${lead.feedGroup || ''} ${lead.role || ''} ${batch.sourceTool}`.toLowerCase();
+          if (!hay.includes(q)) continue;
+        }
+        out.push({
+          batchId: batch.id,
+          batchLabel: batch.label,
+          sourceTool: lead.sourceTool || batch.sourceTool,
+          lead,
+        });
+      }
+    }
+    return out;
+  }, [normalizedFeedBatches, activeFeedBatchFilter, feedSearchQuery]);
+
+  const checkedVisibleFeedRows = useMemo(
+    () => filteredFeedRows.filter((row) => !excludedFeedRowKeys.has(makeFeedRowKey(row.batchId, row.lead.email))),
+    [filteredFeedRows, excludedFeedRowKeys]
+  );
+
+  const checkedUniqueFeedLeads = useMemo(() => {
+    const seen = new Set<string>();
+    const out: ExtractedEmail[] = [];
+    for (const batch of normalizedFeedBatches) {
+      for (const lead of batch.leads) {
+        if (!lead?.email) continue;
+        if (excludedFeedRowKeys.has(makeFeedRowKey(batch.id, lead.email))) continue;
+        const lower = lead.email.trim().toLowerCase();
+        if (seen.has(lower)) continue;
+        seen.add(lower);
+        out.push(lead);
+      }
+    }
+    return out;
+  }, [normalizedFeedBatches, excludedFeedRowKeys]);
+
+  const handleToggleFeedRow = (batchId: string, email: string) => {
+    const key = makeFeedRowKey(batchId, email);
+    setExcludedFeedRowKeys((prev) => {
+      const next = new Set(prev);
+      if (next.has(key)) next.delete(key);
+      else next.add(key);
+      return next;
+    });
+  };
+
+  const handleToggleBatchAll = (batch: TransferredLeadBatch) => {
+    const allChecked = batch.leads.every((l) => !excludedFeedRowKeys.has(makeFeedRowKey(batch.id, l.email)));
+    setExcludedFeedRowKeys((prev) => {
+      const next = new Set(prev);
+      for (const l of batch.leads) {
+        const key = makeFeedRowKey(batch.id, l.email);
+        if (allChecked) next.add(key);
+        else next.delete(key);
+      }
+      return next;
+    });
+  };
+
+  const handleSelectAllVisibleFeedRows = () => {
+    setExcludedFeedRowKeys((prev) => {
+      const next = new Set(prev);
+      for (const row of filteredFeedRows) {
+        next.delete(makeFeedRowKey(row.batchId, row.lead.email));
+      }
+      return next;
+    });
+  };
+
+  const handleUncheckAllVisibleFeedRows = () => {
+    setExcludedFeedRowKeys((prev) => {
+      const next = new Set(prev);
+      for (const row of filteredFeedRows) {
+        next.add(makeFeedRowKey(row.batchId, row.lead.email));
+      }
+      return next;
+    });
+  };
+
   const handleSaveTransferredToCloud = async () => {
-    if (extractedLeads.length === 0 || savingTransferred) return;
+    if (checkedUniqueFeedLeads.length === 0 || savingTransferred) {
+      if (normalizedFeedBatches.length > 0 && checkedUniqueFeedLeads.length === 0) {
+        showToast('Select at least one transferred lead to load into your campaign.');
+      }
+      return;
+    }
     setSavingTransferred(true);
     try {
-      const lines = ['email,name,company,country,phone'];
-      for (const lead of extractedLeads) {
+      const lines = ['email,name,company,country,phone,role'];
+      for (const lead of checkedUniqueFeedLeads) {
         if (!lead?.email) continue;
         const name = lead.fullName || [lead.firstName, lead.lastName].filter(Boolean).join(' ');
+        const groupOrRole = lead.role || lead.feedGroup || lead.sourceTool || '';
         lines.push(
           [
             csvSafeCell(lead.email),
@@ -1110,6 +1237,7 @@ export const EmailSender: React.FC<EmailSenderProps> = ({
             csvSafeCell(lead.companyName),
             csvSafeCell(lead.country),
             csvSafeCell(lead.phone),
+            csvSafeCell(groupOrRole),
           ].join(',')
         );
       }
@@ -1118,14 +1246,52 @@ export const EmailSender: React.FC<EmailSenderProps> = ({
       setSelectedCloudFile(record);
       setSourceMode('upload');
       if (!campaignName.trim()) {
-        setCampaignName(`Transferred Leads (${extractedLeads.length.toLocaleString()})`);
+        setCampaignName(`Transferred Leads (${checkedUniqueFeedLeads.length.toLocaleString()})`);
       }
       await refreshCloudFiles();
-      showToast(`Saved ${extractedLeads.length.toLocaleString()} leads to cloud storage.`);
+      showToast(`Loaded ${checkedUniqueFeedLeads.length.toLocaleString()} checked leads into campaign cloud file!`);
     } catch (err: any) {
       showToast(err?.message || 'Could not save transferred leads to cloud.');
     } finally {
       setSavingTransferred(false);
+    }
+  };
+
+  const handleCombineAndLoadCloudFiles = async () => {
+    const selectedIds: string[] = cloudFiles.filter((f) => checkedCloudFileIds.has(f.id)).map((f) => f.id);
+    if (selectedIds.length === 0 || isMergingCloudFiles) {
+      showToast('Check at least one sorted cloud file first.');
+      return;
+    }
+    if (selectedIds.length === 1) {
+      const single = cloudFiles.find((f) => f.id === selectedIds[0]);
+      if (single) {
+        setSelectedCloudFile(single);
+        setConfirmDeleteSelectedFile(false);
+        if (!campaignName.trim()) {
+          setCampaignName(single.originalName.replace(/\.[^.]+$/, ''));
+        }
+        showToast(`Loaded "${single.originalName}" (${single.totalLines.toLocaleString()} lines).`);
+      }
+      return;
+    }
+    setIsMergingCloudFiles(true);
+    try {
+      const result = await mergeCloudFiles(selectedIds);
+      setSelectedCloudFile(result.file);
+      setConfirmDeleteSelectedFile(false);
+      setCheckedCloudFileIds(new Set());
+      if (!campaignName.trim()) {
+        setCampaignName(`Combined Sorted Lists (${result.uniqueCount.toLocaleString()})`);
+      }
+      await refreshCloudFiles();
+      showToast(
+        `Combined ${result.mergedFileCount} files into "${result.file.originalName}" (${result.uniqueCount.toLocaleString()} unique leads, ${result.duplicatesRemoved.toLocaleString()} duplicates removed).`
+      );
+    } catch (err: any) {
+      showToast(err?.message || 'Failed to merge checked cloud files.');
+    } finally {
+      setIsMergingCloudFiles(false);
     }
   };
 
@@ -2275,22 +2441,225 @@ export const EmailSender: React.FC<EmailSenderProps> = ({
             </div>
           </div>
 
-          {/* Optional transferred leads shortcut */}
-          {extractedLeads.length > 0 && (
-            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 px-4 py-3 bg-slate-950 border border-slate-800 rounded-lg">
-              <div className="text-sm text-slate-300 tabular-nums">
-                <span className="font-medium text-white">{extractedLeads.length.toLocaleString()}</span>{' '}
-                lead{extractedLeads.length === 1 ? '' : 's'} available from your workspace tabs.
+          {/* Organized Transferred Workspace Feeds Queue */}
+          {normalizedFeedBatches.length > 0 && (
+            <div className="bg-slate-950/90 border border-blue-500/30 rounded-xl overflow-hidden">
+              <div className="flex flex-wrap items-center justify-between gap-3 px-4 py-3 bg-slate-900/90 border-b border-slate-800">
+                <div className="min-w-0">
+                  <div className="flex items-center gap-2 flex-wrap">
+                    <span className="text-sm font-semibold text-white">
+                      Workspace Transferred Feeds
+                    </span>
+                    <span className="px-2 py-0.5 rounded bg-blue-500/15 border border-blue-500/30 text-blue-300 text-xs font-mono tabular-nums">
+                      {checkedUniqueFeedLeads.length.toLocaleString()} checked unique
+                    </span>
+                    <span className="text-xs text-slate-400">
+                      from {normalizedFeedBatches.length} feed{normalizedFeedBatches.length === 1 ? '' : 's'}
+                    </span>
+                  </div>
+                  <p className="text-xs text-slate-400 mt-0.5">
+                    Select/uncheck individual emails or feed batches before loading them into your campaign recipients.
+                  </p>
+                </div>
+
+                <div className="flex items-center gap-2 flex-wrap shrink-0">
+                  <button
+                    type="button"
+                    onClick={() => setShowTransferredQueue((v) => !v)}
+                    className="px-2.5 py-1.5 text-xs font-medium text-slate-300 hover:text-white bg-slate-800 hover:bg-slate-700 border border-slate-700 rounded-lg transition-colors"
+                  >
+                    {showTransferredQueue ? 'Hide Queue' : 'Show Queue'}
+                  </button>
+                  {onClearTransferredBatches && transferredBatches.length > 0 && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        onClearTransferredBatches();
+                        setExcludedFeedRowKeys(new Set());
+                      }}
+                      className="px-2.5 py-1.5 text-xs font-medium text-rose-300 hover:text-white bg-rose-950/40 hover:bg-rose-900/60 border border-rose-500/30 rounded-lg transition-colors"
+                    >
+                      Clear Queue
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    disabled={savingTransferred || checkedUniqueFeedLeads.length === 0}
+                    onClick={handleSaveTransferredToCloud}
+                    className="inline-flex items-center gap-2 px-3.5 py-1.5 text-xs font-semibold text-white bg-blue-600 hover:bg-blue-500 rounded-lg transition-colors whitespace-nowrap shrink-0 disabled:opacity-50"
+                  >
+                    {savingTransferred ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Cloud className="w-3.5 h-3.5" />}
+                    <span>Load Checked to Campaign ({checkedUniqueFeedLeads.length.toLocaleString()})</span>
+                  </button>
+                </div>
               </div>
-              <button
-                type="button"
-                disabled={savingTransferred}
-                onClick={handleSaveTransferredToCloud}
-                className="inline-flex items-center gap-2 px-3.5 py-1.5 text-xs font-medium text-white bg-blue-600 hover:bg-blue-500 rounded-lg transition-colors whitespace-nowrap shrink-0 disabled:opacity-50"
-              >
-                {savingTransferred ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Cloud className="w-3.5 h-3.5" />}
-                <span>Save leads to cloud</span>
-              </button>
+
+              {showTransferredQueue && (
+                <div className="p-4 space-y-3">
+                  {/* Feed Batch Pills (check/uncheck whole group, filter, or remove) */}
+                  <div className="flex flex-wrap items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={() => setActiveFeedBatchFilter('all')}
+                      className={`px-2.5 py-1 rounded-lg text-xs font-medium border transition-colors ${
+                        activeFeedBatchFilter === 'all'
+                          ? 'bg-blue-600 text-white border-blue-500'
+                          : 'bg-slate-900 text-slate-300 border-slate-700 hover:border-slate-600'
+                      }`}
+                    >
+                      All Feeds ({normalizedFeedBatches.length})
+                    </button>
+                    {normalizedFeedBatches.map((batch) => {
+                      const batchCheckedCount = batch.leads.filter(
+                        (l) => !excludedFeedRowKeys.has(makeFeedRowKey(batch.id, l.email))
+                      ).length;
+                      const allBatchChecked = batch.leads.length > 0 && batchCheckedCount === batch.leads.length;
+                      const isActiveFilter = activeFeedBatchFilter === batch.id;
+                      return (
+                        <div
+                          key={batch.id}
+                          className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-xs border transition-colors ${
+                            isActiveFilter
+                              ? 'bg-blue-950/70 border-blue-500 text-white'
+                              : 'bg-slate-900 border-slate-700 text-slate-300'
+                          }`}
+                        >
+                          <input
+                            type="checkbox"
+                            checked={allBatchChecked}
+                            onChange={() => handleToggleBatchAll(batch)}
+                            title={allBatchChecked ? `Uncheck all in ${batch.label}` : `Select all in ${batch.label}`}
+                            className="rounded border-slate-600 bg-slate-950 text-blue-500 focus:ring-0 w-3.5 h-3.5 cursor-pointer"
+                          />
+                          <button
+                            type="button"
+                            onClick={() => setActiveFeedBatchFilter(isActiveFilter ? 'all' : batch.id)}
+                            className="text-left font-medium hover:text-white truncate max-w-[200px]"
+                            title={`Filter by ${batch.label}`}
+                          >
+                            {batch.label}
+                          </button>
+                          <span className="text-[11px] font-mono text-blue-300">
+                            {batchCheckedCount}/{batch.leads.length}
+                          </span>
+                          {onRemoveTransferredBatch && batch.id !== 'workspace_leads' && (
+                            <button
+                              type="button"
+                              onClick={() => onRemoveTransferredBatch(batch.id)}
+                              className="text-slate-500 hover:text-rose-400 ml-0.5"
+                              title={`Remove ${batch.label} from queue`}
+                            >
+                              <X className="w-3.5 h-3.5" />
+                            </button>
+                          )}
+                        </div>
+                      );
+                    })}
+                  </div>
+
+                  {/* Search + Select All / Uncheck All Controls */}
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="relative flex-1 min-w-[200px] max-w-sm">
+                      <Search className="w-3.5 h-3.5 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
+                      <input
+                        type="text"
+                        value={feedSearchQuery}
+                        onChange={(e) => setFeedSearchQuery(e.target.value)}
+                        placeholder="Search transferred email, category, company, country..."
+                        className="w-full pl-8 pr-3 py-1.5 text-xs bg-slate-900 border border-slate-700 rounded-lg text-white placeholder-slate-500 focus:outline-none focus:border-blue-500"
+                      />
+                    </div>
+                    <div className="flex items-center gap-2 text-xs">
+                      <span className="text-slate-400 font-mono">
+                        {checkedVisibleFeedRows.length.toLocaleString()} / {filteredFeedRows.length.toLocaleString()} shown checked
+                      </span>
+                      <button
+                        type="button"
+                        onClick={handleSelectAllVisibleFeedRows}
+                        className="px-2.5 py-1 rounded bg-blue-900/40 hover:bg-blue-800 text-blue-300 border border-blue-700/50 text-[11px] font-semibold transition"
+                      >
+                        Select All
+                      </button>
+                      <button
+                        type="button"
+                        onClick={handleUncheckAllVisibleFeedRows}
+                        className="px-2.5 py-1 rounded bg-slate-800 hover:bg-slate-700 text-slate-300 hover:text-white border border-slate-700 text-[11px] font-semibold transition"
+                      >
+                        Uncheck All
+                      </button>
+                    </div>
+                  </div>
+
+                  {/* Organized Preview Table */}
+                  <div className="max-h-64 overflow-auto border border-slate-800 rounded-lg bg-slate-900/60">
+                    <table className="w-full text-left text-xs border-collapse">
+                      <thead className="sticky top-0 bg-slate-950/95 text-slate-400 uppercase font-mono text-[10px] border-b border-slate-800">
+                        <tr>
+                          <th className="py-2 px-3 w-9">
+                            <input
+                              type="checkbox"
+                              checked={filteredFeedRows.length > 0 && checkedVisibleFeedRows.length === filteredFeedRows.length}
+                              onChange={() =>
+                                checkedVisibleFeedRows.length === filteredFeedRows.length
+                                  ? handleUncheckAllVisibleFeedRows()
+                                  : handleSelectAllVisibleFeedRows()
+                              }
+                              className="rounded border-slate-600 bg-slate-900 text-blue-500 focus:ring-0 w-3.5 h-3.5 cursor-pointer"
+                            />
+                          </th>
+                          <th className="py-2 px-3">Email</th>
+                          <th className="py-2 px-3">Category / Group</th>
+                          <th className="py-2 px-3">Company</th>
+                          <th className="py-2 px-3">Country</th>
+                          <th className="py-2 px-3">Source Feed</th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-slate-800/70">
+                        {filteredFeedRows.slice(0, 200).map((row, idx) => {
+                          const checked = !excludedFeedRowKeys.has(makeFeedRowKey(row.batchId, row.lead.email));
+                          return (
+                            <tr
+                              key={`${row.batchId}-${row.lead.email}-${idx}`}
+                              className={`hover:bg-slate-800/40 transition-colors ${!checked ? 'opacity-50' : ''}`}
+                            >
+                              <td className="py-1.5 px-3 w-9">
+                                <input
+                                  type="checkbox"
+                                  checked={checked}
+                                  onChange={() => handleToggleFeedRow(row.batchId, row.lead.email)}
+                                  className="rounded border-slate-600 bg-slate-900 text-blue-500 focus:ring-0 w-3.5 h-3.5 cursor-pointer"
+                                />
+                              </td>
+                              <td className="py-1.5 px-3 font-mono text-blue-300 truncate max-w-[220px]">
+                                {row.lead.email}
+                              </td>
+                              <td className="py-1.5 px-3 text-slate-300 truncate max-w-[160px]">
+                                {row.lead.feedGroup || row.lead.role || '—'}
+                              </td>
+                              <td className="py-1.5 px-3 text-slate-300 truncate max-w-[160px]">
+                                {row.lead.companyName || '—'}
+                              </td>
+                              <td className="py-1.5 px-3 text-slate-400 truncate max-w-[110px]">
+                                {row.lead.country && row.lead.country !== 'N/A' ? row.lead.country : '—'}
+                              </td>
+                              <td className="py-1.5 px-3 text-slate-400 truncate max-w-[140px]">
+                                {row.sourceTool}
+                              </td>
+                            </tr>
+                          );
+                        })}
+                        {filteredFeedRows.length > 200 && (
+                          <tr>
+                            <td colSpan={6} className="py-2 px-3 text-center text-[11px] text-slate-400 font-mono bg-slate-950/60">
+                              Showing first 200 of {filteredFeedRows.length.toLocaleString()} rows · All {checkedUniqueFeedLeads.length.toLocaleString()} checked leads will load when clicked.
+                            </td>
+                          </tr>
+                        )}
+                      </tbody>
+                    </table>
+                  </div>
+                </div>
+              )}
             </div>
           )}
 
@@ -2392,7 +2761,44 @@ export const EmailSender: React.FC<EmailSenderProps> = ({
                     </>
                   )}
                 </span>
-                <div className="flex items-center gap-3">
+                <div className="flex items-center gap-2.5 flex-wrap">
+                  {cloudFiles.length > 0 && (
+                    <>
+                      <button
+                        type="button"
+                        onClick={() => setCheckedCloudFileIds(new Set(cloudFiles.map((f) => f.id)))}
+                        className="px-2 py-1 text-[11px] font-medium text-blue-300 bg-blue-900/30 hover:bg-blue-900/50 border border-blue-700/40 rounded transition-colors whitespace-nowrap"
+                      >
+                        Select All
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setCheckedCloudFileIds(new Set())}
+                        className="px-2 py-1 text-[11px] font-medium text-slate-300 bg-slate-800 hover:bg-slate-700 border border-slate-700 rounded transition-colors whitespace-nowrap"
+                      >
+                        Uncheck All
+                      </button>
+                      {checkedCloudFileIds.size > 0 && (
+                        <button
+                          type="button"
+                          disabled={isMergingCloudFiles}
+                          onClick={() => void handleCombineAndLoadCloudFiles()}
+                          className="inline-flex items-center gap-1.5 px-3 py-1 text-xs font-semibold text-white bg-blue-600 hover:bg-blue-500 rounded-lg transition-colors whitespace-nowrap disabled:opacity-50"
+                        >
+                          {isMergingCloudFiles ? (
+                            <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                          ) : (
+                            <Cloud className="w-3.5 h-3.5" />
+                          )}
+                          <span>
+                            {checkedCloudFileIds.size === 1
+                              ? 'Load Checked File'
+                              : `Combine & Load (${checkedCloudFileIds.size})`}
+                          </span>
+                        </button>
+                      )}
+                    </>
+                  )}
                   {cloudFiles.length > 0 && (
                     <button
                       type="button"
@@ -2430,15 +2836,30 @@ export const EmailSender: React.FC<EmailSenderProps> = ({
                 <div className="max-h-72 overflow-y-auto divide-y divide-slate-800/80">
                   {cloudFiles.map((f) => {
                     const isSelected = selectedCloudFile?.id === f.id;
+                    const isCheckedForMerge = checkedCloudFileIds.has(f.id);
                     const isConfirming = confirmDeleteFileId === f.id;
                     const isDeleting = deletingFileId === f.id;
                     return (
                       <div
                         key={f.id}
                         className={`flex items-center justify-between gap-3 px-4 py-3 transition-colors ${
-                          isSelected ? 'bg-blue-600/15 text-white' : 'hover:bg-slate-900 text-slate-300'
+                          isSelected ? 'bg-blue-600/15 text-white' : isCheckedForMerge ? 'bg-slate-900/90 text-white' : 'hover:bg-slate-900 text-slate-300'
                         }`}
                       >
+                        <input
+                          type="checkbox"
+                          checked={isCheckedForMerge}
+                          onChange={() => {
+                            setCheckedCloudFileIds((prev) => {
+                              const next = new Set(prev);
+                              if (next.has(f.id)) next.delete(f.id);
+                              else next.add(f.id);
+                              return next;
+                            });
+                          }}
+                          title="Check file to combine & load multiple sorted lists"
+                          className="rounded border-slate-600 bg-slate-950 text-blue-500 focus:ring-0 w-4 h-4 cursor-pointer shrink-0"
+                        />
                         <button
                           type="button"
                           onClick={() => {

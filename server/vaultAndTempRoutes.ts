@@ -1,9 +1,11 @@
 import fs from 'fs';
 import path from 'path';
+import readline from 'readline';
 import crypto from 'crypto';
 import multer from 'multer';
 import express from 'express';
 import { dbSecretVault, dbTempStorage, dbCloudFiles, dbCheckpoints, dbMaintenance, TEMP_STORAGE_DIR, CLOUD_FILES_DIR } from './db';
+import { extractNormalizedEmailsFromText } from '../services/emailSanitizer';
 import type { AuthRequest } from './auth';
 
 interface ChunkUploadSession {
@@ -536,6 +538,203 @@ export function registerVaultAndTempRoutes(app: express.Application) {
       });
     } catch (err: any) {
       res.status(404).json({ error: err?.message || 'Failed to stream lines from cloud file' });
+    }
+  });
+
+  // Merge multiple sorted cloud files into one deduplicated structured CSV cloud file
+  app.post('/api/cloud-files/merge', async (req: AuthRequest, res) => {
+    try {
+      const rawIds = Array.isArray(req.body?.fileIds) ? req.body.fileIds : [];
+      const fileIds: string[] = Array.from(
+        new Set(rawIds.filter((id: unknown): id is string => typeof id === 'string' && id.trim().length > 0))
+      );
+      if (fileIds.length === 0) {
+        return res.status(400).json({ error: 'Select at least one cloud file to merge.' });
+      }
+
+      const resolvedSources: { id: string; filePath: string; originalName: string }[] = [];
+      for (const fid of fileIds) {
+        const resolved = dbCloudFiles.getResolvedPath(fid);
+        if (resolved && fs.existsSync(resolved.filePath)) {
+          resolvedSources.push({ id: fid, filePath: resolved.filePath, originalName: resolved.originalName });
+        }
+      }
+      if (resolvedSources.length === 0) {
+        return res.status(404).json({ error: 'None of the selected cloud files exist on disk.' });
+      }
+
+      if (!fs.existsSync(CLOUD_FILES_DIR)) {
+        fs.mkdirSync(CLOUD_FILES_DIR, { recursive: true });
+      }
+      const requestedName = typeof req.body?.filename === 'string' ? req.body.filename.trim() : '';
+      const outName = requestedName
+        ? (requestedName.toLowerCase().endsWith('.csv') ? requestedName : `${requestedName}.csv`)
+        : `merged_sorted_${resolvedSources.length}_files_${new Date().toISOString().slice(0, 10)}.csv`;
+
+      const tempMergePath = path.join(CLOUD_FILES_DIR, `tmp_merge_${crypto.randomUUID()}.csv`);
+      const ws = fs.createWriteStream(tempMergePath, { encoding: 'utf-8' });
+      const seenEmails = new Set<string>();
+      let uniqueCount = 0;
+      let duplicatesRemoved = 0;
+
+      const csvCell = (val: string) => {
+        const s = String(val || '').replace(/\r?\n/g, ' ').trim();
+        if (!s) return '';
+        return `"${s.replace(/"/g, '""')}"`;
+      };
+
+      const splitCsvLine = (line: string, delim: string): string[] => {
+        const out: string[] = [];
+        let cur = '';
+        let inQuotes = false;
+        for (let i = 0; i < line.length; i++) {
+          const ch = line[i];
+          if (ch === '"') {
+            if (inQuotes && line[i + 1] === '"') {
+              cur += '"';
+              i++;
+            } else {
+              inQuotes = !inQuotes;
+            }
+          } else if (ch === delim && !inQuotes) {
+            out.push(cur.trim());
+            cur = '';
+          } else {
+            cur += ch;
+          }
+        }
+        out.push(cur.trim());
+        return out;
+      };
+
+      ws.write('email,name,company,country,phone,role\n');
+
+      try {
+        for (const src of resolvedSources) {
+          let headerChecked = false;
+          let delimiter = ',';
+          let colEmail = -1;
+          let colName = -1;
+          let colFirst = -1;
+          let colLast = -1;
+          let colCompany = -1;
+          let colCountry = -1;
+          let colPhone = -1;
+          let colRole = -1;
+
+          const rl = readline.createInterface({
+            input: fs.createReadStream(src.filePath, { encoding: 'utf-8' }),
+            crlfDelay: Infinity
+          });
+
+          for await (const rawLine of rl) {
+            const line = rawLine.trim();
+            if (!line) continue;
+
+            if (!headerChecked) {
+              headerChecked = true;
+              const tabCount = (line.match(/\t/g) || []).length;
+              const semiCount = (line.match(/;/g) || []).length;
+              const commaCount = (line.match(/,/g) || []).length;
+              if (tabCount >= commaCount && tabCount >= semiCount && tabCount > 0) delimiter = '\t';
+              else if (semiCount > commaCount && semiCount > 0) delimiter = ';';
+              else delimiter = ',';
+
+              const cols = splitCsvLine(line, delimiter).map(c => c.toLowerCase().replace(/[^a-z0-9_]/g, ''));
+              const looksLikeHeader = !line.includes('@') && cols.some(c =>
+                c === 'email' || c === 'emails' || c === 'emailaddress' || c === 'mail' || c === 'country' || c === 'company'
+              );
+              if (looksLikeHeader) {
+                cols.forEach((c, idx) => {
+                  if (colEmail === -1 && (c === 'email' || c === 'emails' || c === 'emailaddress' || c === 'mail' || c === 'e_mail')) colEmail = idx;
+                  else if (colRole === -1 && (c === 'role' || c === 'jobtitle' || c === 'job_title' || c === 'title' || c === 'category' || c === 'group')) colRole = idx;
+                  else if (colFirst === -1 && (c === 'firstname' || c === 'first_name' || c === 'fname')) colFirst = idx;
+                  else if (colLast === -1 && (c === 'lastname' || c === 'last_name' || c === 'lname')) colLast = idx;
+                  else if (colName === -1 && (c === 'name' || c === 'fullname' || c === 'full_name' || c === 'contact')) colName = idx;
+                  else if (colCompany === -1 && (c === 'company' || c === 'companyname' || c === 'company_name' || c === 'organization')) colCompany = idx;
+                  else if (colCountry === -1 && (c === 'country' || c === 'nation' || c === 'location' || c === 'region')) colCountry = idx;
+                  else if (colPhone === -1 && (c === 'phone' || c === 'tel' || c === 'telephone' || c === 'mobile')) colPhone = idx;
+                });
+                continue;
+              }
+            }
+
+            let foundEmails: string[] = [];
+            let name = '';
+            let company = '';
+            let country = '';
+            let phone = '';
+            let role = '';
+
+            if (colEmail >= 0) {
+              const cols = splitCsvLine(line, delimiter);
+              const cell = cols[colEmail] || '';
+              foundEmails = extractNormalizedEmailsFromText(cell.includes('@') ? cell : line).emails;
+              const first = colFirst >= 0 ? (cols[colFirst] || '').trim() : '';
+              const last = colLast >= 0 ? (cols[colLast] || '').trim() : '';
+              const full = colName >= 0 ? (cols[colName] || '').trim() : '';
+              name = full || [first, last].filter(Boolean).join(' ');
+              company = colCompany >= 0 ? (cols[colCompany] || '').trim() : '';
+              country = colCountry >= 0 ? (cols[colCountry] || '').trim() : '';
+              phone = colPhone >= 0 ? (cols[colPhone] || '').trim() : '';
+              role = colRole >= 0 ? (cols[colRole] || '').trim() : '';
+            } else {
+              foundEmails = extractNormalizedEmailsFromText(line).emails;
+            }
+
+            for (const em of foundEmails) {
+              const lower = em.toLowerCase().trim();
+              if (!lower || !lower.includes('@')) continue;
+              if (seenEmails.has(lower)) {
+                duplicatesRemoved++;
+                continue;
+              }
+              seenEmails.add(lower);
+              uniqueCount++;
+              const effectiveRole = role || src.originalName.replace(/\.[^.]+$/, '');
+              const row = [
+                csvCell(lower),
+                csvCell(name),
+                csvCell(company),
+                csvCell(country),
+                csvCell(phone),
+                csvCell(effectiveRole)
+              ].join(',') + '\n';
+              if (!ws.write(row)) {
+                await new Promise<void>(resolve => ws.once('drain', resolve));
+              }
+            }
+          }
+        }
+        await new Promise<void>((resolve, reject) => {
+          ws.once('error', reject);
+          ws.end(() => resolve());
+        });
+
+        const record = await dbCloudFiles.registerCloudFile(
+          outName,
+          tempMergePath,
+          'email-sender',
+          req.user?.id || 'anonymous'
+        );
+
+        res.json({
+          success: true,
+          file: record,
+          uniqueCount,
+          duplicatesRemoved,
+          mergedFileCount: resolvedSources.length
+        });
+      } catch (innerErr) {
+        ws.destroy();
+        if (fs.existsSync(tempMergePath)) {
+          try { fs.unlinkSync(tempMergePath); } catch {}
+        }
+        throw innerErr;
+      }
+    } catch (err: any) {
+      console.error('[Cloud File Hub] Merge Error:', err?.message || err);
+      res.status(500).json({ error: err?.message || 'Failed to merge selected cloud files' });
     }
   });
 

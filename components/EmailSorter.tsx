@@ -58,7 +58,7 @@ import { LiveProcessFeedBanner } from './LiveProcessFeedBanner';
 
 interface EmailSorterProps {
   showToast: (msg: string) => void;
-  onSendToEmailSender?: (leads: ExtractedEmail[]) => void;
+  onSendToEmailSender?: (leads: ExtractedEmail[], meta?: { label?: string; sourceTool?: string; replace?: boolean }) => void;
   onNavigateTab?: (tab: string, emails?: string[]) => void;
   initialEmails?: string[];
   currentUser?: UserProfile | null;
@@ -146,8 +146,44 @@ const EmailSorter: React.FC<EmailSorterProps> = ({
     | { kind: 'run' };
   const [pendingPrompt, setPendingPrompt] = useState<CountryPendingPrompt | null>(null);
 
-  // Multi-Category Selection for Country Categories (Send all or remove unwanted)
+  // Multi-Category Selection + Per-Email Check/Uncheck for Country Categories
   const [selectedCountryCategories, setSelectedCountryCategories] = useState<string[]>([]);
+  const [excludedCountryEmailsSet, setExcludedCountryEmailsSet] = useState<Set<string>>(() => new Set());
+
+  useEffect(() => {
+    if (sortedResults.length === 0) {
+      setExcludedCountryEmailsSet(new Set());
+    }
+  }, [sortedResults.length]);
+
+  const isCountryEmailChecked = (email: string) => !excludedCountryEmailsSet.has(email.trim().toLowerCase());
+
+  const handleToggleCountryEmail = (email: string) => {
+    const key = email.trim().toLowerCase();
+    if (!key) return;
+    setExcludedCountryEmailsSet(prev => {
+      const next = new Set(prev);
+      if (next.has(key)) next.delete(key);
+      else next.add(key);
+      return next;
+    });
+  };
+
+  const handleSelectCountryGroupEmails = (emails: string[]) => {
+    setExcludedCountryEmailsSet(prev => {
+      const next = new Set(prev);
+      emails.forEach(e => next.delete(e.trim().toLowerCase()));
+      return next;
+    });
+  };
+
+  const handleUncheckCountryGroupEmails = (emails: string[]) => {
+    setExcludedCountryEmailsSet(prev => {
+      const next = new Set(prev);
+      emails.forEach(e => next.add(e.trim().toLowerCase()));
+      return next;
+    });
+  };
 
   useEffect(() => {
     if (sortedResults.length > 0) {
@@ -173,6 +209,7 @@ const EmailSorter: React.FC<EmailSorterProps> = ({
 
   const handleSelectAllCountryCategories = () => {
     setSelectedCountryCategories(sortedResults.map(g => g.country));
+    setExcludedCountryEmailsSet(new Set());
   };
 
   const handleClearAllCountryCategories = () => {
@@ -184,8 +221,11 @@ const EmailSorter: React.FC<EmailSorterProps> = ({
   }, [sortedResults, selectedCountryCategories]);
 
   const selectedCountryEmailsCount = useMemo(() => {
-    return selectedCountryGroups.reduce((acc, g) => acc + g.emails.length, 0);
-  }, [selectedCountryGroups]);
+    return selectedCountryGroups.reduce(
+      (acc, g) => acc + g.emails.filter(e => !excludedCountryEmailsSet.has(e.trim().toLowerCase())).length,
+      0
+    );
+  }, [selectedCountryGroups, excludedCountryEmailsSet]);
 
   const handleSendSelectedCountriesToCompose = () => {
     if (!onSendToEmailSender) {
@@ -199,18 +239,29 @@ const EmailSorter: React.FC<EmailSorterProps> = ({
     const allLeads: ExtractedEmail[] = [];
     selectedCountryGroups.forEach(group => {
       group.emails.forEach(email => {
+        if (!isCountryEmailChecked(email)) return;
         const parsed = extractEmailsFromText(email, group.country);
         if (parsed.length > 0) {
-          allLeads.push(parsed[0]);
+          allLeads.push({
+            ...parsed[0],
+            country: group.country,
+            source: 'Country Sorter',
+            sourceTool: 'Country Sorter',
+            feedGroup: group.country
+          });
         }
       });
     });
     if (allLeads.length === 0) {
-      showToast("No valid clean emails in selected categories to transfer.");
+      showToast("No valid checked emails in selected categories to transfer.");
       return;
     }
-    onSendToEmailSender(allLeads);
-    showToast(`Transferred ${allLeads.length.toLocaleString()} leads from ${selectedCountryCategories.length} countries to Compose!`);
+    const label =
+      selectedCountryGroups.length <= 3
+        ? `Country Sorter: ${selectedCountryGroups.map(g => g.country).join(', ')}`
+        : `Country Sorter (${selectedCountryGroups.length} Countries)`;
+    onSendToEmailSender(allLeads, { label, sourceTool: 'Country Sorter' });
+    showToast(`Transferred ${allLeads.length.toLocaleString()} checked leads from ${selectedCountryCategories.length} countries to Compose!`);
   };
 
   const handleTransferSelectedCountriesToTab = (tab: string) => {
@@ -223,9 +274,17 @@ const EmailSorter: React.FC<EmailSorterProps> = ({
       return;
     }
     const emails: string[] = [];
-    selectedCountryGroups.forEach(g => emails.push(...g.emails));
+    selectedCountryGroups.forEach(g => {
+      g.emails.forEach(em => {
+        if (isCountryEmailChecked(em)) emails.push(em);
+      });
+    });
+    if (emails.length === 0) {
+      showToast("No checked emails in selected countries to transfer.");
+      return;
+    }
     onNavigateTab(tab, emails);
-    const destName = tab === 'mx-sorter' ? 'MX Sorter' : 'Email Validator';
+    const destName = tab === 'mx-sorter' ? 'MX Sorter' : tab === 'batch-sorter' ? 'Batch Sorter' : 'Email Validator';
     showToast(`Moved ${emails.length.toLocaleString()} leads from ${selectedCountryCategories.length} countries to ${destName}!`);
   };
 
@@ -235,7 +294,11 @@ const EmailSorter: React.FC<EmailSorterProps> = ({
       return;
     }
     const emails: string[] = [];
-    selectedCountryGroups.forEach(g => emails.push(...g.emails));
+    selectedCountryGroups.forEach(g => {
+      g.emails.forEach(em => {
+        if (isCountryEmailChecked(em)) emails.push(em);
+      });
+    });
     const dateStr = new Date().toISOString().split('T')[0];
     const blob = new Blob([emails.join('\n')], { type: 'text/plain;charset=utf-8;' });
     downloadBlob(blob, `Country_Selected_${selectedCountryCategories.length}_Categories_${dateStr}.txt`);
@@ -2196,14 +2259,17 @@ const EmailSorter: React.FC<EmailSorterProps> = ({
                       </div>
                    ) : (
                       <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-                         {sortedResults.map((group) => (
+                         {sortedResults.map((group) => {
+                            const checkedGroupEmails = group.emails.filter(isCountryEmailChecked);
+                            const visibleGroupEmails = group.emails.slice(0, 250);
+                            return (
                             <div key={group.country} className="bg-gray-800/50 border border-gray-700 rounded-lg p-4 hover:border-gray-600 transition-colors animate-fade-in">
-                               <div className="flex justify-between items-start mb-3">
-                                  <div className="flex items-center">
+                               <div className="flex justify-between items-start mb-2.5 gap-2">
+                                  <div className="flex items-center min-w-0">
                                      <span className="text-2xl mr-2.5 select-none" role="img" aria-label="flag">
                                         {getCountryFlag(group.country)}
                                      </span>
-                                     <div>
+                                     <div className="min-w-0">
                                         <label className="inline-flex items-center gap-1.5 cursor-pointer">
                                           <input
                                             type="checkbox"
@@ -2211,98 +2277,154 @@ const EmailSorter: React.FC<EmailSorterProps> = ({
                                             onChange={() => handleToggleCountryCategory(group.country)}
                                             className="rounded border-gray-600 bg-gray-900 text-blue-500 focus:ring-0 w-3.5 h-3.5"
                                           />
-                                          <h3 className="font-bold text-white text-sm flex items-center gap-1.5">
+                                          <h3 className="font-bold text-white text-sm flex items-center gap-1.5 truncate">
                                             {group.country}
                                           </h3>
                                         </label>
                                         <div className="text-[11px] text-gray-400">
-                                          {group.emails.length.toLocaleString()} emails • {selectedCountryCategories.includes(group.country) ? '✓ In Queue' : 'Excluded from queue'}
+                                          <span className="text-blue-300 font-semibold">{checkedGroupEmails.length.toLocaleString()}</span>/{group.emails.length.toLocaleString()} checked • {selectedCountryCategories.includes(group.country) ? '✓ In Queue' : 'Excluded'}
                                         </div>
                                      </div>
                                   </div>
-                                  <div className="flex items-center gap-1.5">
+                                  <div className="flex items-center gap-1 flex-wrap justify-end shrink-0">
                                      {domainAuditMap.size > 0 && (
                                        <button
-                                          onClick={() => {
-                                            setSelectedCountryAudit(group.country);
-                                            setShowAuditModal(true);
-                                          }}
-                                          className="flex items-center gap-1 px-2 py-1 text-xs font-medium bg-gray-800 hover:bg-indigo-900/70 text-indigo-300 border border-gray-700 rounded transition-all"
-                                          title={`Inspect evidence for ${group.country}`}
+                                         onClick={() => {
+                                           setSelectedCountryAudit(group.country);
+                                           setShowAuditModal(true);
+                                         }}
+                                         className="flex items-center gap-1 px-2 py-1 text-xs font-medium bg-gray-800 hover:bg-indigo-900/70 text-indigo-300 border border-gray-700 rounded transition-all"
+                                         title={`Inspect evidence for ${group.country}`}
                                        >
-                                          <MagnifyingGlassIcon className="w-3 h-3 text-indigo-400" /> Evidence
+                                         <MagnifyingGlassIcon className="w-3 h-3 text-indigo-400" /> Evidence
                                        </button>
                                      )}
                                      {onSendToEmailSender && (
                                        <button 
                                           onClick={() => {
+                                            if (checkedGroupEmails.length === 0) {
+                                              showToast(`No emails checked in ${group.country}.`);
+                                              return;
+                                            }
                                             const groupLeads: ExtractedEmail[] = [];
-                                            group.emails.forEach(email => {
+                                            checkedGroupEmails.forEach(email => {
                                               const parsed = extractEmailsFromText(email, group.country);
-                                              if (parsed.length > 0) groupLeads.push(parsed[0]);
+                                              if (parsed.length > 0) {
+                                                groupLeads.push({
+                                                  ...parsed[0],
+                                                  sourceTool: 'Country Sorter',
+                                                  feedGroup: group.country,
+                                                });
+                                              }
                                             });
-                                            onSendToEmailSender(groupLeads);
+                                            onSendToEmailSender(groupLeads, {
+                                              label: `Country: ${group.country}`,
+                                              sourceTool: 'Country Sorter',
+                                            });
                                           }}
-                                          className="flex items-center gap-1 px-2 py-1 text-xs font-medium bg-blue-900/50 hover:bg-blue-600 text-blue-300 hover:text-white border border-blue-700/50 rounded transition-all"
-                                          title={`Send ${group.country} clean leads directly to Email Sender`}
+                                          disabled={checkedGroupEmails.length === 0}
+                                          className="flex items-center gap-1 px-2 py-1 text-xs font-medium bg-blue-900/50 hover:bg-blue-600 disabled:opacity-40 text-blue-300 hover:text-white border border-blue-700/50 rounded transition-all"
+                                          title={`Send ${checkedGroupEmails.length.toLocaleString()} checked ${group.country} leads directly to Email Sender`}
                                        >
-                                          <Send className="w-3 h-3" /> Send
+                                          <Send className="w-3 h-3" /> Send ({checkedGroupEmails.length})
                                        </button>
                                      )}
                                      {onNavigateTab && (
                                        <>
                                          <button
                                            type="button"
+                                           disabled={checkedGroupEmails.length === 0}
                                            onClick={() => {
-                                             onNavigateTab('mx-sorter', group.emails);
-                                             showToast(`Moved ${group.country} leads to MX Sorter!`);
+                                             onNavigateTab('mx-sorter', checkedGroupEmails);
+                                             showToast(`Moved ${checkedGroupEmails.length.toLocaleString()} ${group.country} leads to MX Sorter!`);
                                            }}
-                                           className="px-1.5 py-1 text-xs font-semibold bg-gray-800 hover:bg-indigo-900/60 text-indigo-300 rounded border border-gray-700 transition"
-                                           title={`Transfer ${group.country} leads to MX Sorter`}
+                                           className="px-1.5 py-1 text-xs font-semibold bg-gray-800 hover:bg-indigo-900/60 disabled:opacity-40 text-indigo-300 rounded border border-gray-700 transition"
+                                           title={`Transfer checked ${group.country} leads to MX Sorter`}
                                          >
                                            MX
                                          </button>
                                          <button
                                            type="button"
+                                           disabled={checkedGroupEmails.length === 0}
                                            onClick={() => {
-                                             onNavigateTab('validator', group.emails);
-                                             showToast(`Moved ${group.country} leads to Email Validator!`);
+                                             onNavigateTab('validator', checkedGroupEmails);
+                                             showToast(`Moved ${checkedGroupEmails.length.toLocaleString()} ${group.country} leads to Email Validator!`);
                                            }}
-                                           className="px-1.5 py-1 text-xs font-semibold bg-gray-800 hover:bg-emerald-900/60 text-emerald-300 rounded border border-gray-700 transition"
-                                           title={`Transfer ${group.country} leads to Email Validator`}
+                                           className="px-1.5 py-1 text-xs font-semibold bg-gray-800 hover:bg-emerald-900/60 disabled:opacity-40 text-emerald-300 rounded border border-gray-700 transition"
+                                           title={`Transfer checked ${group.country} leads to Email Validator`}
                                          >
                                            Val
                                          </button>
                                          <button
                                            type="button"
+                                           disabled={checkedGroupEmails.length === 0}
                                            onClick={() => {
-                                             onNavigateTab('batch-sorter', group.emails);
-                                             showToast(`Moved ${group.country} leads to Batch Sorter & Grouper!`);
+                                             onNavigateTab('batch-sorter', checkedGroupEmails);
+                                             showToast(`Moved ${checkedGroupEmails.length.toLocaleString()} ${group.country} leads to Batch Sorter & Grouper!`);
                                            }}
-                                           className="px-1.5 py-1 text-xs font-semibold bg-gray-800 hover:bg-cyan-900/60 text-cyan-300 rounded border border-gray-700 transition"
-                                           title={`Split & group ${group.country} leads by batch size or delimiter`}
+                                           className="px-1.5 py-1 text-xs font-semibold bg-gray-800 hover:bg-cyan-900/60 disabled:opacity-40 text-cyan-300 rounded border border-gray-700 transition"
+                                           title={`Split & group checked ${group.country} leads`}
                                          >
                                            Group
                                          </button>
                                        </>
                                      )}
                                      <button 
-                                        onClick={() => handleExportGroup(group)}
+                                        onClick={() => handleExportGroup({ ...group, emails: checkedGroupEmails.length > 0 ? checkedGroupEmails : group.emails })}
                                         className="flex items-center gap-1 px-2 py-1 text-xs font-medium bg-gray-700 hover:bg-blue-600 text-gray-300 hover:text-white rounded transition-all"
                                      >
                                         <DocumentArrowUpIcon className="w-3 h-3" /> Export
                                      </button>
                                   </div>
                                </div>
+
+                               {/* Card-level Select All / Uncheck All */}
+                               <div className="flex items-center justify-between text-[11px] mb-1.5 px-1">
+                                  <span className="text-gray-400">
+                                    Checked: <strong className="text-blue-300 font-mono">{checkedGroupEmails.length.toLocaleString()}</strong> / {group.emails.length.toLocaleString()}
+                                  </span>
+                                  <div className="flex items-center gap-1.5">
+                                    <button
+                                      type="button"
+                                      onClick={() => handleSelectCountryGroupEmails(group.emails)}
+                                      className="px-1.5 py-0.5 rounded bg-blue-900/40 hover:bg-blue-800 text-blue-300 border border-blue-700/40 text-[10px] font-semibold transition"
+                                    >
+                                      Select All
+                                    </button>
+                                    <button
+                                      type="button"
+                                      onClick={() => handleUncheckCountryGroupEmails(group.emails)}
+                                      className="px-1.5 py-0.5 rounded bg-gray-800 hover:bg-gray-700 text-gray-400 hover:text-white border border-gray-700 text-[10px] font-semibold transition"
+                                    >
+                                      Uncheck All
+                                    </button>
+                                  </div>
+                               </div>
+
                                <div className="bg-gray-900/50 rounded p-2 max-h-48 overflow-y-auto custom-scrollbar">
-                                  {group.emails.map((email, idx) => (
-                                     <div key={`${email}-${idx}`} className="text-xs text-gray-300 font-mono py-0.5 truncate border-b border-gray-800 last:border-0">
-                                        {email}
-                                     </div>
-                                  ))}
+                                  {visibleGroupEmails.map((email, idx) => {
+                                     const isChecked = isCountryEmailChecked(email);
+                                     return (
+                                     <label key={`${email}-${idx}`} className="flex items-center gap-2 text-xs text-gray-300 font-mono py-0.5 border-b border-gray-800 last:border-0 cursor-pointer hover:bg-gray-800/40 px-1 rounded">
+                                        <input
+                                          type="checkbox"
+                                          checked={isChecked}
+                                          onChange={() => handleToggleCountryEmail(email)}
+                                          className="rounded border-gray-600 bg-gray-900 text-blue-500 focus:ring-0 w-3 h-3 shrink-0"
+                                        />
+                                        <span className={`truncate ${!isChecked ? 'line-through text-gray-500' : ''}`}>{email}</span>
+                                     </label>
+                                     );
+                                  })}
+                                  {group.emails.length > 250 && (
+                                    <div className="text-[10px] text-gray-500 text-center pt-1.5 font-mono">
+                                      Showing first 250 of {group.emails.length.toLocaleString()} emails (Select All / Uncheck All controls the full group)
+                                    </div>
+                                  )}
                                </div>
                             </div>
-                         ))}
+                            );
+                         })}
                       </div>
                    )}
                 </div>
